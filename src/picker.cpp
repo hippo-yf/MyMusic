@@ -1,0 +1,184 @@
+#include "app.h"
+#include <shlobj.h>
+#include <algorithm>
+#include <cmath>
+#include <format>
+
+namespace fs=std::filesystem;
+namespace {constexpr auto center=Align::center;}
+
+float Picker::range(Rect list) const {
+    return std::max(0.f,static_cast<float>(entries.size())*rowHeight-list.height());
+}
+Rect Picker::thumb(Rect list) const {
+    if (range(list)<=0) return {};
+    float length=std::max(25.f,list.height()*list.height()/(list.height()+range(list)));
+    return box(list.right-6,list.top+length/2+(list.height()-length)*scroll/range(list),12,length);
+}
+
+void App::openPicker(int destination) {
+    picker_={};
+    picker_.destination=destination;
+    picker_.recursive=lib_.recursive;
+    picker_.places.push_back({{},L"此电脑",true});
+    auto place=[this](REFKNOWNFOLDERID id,const wchar_t* label) {
+        PWSTR p=nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(id,0,nullptr,&p))) {
+            picker_.places.push_back({p,label,true});
+            CoTaskMemFree(p);
+        }
+    };
+    place(FOLDERID_Music,L"音乐");
+    place(FOLDERID_Desktop,L"桌面");
+    place(FOLDERID_Downloads,L"下载");
+    place(FOLDERID_Documents,L"文档");
+    auto group=lib_.find(destination);
+    if (group && !group->folders.empty())
+        picker_.places.push_back({group->folders.back().root,L"最近加入",true});
+    popup_={};
+    popup_.title=group?L"添加到「"+group->name+L"」":L"选择音乐或文件夹";
+    openPanel(Panel::picker);
+    auto folder=lib_.session.directory;
+    if (folder.empty() && group && !group->folders.empty()) folder=group->folders.back().root;
+    if (folder.empty() && picker_.places.size()>1) folder=picker_.places[1].path;
+    navigate(folder);
+}
+
+void App::navigate(fs::path path) {
+    closeEditor();
+    if (!path.empty()) {
+        if (path.is_relative()) path=picker_.folder/path;
+        path=path.lexically_normal();
+        if (path!=path.root_path() && path.filename().empty()) path=path.parent_path();
+        if (isAudio(path)) {
+            std::error_code ec;
+            if (fs::is_regular_file(path,ec)) {
+                auto dest=picker_.destination;
+                lib_.session.directory=path.parent_path();
+                openPanel(Panel::none);
+                add({path},false,false,dest);
+                return;
+            }
+        }
+    }
+    picker_.folder=path;
+    picker_.selected.clear();
+    picker_.entries.clear();
+    picker_.cursor=picker_.anchor=-1;
+    picker_.warning.clear();
+    picker_.scroll=0;
+    picker_.loading=true;
+    imports_.browse(path,[this,request=++browseId_](std::vector<BrowserEntry> entries,bool error) {
+        if (request!=browseId_ || panel_!=Panel::picker) return;
+        picker_.loading=false;
+        picker_.entries=std::move(entries);
+        if (error) picker_.warning=L"无法访问此目录，请检查路径或换一个目录。";
+        else lib_.session.directory=picker_.folder;
+        hover_=hit(cursor_);
+    });
+    refresh();
+}
+
+void App::pickerSelect(int index,bool extend,bool toggle) {
+    auto& p=picker_;
+    if (index<0 || index>=static_cast<int>(p.entries.size())) return;
+    p.warning.clear();
+    p.cursor=index;
+    if (extend && p.anchor>=0) {
+        if (!toggle) p.selected.clear();
+        for (int i=std::min(p.anchor,index);i<=std::max(p.anchor,index);++i) p.selected.insert(i);
+    } else {
+        p.anchor=index;
+        if (!toggle) p.selected.clear();
+        if (p.selected.contains(index)) p.selected.erase(index);
+        else p.selected.insert(index);
+    }
+}
+
+void App::choosePaths(bool currentFolder) {
+    if (picker_.loading) return;
+    if (edit_) {
+        auto typed=editorText();
+        if (typed!=picker_.folder.native() && typed!=L"此电脑") {navigate(typed);return;}
+        closeEditor();
+    }
+    Paths paths;
+    if (currentFolder && !picker_.folder.empty()) paths.push_back(picker_.folder);
+    else for (auto index:picker_.selected) paths.push_back(picker_.entries[index].path);
+    if (paths.empty()) {picker_.warning=L"请先选择音乐或文件夹";refresh();return;}
+    for (auto& p:paths) {
+        std::error_code ec;
+        if (!fs::exists(p,ec)) {picker_.warning=L"选择的文件或目录已不可用";refresh();return;}
+    }
+    int destination=picker_.destination;
+    lib_.recursive=picker_.recursive;
+    openPanel(Panel::none);
+    add(std::move(paths),false,false,destination);
+}
+
+void App::drawPicker() {
+    auto& p=picker_;
+    auto& t=palette();
+    auto r=ui_.panel;
+    auto b=ui_.browser;
+    auto up=ui_.upBtn;
+    g_.fill(up,hover_.control==Control::browseUp?t.light:t.hover,8);
+    g_.path({{up.cx()-6,up.cy()-1},{up.cx(),up.cy()-7},{up.cx()+6,up.cy()-1}},t.ink,1.8f);
+    g_.line({up.cx(),up.cy()-7},{up.cx(),up.cy()+7},t.ink,1.8f);
+    if (!edit_) g_.text(p.folder.empty()?L"此电脑":p.folder.native(),ui_.editBox.inset(7),13,t.ink);
+    for (int i=0;i<static_cast<int>(p.places.size());++i) {
+        auto& place=p.places[i];
+        auto rect=box(ui_.places.cx(),ui_.places.top+i*38.f+17,ui_.places.width(),34);
+        bool selected=place.path==p.folder;
+        if (selected || hover_==Hit{Control::browsePlace,i}) g_.fill(rect,selected?t.light:t.hover,8);
+        g_.icon(Icon::folder,rect.left+19,rect.cy(),17,selected?t.accent:t.secondary);
+        g_.text(place.name,{rect.left+36,rect.top,rect.right-5,rect.bottom},13,selected?t.accent:t.ink,500);
+    }
+    g_.fill({b.left-6,b.top,b.left-5,b.bottom},t.rail);
+    g_.clip(b);
+    if (p.entries.empty()) g_.text(p.loading?L"正在读取目录…":L"没有音频或子文件夹",b,14,t.secondary,400,center);
+    for (int i=static_cast<int>(p.scroll/Picker::rowHeight);i<static_cast<int>(p.entries.size());++i) {
+        auto& entry=p.entries[i];
+        float y=b.top+(i+.5f)*Picker::rowHeight-p.scroll;
+        if (y-Picker::rowHeight/2>=b.bottom) break;
+        auto row=box(b.cx()-6,y,b.width()-14,Picker::rowHeight-2);
+        bool selected=p.selected.contains(i);
+        if (selected || hover_==Hit{Control::browseEntry,i} || hover_==Hit{Control::browseInto,i})
+            g_.fill(row,selected?t.light:t.hover,7);
+        if (!p.folder.empty()) {
+            auto check=box(row.left+16,y,15,15);
+            if (selected) {
+                g_.fill(check,t.accent,4);
+                g_.path({{check.cx()-4,y},{check.cx()-1,y+3},{check.cx()+4,y-3}},onAccent(),1.6f);
+            } else g_.outline(check,t.rail,4,1.3f);
+        }
+        g_.icon(entry.folder?Icon::folder:Icon::note,row.left+42,y,17,t.accent);
+        g_.text(entry.name,{row.left+60,row.top,row.right-40,row.bottom},13,selected?t.accent:t.ink,500);
+        if (entry.folder) g_.icon(Icon::chevron,row.right-18,y,15,t.secondary);
+    }
+    g_.unclip();
+    if (p.range(b)>0) {
+        auto thumb=p.thumb(b);
+        g_.fill(box(thumb.cx(),thumb.cy(),5,thumb.height()),t.rail,3);
+    }
+    std::wstring summary;
+    if (!p.warning.empty()) summary=p.warning;
+    else if (p.selected.empty()) summary=p.destination>0?L"所选单曲和文件夹都会加入这张专辑。":
+        L"单曲直接加入列表，每个文件夹新建一张专辑。";
+    else {
+        int folders=0;
+        for (auto i:p.selected) if (p.entries[i].folder) ++folders;
+        auto songs=p.selected.size()-folders;
+        if (auto list=lib_.find(p.destination))
+            summary=std::format(L"已选 {} 个文件、{} 个文件夹    加入「{}」",songs,folders,list->name);
+        else if (songs && folders)
+            summary=std::format(L"将添加 {} 首独立单曲，并按文件夹新建 {} 张专辑",songs,folders);
+        else if (folders) summary=std::format(L"将按文件夹新建 {} 张专辑",folders);
+        else summary=std::format(L"将添加 {} 首独立单曲",songs);
+    }
+    g_.text(summary,{r.left+24,r.bottom-94,r.right-24,r.bottom-63},13,t.secondary);
+    if (!p.folder.empty()) {
+        if (hover_.control==Control::browseCurrent) g_.fill(ui_.currentBtn,t.light,8);
+        g_.text(L"选当前目录",ui_.currentBtn,13,t.accent,600,center);
+    }
+}

@@ -1,0 +1,104 @@
+cmake_minimum_required(VERSION 3.21)
+project(MyMusic VERSION 1.0.0 LANGUAGES CXX RC)
+configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
+
+if(NOT WIN32 OR NOT MSVC)
+    message(FATAL_ERROR "MyMusic requires MSVC and the Windows 10/11 SDK (C++/WinRT).")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc;/MP>")
+
+add_library(music_core STATIC src/player.cpp src/sound.cpp src/spectrum.cpp src/library.cpp src/playlist_binary.cpp src/cover_cache.cpp src/cover_image.cpp src/filename_order.cpp src/playlist_move.cpp src/levels.cpp src/pcm_reader.cpp src/seek_index.cpp src/names.cpp)
+target_include_directories(music_core PUBLIC src)
+target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
+
+add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp
+    src/graphics.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp
+    src/popup.cpp src/updates.cpp src/picker.cpp src/visualizer.cpp src/drag.cpp src/equalizer.cpp src/meter.cpp src/matching.cpp)
+target_include_directories(music_ui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(music_ui PUBLIC music_core winhttp d2d1 dwrite windowscodecs comctl32 shlwapi)
+add_executable(MyMusic WIN32 src/main.cpp src/MyMusic.rc src/MyMusic.ico)
+set_property(SOURCE src/MyMusic.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/MyMusic.ico")
+target_link_libraries(MyMusic PRIVATE music_ui dwmapi)
+set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT MyMusic)
+
+# Keep the portable copy separate from the linker output and CMake's clean rules.
+set(sync_runtime
+    "${CMAKE_COMMAND}" "-DPLAYER=$<TARGET_FILE:MyMusic>"
+    "-DBIN_DIR=${CMAKE_CURRENT_SOURCE_DIR}/bin"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/SyncRuntime.cmake")
+# Cover building the application project directly in Visual Studio.
+add_custom_command(TARGET MyMusic POST_BUILD COMMAND ${sync_runtime} VERBATIM)
+# Also repair missing files and sync documentation when no relink is needed.
+add_custom_target(MyMusicBin ALL
+    COMMAND ${sync_runtime}
+    DEPENDS MyMusic
+    COMMENT "Checking portable MyMusic files in bin"
+    VERBATIM)
+
+add_executable(migrate_covers EXCLUDE_FROM_ALL tools/migrate_covers.cpp)
+target_link_libraries(migrate_covers PRIVATE music_core)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(playlist_probe EXCLUDE_FROM_ALL tools/playlist_probe.cpp)
+    target_link_libraries(playlist_probe PRIVATE music_core)
+    add_executable(resource_probe EXCLUDE_FROM_ALL tools/resource_probe.cpp)
+    target_link_libraries(resource_probe PRIVATE music_ui psapi)
+    # Manual compatibility probe. Results depend on installed Windows codecs.
+    add_executable(format_tests EXCLUDE_FROM_ALL tests/format_tests.cpp)
+    target_link_libraries(format_tests PRIVATE music_core)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/测试音频/01-AAC-LC.aac" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/测试音频/11-FLAC-16bit.flac")
+        add_executable(seek_tests tests/seek_tests.cpp)
+        target_link_libraries(seek_tests PRIVATE music_core)
+        add_test(NAME indexed_seek COMMAND seek_tests
+            "${CMAKE_CURRENT_SOURCE_DIR}/测试音频/01-AAC-LC.aac"
+            "${CMAKE_CURRENT_SOURCE_DIR}/测试音频/11-FLAC-16bit.flac")
+        set_tests_properties(indexed_seek PROPERTIES TIMEOUT 30)
+    endif()
+    add_executable(spectrum_tests tests/spectrum_tests.cpp)
+    target_link_libraries(spectrum_tests PRIVATE music_core)
+    add_test(NAME spectrum COMMAND spectrum_tests)
+    set_tests_properties(spectrum PROPERTIES TIMEOUT 25)
+    add_executable(binary_tests tests/binary_tests.cpp)
+    target_link_libraries(binary_tests PRIVATE music_core)
+    add_test(NAME binary_playlist COMMAND binary_tests)
+    add_executable(cover_tests tests/cover_tests.cpp)
+    target_link_libraries(cover_tests PRIVATE music_core)
+    add_test(NAME cover_cache COMMAND cover_tests)
+    add_executable(session_tests tests/session_tests.cpp)
+    target_link_libraries(session_tests PRIVATE music_ui)
+    add_test(NAME collections_audio COMMAND session_tests)
+    set_tests_properties(collections_audio PROPERTIES TIMEOUT 45)
+    add_executable(update_tests tests/update_tests.cpp)
+    target_link_libraries(update_tests PRIVATE music_ui)
+    add_test(NAME update_check COMMAND update_tests)
+    add_executable(view_tests tests/view_tests.cpp)
+    target_link_libraries(view_tests PRIVATE music_ui)
+    add_test(NAME views COMMAND view_tests)
+    add_executable(match_tests tests/match_tests.cpp)
+    target_link_libraries(match_tests PRIVATE music_ui)
+    add_test(NAME volume_match COMMAND match_tests)
+    set_tests_properties(volume_match PROPERTIES TIMEOUT 45)
+    add_executable(effect_tests tests/effect_tests.cpp)
+    target_link_libraries(effect_tests PRIVATE music_core)
+    add_test(NAME equalizer COMMAND effect_tests)
+    set_tests_properties(equalizer PROPERTIES TIMEOUT 75)
+    add_executable(stream_tests tests/stream_tests.cpp)
+    target_link_libraries(stream_tests PRIVATE music_core psapi)
+    add_test(NAME large_stream COMMAND stream_tests)
+    set_tests_properties(large_stream PROPERTIES TIMEOUT 60)
+    add_executable(player_tests tests/player_tests.cpp)
+    target_link_libraries(player_tests PRIVATE music_core)
+    add_test(NAME playlist COMMAND player_tests)
+    add_test(NAME playlist_moves COMMAND player_tests --moves)
+    add_test(NAME eq_presets COMMAND player_tests --presets)
+    add_test(NAME filename_order COMMAND player_tests --filenames)
+    add_test(NAME windows_audio COMMAND player_tests --audio)
+    set_tests_properties(windows_audio PROPERTIES TIMEOUT 35)
+endif()

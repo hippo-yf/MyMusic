@@ -1,0 +1,133 @@
+#include "imports.h"
+#include "seek_index.h"
+#include "cover_cache.h"
+#include <shobjidl.h>
+#include <propkey.h>
+#include <algorithm>
+#include <shlwapi.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Storage.FileProperties.h>
+#include <winrt/Windows.Storage.Streams.h>
+
+using namespace winrt::Windows::Storage;
+using namespace winrt::Windows::Storage::FileProperties;
+
+Imports::Imports(HWND window) : window_(window), thread_([this](std::stop_token s) { run(s); }) {}
+
+void Imports::submit(Job job, bool urgent) {
+    {
+        std::lock_guard guard(lock_);
+        if (urgent) pending_.push_front(std::move(job));
+        else pending_.push_back(std::move(job));
+    }
+    signal_.notify_one();
+}
+
+void Imports::run(std::stop_token stop) {
+    winrt::init_apartment();
+    while (!stop.stop_requested()) {
+        Job job;
+        {
+            std::unique_lock guard(lock_);
+            signal_.wait(guard, stop, [&] { return !pending_.empty(); });
+            if (stop.stop_requested()) break;
+            job = std::move(pending_.front());
+            pending_.pop_front();
+        }
+        auto result = job(stop);
+        std::lock_guard guard(lock_);
+        results_.push_back(std::move(result));
+        if (results_.size() == 1) PostMessageW(window_, ready, 0, 0);
+    }
+    winrt::uninit_apartment();
+}
+
+void Imports::deliver() {
+    std::deque<Completion> batch;
+    {
+        std::lock_guard guard(lock_);
+        results_.swap(batch);
+    }
+    for (auto& complete : batch) complete();
+}
+
+void Imports::browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done) {
+    submit([folder=std::move(folder),done](std::stop_token stop) {
+        std::vector<BrowserEntry> entries;
+        std::error_code ec;
+        if (folder.empty()) {
+            DWORD drives=GetLogicalDrives();
+            for (int i=0;i<26;++i) if (drives & (1u<<i)) {
+                std::wstring drive=L"A:\\";
+                drive[0]=static_cast<wchar_t>(L'A'+i);
+                entries.push_back({drive,drive,true});
+            }
+        } else {
+            std::filesystem::directory_iterator it(folder,ec),end;
+            for (; !ec && it!=end && !stop.stop_requested();it.increment(ec)) {
+                auto path=it->path();
+                auto attr=GetFileAttributesW(path.c_str());
+                if (attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM))) continue;
+                bool dir=(attr&FILE_ATTRIBUTE_DIRECTORY)!=0;
+                if (dir || isAudio(path)) entries.push_back({path,path.filename().wstring(),dir});
+            }
+            std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b) {
+                if (a.folder!=b.folder) return a.folder;
+                return StrCmpLogicalW(a.name.c_str(),b.name.c_str())<0;
+            });
+        }
+        return [done,entries=std::move(entries),error=bool(ec)]() mutable {done(std::move(entries),error);};
+    },true);
+}
+
+void Imports::details(std::filesystem::path path, std::function<void(Details)> done) {
+    submit([path = std::move(path), done](std::stop_token stop) {
+        Details info;
+        const auto stamp=fileStamp(path);
+        info.info.bytes=stamp.bytes;
+        info.modified=stamp.modified;
+        winrt::com_ptr<IShellItem2> item;
+        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put())))) {
+            item->GetUInt32(PKEY_Audio_SampleRate, &info.info.sampleRate);
+            item->GetUInt32(PKEY_Audio_ChannelCount, &info.info.channels);
+            item->GetUInt32(PKEY_Audio_SampleSize, &info.info.bits);
+            item->GetUInt32(PKEY_Audio_EncodingBitrate, &info.info.bitrate);
+        }
+        try {
+            auto file = StorageFile::GetFileFromPathAsync(path.native()).get();
+            auto props = file.Properties().GetMusicPropertiesAsync().get();
+            info.title = props.Title();
+            info.artist = props.Artist();
+            info.seconds = std::chrono::duration<double>(props.Duration()).count();
+            if (props.Bitrate()) info.info.bitrate = props.Bitrate();
+        } catch (const winrt::hresult_error&) {
+            // A missing tag or shell property handler must never prevent playback.
+        }
+        if (auto index=SeekIndex::open(path,stop)) info.seconds=index->duration();
+        return [done, info = std::move(info)]() mutable { done(std::move(info)); };
+    }, false);
+}
+
+void Imports::cover(std::filesystem::path path,std::filesystem::path playlist,
+                    std::function<void(ImageBytes,std::string)> done) {
+    submit([path=std::move(path),playlist=std::move(playlist),done](std::stop_token stop) {
+        ImageBytes bytes;
+        try {
+            auto file = StorageFile::GetFileFromPathAsync(path.native()).get();
+            auto thumb = file.GetThumbnailAsync(ThumbnailMode::MusicView, covers::maxEdge,
+                ThumbnailOptions::UseCurrentScale).get();
+            if (thumb && thumb.Type() == ThumbnailType::Image && thumb.Size() < 8 * 1024 * 1024) {
+                Streams::DataReader reader(thumb.GetInputStreamAt(0));
+                const auto size = reader.LoadAsync(static_cast<unsigned>(thumb.Size())).get();
+                bytes.resize(size);
+                reader.ReadBytes(bytes);
+            }
+        } catch (const winrt::hresult_error&) {}
+        auto jpeg=stop.stop_requested()?ImageBytes{}:covers::thumbnail(bytes);
+        auto key=covers::store(playlist,jpeg);
+        return [done, jpeg=std::move(jpeg), key=std::move(key)]() mutable {
+            done(std::move(jpeg),std::move(key));
+        };
+    }, true);
+}

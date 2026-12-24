@@ -1,0 +1,518 @@
+#include "library.h"
+#include "player.h"
+#include <winrt/base.h>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+static void expect(bool result, const char* message) {
+    if (!result) throw std::runtime_error(message);
+}
+
+static void check(HRESULT hr, const char* message) {
+    if (FAILED(hr)) {
+        std::cerr << "HRESULT 0x" << std::hex << static_cast<unsigned long>(hr) << '\n';
+        throw std::runtime_error(message);
+    }
+}
+
+#include "wave.h"
+#include "cover_fixture.h"
+
+// Legacy fixtures must stay textual even when the production writer changes.
+static void legacyTrack(std::ostream& out,const fs::path& path,double duration=0,
+                        const std::string& key={},bool early=false) {
+    out<<"T "<<std::quoted(winrt::to_string(path.native()))<<" \"\" \"\" "<<duration
+       <<" 250 0 0 0 0 12345 1 1 0 0.15 0.75 0";
+    if (!early) out<<" 0 "<<std::quoted(key)<<" 1";
+    out<<'\n';
+}
+
+static void testList(const fs::path& dir) {
+    fs::create_directories(dir / "sub");
+    auto first = dir / L"歌曲 #1.wav";
+    makeWave(first);
+    makeWave(dir / L"sub" / L"test.WAV");
+    std::ofstream(dir / "ignore.txt");
+    Playlist q;
+    auto batch = collectAudio({dir});
+    expect(batch.size() == 2, "scan nested directories and filter");
+    expect(collectAudio({dir},false).size() == 1, "exclude subfolders");
+    q.append(batch);
+    q.append({first, dir / "sub" / "TEST.wav", dir / "three.mp3"});
+    expect(q.size() == 3 && q.current == 0, "deduplicate and select");
+    expect(q.advance(-1) && q.current == 2, "manual previous wraps");
+    expect(!q.advance(1, true) && q.current == 2, "stop after last track");
+    q.setMode(Mode::loop);
+    expect(q.advance(1, true) && q.current == 0, "loop playlist");
+    q.setMode(Mode::repeat);
+    expect(q.advance(1, true) && q.current == 0, "repeat track");
+    expect(q.advance(1) && q.current == 1, "manual next in repeat mode");
+    q.setMode(Mode::shuffle);
+    int a = q.current;
+    q.advance(1, true);
+    int b = q.current;
+    q.advance(1, true);
+    int c = q.current;
+    expect(std::set<int>{a, b, c}.size() == 3, "shuffle cycle");
+    expect(q.advance(-1) && q.current == b, "shuffle history");
+    expect(q.advance(1) && q.current == c, "shuffle forward");
+    q.setMode(Mode::reverse);
+    q.select(q.first());
+    expect(q.current == 2 && q.advance(1,true) && q.current == 1, "reverse starts at end");
+    expect(q.advance(1,true) && q.current == 0 && !q.advance(1,true), "reverse stops at first");
+    q.setMode(Mode::shuffle);
+    Library lib;
+    lib.setMode(Mode::reverse);
+    lib.volume = 0.37;
+    lib.rate = 1.37;
+    lib.gains = {2,-4,7,0};
+    lib.theme = 2;
+    lib.recursive = false;
+    auto& firstGroup = lib.create(L"收藏 音乐");
+    firstGroup.append(batch);
+    expect(firstGroup.items.front().path==first && firstGroup.items.back().path.filename()==L"test.WAV",
+           "numbered file before the unnumbered one irrespective of directory order");
+    firstGroup.expanded = false;
+    lib.activeId = firstGroup.id;
+    auto& second = lib.create(L"另一张专辑");
+    second.append({first});
+    expect(lib.rows().size() == 3 && lib.active()->size() == 2, "collapse independent of playback");
+    expect(!second.advance(1,true) && lib.active()->current == 1, "stay inside collection");
+    auto state = dir / "state";
+    auto song=lib.current();
+    song->title=L"夜色 \"漫步\"";
+    song->artist=L"一\\二 & 三";
+    song->duration=147.5;
+    song->info={987654,320000,48000,2,24};
+    song->modified=12345;
+    song->coverKey=coverFixture(state,18);
+    song->level={.15,.75,true};
+    song->coverKnown=song->cached=true;
+    lib.session.directory=dir;
+    lib.session.lightTheme=2;
+    lib.session.darkTheme=11;
+    lib.session.pinned=lib.session.maximized=lib.session.mini=true;
+    lib.session.x=-900;
+    lib.session.y=152;
+    lib.session.width=1800;
+    lib.session.height=1000;
+    lib.session.miniX=1024;
+    lib.session.miniY=-150;
+    lib.save(state);
+    Library restored;
+    restored.load(state);
+    expect(restored.groups.size() == 2 && restored.current() && restored.current()->path == song->path &&
+        restored.active()->name == L"收藏 音乐" && !restored.active()->expanded &&
+        restored.mode == lib.mode && restored.targetId != restored.activeId && restored.rate == lib.rate &&
+        restored.volume == lib.volume && restored.theme == 2 && restored.gains == lib.gains &&
+        !restored.recursive, "restore multiple playlists and settings");
+    auto item=restored.current();
+    auto& session=restored.session;
+    expect(session.x==-900 && session.y==152 && session.width==1800 && session.height==1000 &&
+           session.pinned && session.mini && session.maximized && session.miniX==1024 && session.miniY==-150 &&
+           session.directory==dir && session.lightTheme==2 && session.darkTheme==11,"restore placements and theme pairs");
+    expect(item->title==song->title && item->artist==song->artist && item->duration==song->duration &&
+           item->info.bytes==987654 && item->info.bitrate==320000 && item->info.sampleRate==48000 &&
+           item->info.channels==2 && item->info.bits==24 && item->cached && item->modified==12345 &&
+           item->coverKnown && item->coverKey==song->coverKey && !restored.coverFor(*item).empty() &&
+           item->level==song->level,"cache audio properties and binary cover");
+    // An existing 3.9 playlist has an RMS from the five-second sampling plan.
+    const auto previousPlan=dir/L"old-levels.playlist";
+    {
+        std::ofstream output(previousPlan,std::ios::binary);
+        output<<"MyMusic3 -2 -2 0 1 0.37 2 0\nV 1 0.15 2\nU 0 0\n";
+        legacyTrack(output,song->path,song->duration,song->coverKey);
+    }
+    Library upgraded;
+    upgraded.load(previousPlan);
+    expect(upgraded.match.enabled && !upgraded.match.reference && upgraded.current() &&
+           !upgraded.current()->level.measured() && upgraded.current()->coverKey==song->coverKey &&
+           upgraded.volume==lib.volume,"invalidate only old levels and reference");
+    // 3.10.0 cached a duration estimate for raw AAC and could sample
+    // different regions on long AAC and FLAC tracks. Other tags stay valid.
+    const auto previousSeek=dir/L"old-seek.playlist";
+    {
+        Library source;
+        source.singles.append({dir/L"1.AAC",dir/L"2.flac",dir/L"3.m4a"});
+        for (auto& track:source.singles.items) {
+            track.duration=9.964;
+            track.cached=true;
+            track.modified=12345;
+            track.level={.15,.75,true};
+        }
+        const auto saved=dir/L"current-seek.playlist";
+        expect(source.save(saved),"save cached durations");
+        Library current;
+        current.load(saved);
+        expect(current.singles.size()==3 && current.singles.items[0].cached &&
+               current.singles.items[0].duration>9 && current.singles.items[1].level.measured(),
+               "preserve current timing cache");
+        std::ofstream output(previousSeek,std::ios::binary);
+        output<<"MyMusic3 -2 -2 0 1 0.37 2 0\nV 1 0.15 3\nU 0 0\n";
+        for (const auto& t:source.singles.items) legacyTrack(output,t.path,t.duration);
+    }
+    Library timing;
+    timing.load(previousSeek);
+    const auto& cached=timing.singles.items;
+    expect(cached.size()==3 && !cached[0].cached && !cached[0].duration && !cached[0].level.measured() &&
+           !cached[1].cached && !cached[1].duration && !cached[1].level.measured() &&
+           cached[2].cached && cached[2].level.measured() && timing.match.reference==.15,
+           "refresh only pre-index AAC/FLAC durations and sampled levels");
+    restored.find(restored.targetId)->clear();
+    expect(restored.groups.size() == 2 && restored.active()->size() == 2, "clear only target");
+    restored.remove(restored.targetId);
+    expect(restored.active() && restored.groups.size() == 1, "delete only target");
+    restored.clear();
+    expect(!restored.current() && fs::exists(first), "clearing all leaves files alone");
+    std::ofstream(state) << "0 1 3 73\n" << winrt::to_string(first.native()) << '\n';
+    Library migrated;
+    migrated.load(state);
+    expect(migrated.current() && migrated.current()->path == first && migrated.rate == 1.25 &&
+        migrated.mode == Mode::loop && migrated.volume == .73, "legacy list migration");
+    std::ofstream(state) << "MyMusic2 0 0 0 1 0.37 2 0 4 5 6 7\nG 1 0 "
+                         <<winrt::to_string(dir.filename().native())<<'\n'<<winrt::to_string(first.native())<<'\n';
+    Library previous;
+    previous.load(state);
+    expect(previous.current() && previous.active()->folders.size()==1 &&
+           previous.active()->folders[0].root==dir && !previous.active()->folders[0].recursive &&
+           previous.gains==Bands{0,4,0,5,0,6,7,0} &&
+           !previous.current()->cached,"migrate previous linked folder and EQ");
+    expect(previous.save(state) && previous.save(state),"cache migrated list and update");
+    Library backup;
+    backup.load(state.native()+L".bak");
+    expect(backup.current() && backup.current()->path==first && backup.gains[6]==7,"preserve pre-upgrade backup");
+    q.select(1);
+    q.remove(0);
+    expect(q.current == 0 && q.size() == 2, "remove earlier item");
+    q.remove(1);
+    expect(q.advance(1) && q.current == 0, "single item shuffle");
+    q.remove(0);
+    expect(q.current == -1 && !q.advance(1), "empty playlist");
+}
+
+static void testFilenameOrder(const fs::path& dir) {
+    auto ordered=[](const Paths& input, const Paths& expected) {
+        Playlist list;
+        list.append(input);
+        Paths result;
+        for (const auto& item:list.items) result.push_back(item.path);
+        expect(result==expected, "numeric filename order");
+    };
+    ordered({L"第10章｜第1集｜结尾.wav", L"第3章｜第10集｜尾声.mp3", L"第3章（外篇）｜第2集｜标题99.flac",
+             L"第3章｜第1集｜.mp3", L"第二章｜第十二集.m4a", L"第3章.mp3"},
+            {L"第二章｜第十二集.m4a", L"第3章.mp3", L"第3章｜第1集｜.mp3", L"第3章（外篇）｜第2集｜标题99.flac",
+             L"第3章｜第10集｜尾声.mp3", L"第10章｜第1集｜结尾.wav"});
+    ordered({L"第一百八十二集.mp3", L"第00010集.wav", L"第1-集.mp3", L"第十一集.flac", L"第０２集.wav",
+             L"第两千零二集.mp3", L"第183集.wav", L"第零集.mp3", L"第壹佰捌拾壹集.aac", L"第二〇一集.mp3"},
+            {L"第零集.mp3",L"第1-集.mp3",L"第０２集.wav",L"第00010集.wav",L"第十一集.flac",L"第壹佰捌拾壹集.aac",
+             L"第一百八十二集.mp3",L"第183集.wav",L"第二〇一集.mp3",L"第两千零二集.mp3"});
+    ordered({L"一起出发.mp3",L"S02E10.mp3",L"S02E2.wav",L"S1E20.mp3",L"序言.m4a",L"03_001_11.wav",L"3_1_2.mp3"},
+            {L"S1E20.mp3",L"S02E2.wav",L"S02E10.mp3",L"3_1_2.mp3",L"03_001_11.wav",L"一起出发.mp3",L"序言.m4a"});
+    ordered({L"旧版1990-第10集.wav",L"新版2025-第2集.wav",L"第十集-2.wav",L"第十集-1.wav"},
+            {L"新版2025-第2集.wav",L"第十集-1.wav",L"第十集-2.wav",L"旧版1990-第10集.wav"});
+    ordered({L"第十集.mp3",L"10.wav",L"010.flac",L"100000000000000000000000.wav",L"99999999999999999999999.wav"},
+            {L"第十集.mp3",L"10.wav",L"010.flac",L"99999999999999999999999.wav",L"100000000000000000000000.wav"});
+
+    const auto a=dir/L"第1-集.wav", b=dir/L"第二集.mp3", c=dir/L"第十集.wav";
+    Library lib;
+    auto& group=lib.create(L"按文件名播放");
+    lib.activeId=group.id;
+    group.append({c});
+    group.items[0].title=L"第一集"; // A tag must not override the filename.
+    group.items[0].cached=true;
+    group.items[0].duration=37.5;
+    const auto key=coverFixture(dir/L"numbered.playlist",37);
+    group.items[0].coverKey=key;
+    group.items[0].coverKnown=true;
+    int target=group.append({b,a});
+    expect(target==1 && group.current==2 && lib.current()->path==c && lib.current()->cached,
+           "remap requested and playing songs on insertion");
+    expect(group.advance(-1) && lib.current()->path==b && group.advance(1) && lib.current()->path==c,
+           "transport follows numeric order");
+    // Recreate an older cached playlist whose selection precedes the new order.
+    auto state=dir/L"numbered.playlist";
+    {
+        std::ofstream out(state,std::ios::binary);
+        out<<"MyMusic3 0 0 0 1 0.37 2 0\nW 0 0 0 0 96 0 0 0 0 0 0.45 0 0 17.5 0.65 \"\"\n"
+           <<"V 0 0 3 1\nG 1 0 0 \"test\" \"\"\n";
+        legacyTrack(out,c,37.5,key);
+        legacyTrack(out,b);
+        legacyTrack(out,a);
+    }
+    Library restored;
+    restored.load(state);
+    expect(restored.active() && restored.active()->current==2 && restored.current()->path==c &&
+           restored.current()->coverKey==key && !restored.coverFor(*restored.current()).empty() && restored.current()->duration==37.5 &&
+           restored.session.position==17.5,"sort cached playlist retaining metadata and selected file");
+    std::ofstream(state)<<"MyMusic2 0 0 0 1 0.37 2 0 0 0 0 0\nG 1 0 old\n"
+                        <<winrt::to_string(c.native())<<'\n'<<winrt::to_string(b.native())<<'\n';
+    restored.load(state);
+    expect(restored.active() && restored.active()->current==1 && restored.current()->path==c,
+           "remap selected file in legacy list");
+}
+
+static void testMoves(const fs::path& dir) {
+    Library lib;
+    constexpr int loose=Library::singlesId;
+    auto book=dir/L"有声书";
+    fs::create_directory(book);
+    const auto a=book/L"第10集.wav",b=book/L"第11集.wav",newer=book/L"第1集.wav";
+    const auto song=dir/L"2.wav";
+    makeWave(a);
+    makeWave(b);
+    makeWave(song);
+    lib.singles.append({dir/L"1.wav",song,dir/L"10.wav"});
+    lib.singles.select(1);
+    lib.activeId=loose;
+    lib.current()->cached=true;
+    const auto key=coverFixture(dir/L"moves.playlist",55);
+    lib.current()->coverKey=key;
+    int x=lib.create(L"甲").id;
+    int y=lib.create(L"乙").id;
+    lib.find(x)->addFolder(book,true);
+    lib.find(x)->append({b,a});
+    expect(!lib.move({x},{y,0}).group && !lib.move({x,2},{0,0}).group &&
+           !lib.move({x,0},{x,1}).group && !lib.find(x)->manualOrder,"invalid and unchanged drops");
+    expect(lib.move({loose,1},{0,3})==Row{loose,2} && lib.current()->path==song &&
+           lib.singles.manualOrder,"manual top-level song order");
+    expect(lib.move({y},{0,1})==Row{y} &&
+           lib.rows(true)==std::vector<Row>{{loose,0},{y},{loose,1},{loose,2},{x}},
+           "group between singles");
+    expect(lib.move({loose,2},{x,1})==Row{x,1} && lib.activeId==x && lib.current()->path==song &&
+           lib.current()->cached && lib.current()->coverKey==key,"move active song with cached tags");
+    expect(lib.move({x,2},{x,0})==Row{x,0} && lib.current()->path==song &&
+           lib.active()->current==2 && lib.active()->excluded.empty(),"reorder around selection");
+    expect(lib.move({x,1},{y,0})==Row{y,0} && lib.current()->path==song &&
+           lib.active()->excluded.contains(a),"exclude linked file after transfer");
+    lib.find(y)->append({dir/L"2.WAV"});
+    expect(!lib.move({x,1},{y,1}).group && lib.activeId==x && lib.find(y)->size()==2 &&
+           lib.current()->path==song,"case-insensitive duplicate preserves both lists");
+    makeWave(newer);
+    Snapshot snapshot{x};
+    snapshot.scanFolder(book,true,{});
+    lib.reconcile(snapshot);
+    auto& items=lib.active()->items; // The moved file stays outside the folder's queue.
+    expect(items.size()==3 && items[0].path==b && items[1].path==song && items[2].path==newer,
+           "rescan appends new file without restoring moved track");
+    auto state=dir/L"moved.playlist";
+    expect(lib.save(state),"save manual orders");
+    Library copy;
+    copy.load(state);
+    int first=copy.groups.at(0).id,second=copy.groups.at(1).id;
+    expect(copy.rows(true)==std::vector<Row>{{loose,0},{first},{loose,1},{second}} &&
+           copy.groups[0].name==L"乙" && copy.groups[1].name==L"甲" && copy.activeId==second &&
+           copy.current()->path==song && copy.active()->items.front().path==b &&
+           copy.active()->excluded.contains(a) && copy.active()->manualOrder && copy.singles.manualOrder,
+           "restore order, active track and folder exclusions after restart");
+    expect(copy.active()->advance(1,true) && copy.current()->path==newer &&
+           copy.active()->advance(-1) && copy.current()->path==song,"playback follows manual order");
+    copy.active()->sortByFilename();
+    expect(!copy.active()->manualOrder && copy.active()->items.front().path==newer &&
+           copy.current()->path==song,"restore numeric order without losing selection");
+    expect(copy.move({first,0},{second,0})==Row{second,0} && !copy.active()->excluded.contains(a) &&
+           copy.current()->path==song,"return file to linked folder");
+    copy.removeTrack({loose,0}); // Remove the song preceding the first header.
+    expect(copy.rows(true)==std::vector<Row>{{first},{loose,0},{second}},"keep relative position after deletion");
+    expect(copy.move({second,copy.active()->current},{0,3})==Row{loose,1} &&
+           copy.activeId==loose && copy.current()->path==song &&
+           copy.rows(true)==std::vector<Row>{{first},{loose,0},{second},{loose,1}},
+           "move song outside all collections");
+    Snapshot missing{loose};
+    missing.manual=true;
+    missing.deleted.insert(dir/L"10.wav");
+    copy.reconcile(missing);
+    expect(copy.rows(true)==std::vector<Row>{{first},{second},{loose,0}} &&
+           copy.current()->path==song,"manual refresh of missing loose files preserves order");
+
+    // A 3.3 file has no manual-order fields on U and G lines.
+    auto old=dir/L"old.playlist";
+    {
+        std::ofstream out(old,std::ios::binary);
+        out<<"MyMusic3 1 1 0 1 0.37 2 0\nU 0\n";
+        for (const auto& t:lib.singles.items) legacyTrack(out,t.path,0,{},true);
+        for (const auto& group:lib.groups) {
+            const auto root=group.folders.empty()?std::string{}:winrt::to_string(group.folders[0].root.native());
+            out<<"G 1 "<<group.current<<" 1 "<<std::quoted(winrt::to_string(group.name))<<' '
+               <<std::quoted(root)<<'\n';
+            for (const auto& t:group.items) legacyTrack(out,t.path,0,{},true);
+        }
+    }
+    copy.load(old);
+    expect(!copy.singles.manualOrder && !copy.groups.at(0).manualOrder &&
+           copy.groups[0].singlesBefore==-1 && copy.rows(true).at(1)==Row{loose,1} &&
+           copy.current() && copy.current()->path==song && copy.active()->items.front().path==newer,
+           "keep default layout, automatic order and selection when upgrading 3.3");
+}
+
+static void testPresetStorage(const fs::path& dir) {
+    const auto state=dir/L"preset.playlist";
+    std::ofstream(state)<<"MyMusic3 -1 -1 0 1.25 0.25 4 1 -5 -4 -3 -1 0 1 3 5 3 1 0 -1\n"
+                        <<"G 1 -1 0 \"My first album\" \"\" 0 -1\n";
+    Library lib;
+    lib.load(state);
+    expect(lib.gains==presets[2].gains && lib.groups.size()==1 && lib.groups[0].name==L"My first album" &&
+           !lib.currentPreset() && lib.rate==1.25,"convert twelve-band voice preset and keep album");
+    lib.gains={-12,-11,-6,-3,0,2,8,12};
+    lib.userPresets={{L"午后 \"Jazz\" \\ A",presets[6].gains},{L"语音 · 01",lib.gains},{L"Room B",lib.gains}};
+    lib.selectedPreset=1;
+    expect(!lib.presetNameAvailable(L"room b") && !lib.presetNameAvailable(L"人声") &&
+           lib.presetNameAvailable(L"语音 · 01",1),"preset name uniqueness and rename exception");
+    lib.gains[1]=3;
+    expect(lib.save(state),"save eight-band EQ");
+    Library copy;
+    copy.load(state);
+    expect(copy.gains==lib.gains && copy.selectedPreset==1 && copy.userPresets==lib.userPresets &&
+           copy.currentPreset() && copy.currentPreset()->gains[1]==-11,
+           "round-trip Unicode, quotes, duplicate curves and unsaved adjustment");
+    copy.clear();
+    expect(copy.userPresets==lib.userPresets && copy.currentPreset() && copy.groups.empty(),
+           "clearing albums does not erase EQ presets");
+    {
+        std::ofstream out(state);
+        out<<"MyMusic3 -1 -1 0 1.25 0.25 4 1\n";
+        for (const auto& preset:lib.userPresets) {
+            out<<"P "<<(&preset==lib.currentPreset())<<' '<<std::quoted(winrt::to_string(preset.name));
+            for (int db:preset.gains) out<<' '<<db;
+            out<<'\n';
+        }
+        out<<"P 1 \"Incomplete\" 0 1 2\n"
+           <<"P 1 \"ROOM B\" 0 0 0 0 0 0 0 0\n"
+           <<"P 0 \"clipped\" -88 -12 -10 -9 2 8 12 14\n";
+    }
+    copy.load(state);
+    expect(copy.userPresets.size()==4 && copy.selectedPreset==1 &&
+           copy.userPresets.back().gains==Bands{-12,-12,-10,-9,2,8,12,12},
+           "skip invalid and duplicate presets, clamp gain and keep selection");
+
+    lib.userPresets.clear();
+    lib.session.spectrumBands=23;
+    for (int n=Bands::minimum;n<=Bands::maximum;++n) {
+        auto curve=Bands::flat(n);
+        int previous=0;
+        for (int i=0;i<n;++i) {
+            expect(curve.frequency(i)>previous && curve.frequency(i)<=16000,"increasing EQ frequencies");
+            previous=curve.frequency(i);
+            curve[i]=(i*11+n)%25-12;
+        }
+        expect(curve.resample(n)==curve && Bands::flat(n).neutral(),"exact EQ identity and flat response");
+        lib.gains=curve;
+        lib.userPresets.push_back({L"试听 "+std::to_wstring(n),curve});
+        lib.selectedPreset=n-Bands::minimum;
+        lib.gains[n-1]=curve[n-1]==12?-12:12;
+        expect(lib.save(state),"save mixed-size presets");
+        copy.load(state);
+        expect(copy.gains==lib.gains && copy.session.spectrumBands==23 &&
+               copy.userPresets==lib.userPresets && copy.currentPreset() &&
+               copy.currentPreset()->gains==curve,"preserve exact size, draft, saved curve and spectrum");
+    }
+    std::ofstream(state)<<"MyMusic3 -1 -1 0 1 0.5 0 1 0 0 0 0 0 0 0 0 0 0 0 0 EQ 99 1 2 3\n"
+                        <<"P 0 \"short\" 1 2 3 4 5 6 7 8 EQ 3 3 2\n"
+                        <<"P 1 \"bounded\" 0 0 0 0 0 0 0 0 EQ 3 -35 4 35\n";
+    copy.load(state);
+    expect(copy.gains==Bands{} && copy.userPresets.size()==2 &&
+           copy.userPresets[0].gains==Bands{1,2,3,4,5,6,7,8} &&
+           copy.currentPreset() && copy.currentPreset()->gains==Bands{-12,4,12},
+           "broken EQ extension falls back to the legacy curve, out-of-range gains are clamped");
+}
+
+static void testAudio(const fs::path& file) {
+    HWND hwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    expect(hwnd != nullptr, "message window");
+    Player p(hwnd);
+    auto pump = [&](std::chrono::milliseconds timeout, UINT target = 0) {
+        const auto limit = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < limit) {
+            MSG m{};
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                if (m.hwnd == hwnd && m.message >= Player::opened && m.message <= Player::failed) {
+                    if (!p.accepts(m.wParam)) continue;
+                    if (target == m.message) return;
+                    if (m.message == Player::failed) {
+                        check(static_cast<HRESULT>(m.lParam), "Windows decoder error");
+                        throw std::runtime_error("unexpected MediaFailed");
+                    }
+                } else {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+        }
+        expect(target == 0, "timeout waiting for media event");
+    };
+    expect(FAILED(p.open(file.native() + L".missing", 0)), "missing file");
+    check(p.open(file, 0), "open");
+    check(p.open(file, 0), "switch before asynchronous open completes");
+    pump(8s, Player::opened);
+    auto start = p.state();
+    std::cout << "duration=" << start.duration << " seekable=" << start.canSeek << std::endl;
+    expect(std::abs(start.duration - 8) < 0.1 && start.canSeek, "duration and seekability");
+    check(p.play(true), "play");
+    pump(750ms);
+    auto playing = p.state();
+    std::cout << "playing=" << playing.playing << " position=" << playing.seconds << std::endl;
+    expect(playing.playing && playing.seconds > 0.1, "playback clock");
+    check(p.play(false), "pause");
+    pump(200ms);
+    auto paused = p.state();
+    pump(250ms);
+    expect(!paused.playing && std::abs(paused.seconds - p.state().seconds) < 0.05, "paused position");
+    check(p.seek(2), "seek");
+    pump(250ms);
+    expect(std::abs(p.state().seconds - 2) < 0.15, "seek result");
+    check(p.setRate(1.5), "set playback speed");
+    check(p.play(true), "resume");
+    pump(900ms);
+    auto sped = p.state();
+    std::cout << "rate=" << sped.rate << " position=" << sped.seconds << std::endl;
+    expect(std::abs(sped.rate - 1.5) < 0.01 && sped.seconds > 3, "speed and resume");
+    for (double rate : {minRate, 1.37, maxRate}) {
+        check(p.setRate(rate), "change speed while playing");
+        pump(150ms);
+        auto before = p.state();
+        pump(500ms);
+        auto after = p.state();
+        auto delta = after.seconds - before.seconds;
+        std::cout << "rate=" << after.rate << " progress in 500ms=" << delta << std::endl;
+        expect(std::abs(after.rate - rate) < .001 && std::abs(delta-rate*.5) < .18, "continuous speed");
+    }
+    check(p.setBands({4,-2,3,0}), "apply equalizer while playing");
+    check(p.seek(7.5), "seek near end");
+    pump(5s, Player::ended);
+    p.close();
+    expect(!p.active(), "release player");
+    DestroyWindow(hwnd);
+}
+
+int main(int argc, char** argv) {
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    auto dir = fs::temp_directory_path() / (L"MyMusic-test-" + std::to_wstring(GetCurrentProcessId()));
+    if (!fs::create_directory(dir)) return 2;
+    int result = 0;
+    try {
+        if (argc == 1) testList(dir);
+        else if (std::string_view(argv[1])=="--presets") testPresetStorage(dir);
+        else if (std::string_view(argv[1])=="--moves") testMoves(dir);
+        else if (std::string_view(argv[1])=="--filenames") testFilenameOrder(dir);
+        else {
+            auto file = dir / L"静音 # 100% 测试.wav";
+            makeWave(file);
+            testAudio(file);
+        }
+        std::cout << "OK\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        result = 1;
+    }
+    fs::remove_all(dir);
+    winrt::uninit_apartment();
+    return result;
+}

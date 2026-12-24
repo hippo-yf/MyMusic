@@ -1,0 +1,342 @@
+#include "app.h"
+#include <windowsx.h>
+#include <algorithm>
+#include <cmath>
+
+Hit App::hit(Point p) {
+    using enum Control;
+    if (panel_ != Panel::none && ui_.panel.contains(p)) {
+        if (panel_>=Panel::commands) return popupHit(p);
+        if (panel_==Panel::volume) {
+            if (ui_[volume].inset(-3).contains(p)) return {volume};
+            if (ui_[mute].contains(p)) return {mute};
+            if (ui_[matchVolume].contains(p)) return {matchVolume};
+            return {panelBody};
+        }
+        if (ui_.panelClose.contains(p)) return {dismiss};
+        auto match = [p](const auto& buttons, Control id) -> Hit {
+            for (int i=0;i<static_cast<int>(buttons.size());++i)
+                if (buttons[i].contains(p)) return {id,i};
+            return {Control::panelBody};
+        };
+        if (panel_==Panel::spectrum) {
+            auto style=match(ui_.spectrumStyles,spectrumStyle);
+            if (style.control==spectrumStyle) return style;
+            if (ui_.spectrumHeightBar.inset(-4).contains(p)) return {spectrumHeight};
+            if (ui_.spectrumBar.inset(-4).contains(p)) return {spectrumSlider};
+            return match(ui_.spectrumChoices,spectrumPreset);
+        }
+        if (panel_ == Panel::rate) {
+            if (ui_.rateBar.inset(-5).contains(p)) return {rateSlider};
+            return match(ui_.speeds,ratePreset);
+        }
+        if (panel_==Panel::eq) return eqHit(p);
+        return match(ui_.colors,color);
+    }
+    if (panel_>=Panel::confirm) return {};
+    for (int i=1;i<static_cast<int>(row);++i) {
+        auto c=static_cast<Control>(i);
+        if (c==details && !lib_.current()) continue;
+        if (ui_[c].width()>0 && ui_[c].contains(p)) return {c};
+    }
+    if (!mini_ && ui_.list.contains(p)) {
+        int i=static_cast<int>((p.y-ui_.list.top+scroll_)/ui_.rowHeight);
+        if (i>=0 && i<static_cast<int>(rows_.size())) {
+            const auto entry=rows_[i];
+            if (entry.track>=0) return {p.x>ui_.list.right-45?remove:row,i};
+            for (auto control:{groupMore,groupRefresh,groupAdd,groupPlay}) {
+                if (!ui_.groupButton(control,i,scroll_).contains(p)) continue;
+                if (control==groupPlay) {
+                    auto list=lib_.find(entry.group);
+                    if (!list || !list->size()) return {group,i};
+                }
+                return {control,i};
+            }
+            return {group,i};
+        }
+    }
+    return {};
+}
+
+LRESULT App::nonClient(LPARAM coordinates) {
+    POINT point{GET_X_LPARAM(coordinates),GET_Y_LPARAM(coordinates)};
+    ScreenToClient(window_,&point);
+    Point p{point.x/scale_,point.y/scale_};
+    if (!IsZoomed(window_) && !mini_) {
+        const bool top=p.y<5, bottom=p.y>ui_.height-5;
+        const bool left=p.x<5, right=p.x>ui_.width-5;
+        if (top && left) return HTTOPLEFT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+    }
+    if (panel_==Panel::none && (mini_ || p.y<47) && hit(p).control==Control::none) return HTCAPTION;
+    return HTCLIENT;
+}
+
+void App::openPanel(Panel requested) {
+    if (edit_) closeEditor();
+    if (panel_==Panel::picker) ++browseId_;
+    panel_ = requested == panel_ && requested<Panel::commands ? Panel::none : requested;
+    if (panel_==Panel::eq) {
+        eqPage_=lib_.currentPreset()?lib_.selectedPreset/ui_.eqPageSize:std::min(eqPage_,lastEqPage());
+        focus_={};
+    }
+    showTip_ = false;
+    KillTimer(window_,tipTimer);
+    layout();
+    hover_=hit(cursor_);
+    refresh();
+}
+
+void App::toggleMini() {
+    openPanel(Panel::none);
+    hover_=focus_=pressed_={};
+    if (!mini_) {
+        GetWindowPlacement(window_,&big_);
+        if (!IsWindowVisible(window_)) big_.showCmd=SW_HIDE;
+        if (IsZoomed(window_)) ShowWindow(window_,SW_RESTORE);
+        RECT current{};
+        GetWindowRect(window_,&current);
+        mini_=true;
+        placeMini(current.left,current.top);
+    } else {
+        mini_=false;
+        SetWindowPlacement(window_,&big_);
+    }
+    layout();
+    refresh();
+}
+
+void App::mouseMove(Point p) {
+    cursor_=p;
+    if (moveDrag(p)) return;
+    auto h=hit(p);
+    if (h!=hover_) {
+        hover_=h;
+        showTip_=false;
+        KillTimer(window_,tipTimer);
+        if (h.control!=Control::none) SetTimer(window_,tipTimer,600,nullptr);
+        refresh();
+    }
+    auto fraction = [p](Rect r) { return std::clamp((p.x-r.left)/r.width(),0.f,1.f); };
+    auto vertical=[p](Rect r){return std::clamp((r.bottom-p.y)/r.height(),0.f,1.f);};
+    switch (pressed_.control) {
+    case Control::splitter: {
+        float split=std::clamp(p.x,300.f,std::max(300.f,ui_.width-340));
+        lib_.session.split=split/ui_.width;
+        layout();
+        refresh();
+        break;
+    }
+    case Control::browseScroll: {
+        auto r=ui_.browser;
+        float extent=r.height()-picker_.thumb(r).height();
+        if (extent>0) picker_.scroll=std::clamp((p.y-r.top-picker_.grab)/extent,0.f,1.f)*picker_.range(r);
+        refresh();
+        break;
+    }
+    case Control::volume: setVolume(vertical(ui_[Control::volume])); break;
+    case Control::spectrumSlider:
+        setSpectrum(spectrum::minimum+std::lround(fraction(ui_.spectrumBar)*(spectrum::maximum-spectrum::minimum)));
+        break;
+    case Control::spectrumHeight: {
+        const auto range=mini_?spectrum::miniHeight:spectrum::mainHeight;
+        setSpectrumHeight(range.low+std::lround(fraction(ui_.spectrumHeightBar)*(range.high-range.low)));
+        break;
+    }
+    case Control::rateSlider:
+        setRate(minRate+(maxRate-minRate)*fraction(ui_.rateBar));
+        break;
+    case Control::band: {
+        auto gains=lib_.gains;
+        int i=pressed_.index;
+        if (i<0 || i>=gains.size()) break;
+        gains[i]=static_cast<int>(std::round(vertical(ui_.sliders[i])*24))-12;
+        if (gains!=lib_.gains) setBands(gains);
+        break;
+    }
+    case Control::scrollbar: {
+        const auto r=ui_[Control::scrollbar];
+        const auto range=r.height()-scrollThumb().height();
+        if (range>0) scrollTo((p.y-r.top-scrollGrab_)*maxScroll()/range);
+        break;
+    }
+    default:
+        if (pressed_.control==Control::seek || showTip_) refresh();
+        break;
+    }
+}
+
+void App::click(Hit button) {
+    if (button.control>=Control::choice) {popupClick(button);return;}
+    if (button.control>=Control::eqCount && button.control<=Control::eqSave) {eqClick(button);return;}
+    Row entry{};
+    if (button.index>=0 && button.index<static_cast<int>(rows_.size())) entry=rows_[button.index];
+    switch (button.control) {
+    case Control::minimize: ShowWindow(window_,SW_MINIMIZE); break;
+    case Control::maximize: ShowWindow(window_,IsZoomed(window_)?SW_RESTORE:SW_MAXIMIZE); break;
+    case Control::close: PostMessageW(window_,WM_CLOSE,0,0); break;
+    case Control::pin:
+        if (SetWindowPos(window_,pinned_?HWND_NOTOPMOST:HWND_TOPMOST,0,0,0,0,
+                         SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)) pinned_=!pinned_;
+        break;
+    case Control::mini: toggleMini(); break;
+    case Control::clearAll: clearAll(); break;
+    case Control::sound: openPanel(Panel::volume); break;
+    case Control::matchVolume: toggleMatch();break;
+    case Control::mute: setVolume(lib_.volume==0?lastVolume_:0); break;
+    case Control::previous: step(-1); break;
+    case Control::next: step(1); break;
+    case Control::play: toggle(); break;
+    case Control::speed: openPanel(Panel::rate); break;
+    case Control::spectrumToggle: toggleSpectrum(); break;
+    case Control::visualizer: openPanel(Panel::spectrum); break;
+    case Control::spectrumStyle: selectSpectrumStyle(button.index); break;
+    case Control::spectrumPreset: setSpectrum(spectrum::choices[button.index]); break;
+    case Control::about:
+        linkFailed_=false;
+        popup_={};
+        popup_.title=L"关于";
+        openPanel(Panel::about);
+        break;
+    case Control::equalizer: openPanel(Panel::eq); break;
+    case Control::theme: openPanel(Panel::colors); break;
+    case Control::dismiss: cancelPopup(); break;
+    case Control::color: selectTheme(button.index); break;
+    case Control::appearance:
+        selectTheme(palette().dark()?lib_.session.lightTheme:lib_.session.darkTheme);
+        break;
+    case Control::ratePreset: setRate(speedChoices[button.index]); break;
+    case Control::details:
+        if (auto group=lib_.active()) showDetails({group->id,group->current});
+        break;
+    case Control::add: choose(false); break;
+    case Control::newGroup: nameGroup(); break;
+    case Control::mode:
+    case Control::groupMore: {
+        auto r=button.control==Control::groupMore ? ui_.row(button.index,scroll_) : ui_[button.control];
+        bool above=button.control==Control::mode;
+        menu(button,{above?r.left:r.right,above?r.top-6:r.bottom+4});
+        break;
+    }
+    case Control::group:
+        if (auto g=lib_.find(entry.group)) {
+            lib_.targetId=entry.group;
+            g->expanded=!g->expanded;
+            bool keyboard=focus_.control==Control::group;
+            rebuild(false);
+            if (keyboard) focus_={Control::group,rowIndex({entry.group})};
+        }
+        break;
+    case Control::groupAdd: choose(false,entry.group); break;
+    case Control::groupRefresh: refreshGroup(entry.group); break;
+    case Control::groupPlay:
+        if (entry.group==lib_.activeId && player_.active()) toggle();
+        else playGroup(entry.group);
+        break;
+    case Control::row:
+        if (auto g=lib_.active();g && entry.group==g->id && entry.track==g->current) toggle();
+        else playGroup(entry.group,entry.track);
+        break;
+    case Control::remove: removeTrack(entry); break;
+    default: break;
+    }
+    refresh();
+}
+
+void App::changeFocus(int direction) {
+    using enum Control;
+    const Control order[]{play,next,previous,mode,speed,sound,seek,spectrumToggle,visualizer,theme,appearance,equalizer,
+                          about,pin,mini,add,newGroup,clearAll,group};
+    std::vector<Hit> available;
+    int current=-1;
+    for (auto id:order) {
+        if (id==group ? mini_ || rows_.empty() : ui_[id].width()<=0) continue;
+        if (id==focus_.control || (id==group && focus_.control==row)) current=static_cast<int>(available.size());
+        if (id==group) available.push_back({rows_.front().track<0?group:row,0});
+        else available.push_back({id});
+    }
+    int length=static_cast<int>(available.size());
+    if (current<0 && direction<0) current=0;
+    focus_=available[(current+direction+length)%length];
+    reveal(focus_.index);
+    refresh();
+}
+
+void App::key(UINT code,bool repeat) {
+    bool ctrl=GetKeyState(VK_CONTROL)<0;
+    bool shift=GetKeyState(VK_SHIFT)<0;
+    if (drag_.active()) {if (code==VK_ESCAPE) endDrag(false);return;}
+    if (panel_>=Panel::commands) {popupKey(code);return;}
+    if (repeat && code!=VK_LEFT && code!=VK_RIGHT && code!=VK_UP && code!=VK_DOWN) return;
+    if (panel_==Panel::spectrum || (panel_==Panel::none && focus_.control==Control::visualizer)) {
+        if (!ctrl && (code==VK_LEFT || code==VK_RIGHT || code==VK_DOWN || code==VK_UP)) {
+            setSpectrum(lib_.session.spectrumBands+(code==VK_RIGHT || code==VK_UP?1:-1));
+            return;
+        }
+        if (panel_==Panel::spectrum && code==VK_RETURN) {openPanel(Panel::none);return;}
+    }
+    if (panel_==Panel::eq) {
+        if (ctrl && code=='S') {eqClick({shift?Control::eqSaveAs:Control::eqSave});return;}
+        if (code==VK_F2) {eqClick({Control::eqRename});return;}
+        if (code==VK_DELETE) {eqClick({Control::eqDelete});return;}
+        if (code==VK_PRIOR || code==VK_NEXT) {changeEqPage(code==VK_PRIOR?-1:1);return;}
+    }
+    switch (code) {
+    case VK_SPACE: toggle(); break;
+    case VK_F5: refreshGroup(lib_.targetId); break;
+    case VK_TAB: openPanel(Panel::none); changeFocus(shift?-1:1); break;
+    case VK_RETURN: click(focus_.control==Control::none?Hit{Control::play}:focus_); break;
+    case VK_ESCAPE:
+        if (panel_!=Panel::none) openPanel(Panel::none);
+        else if (mini_) toggleMini();
+        focus_={}; notice_.clear(); refresh(); break;
+    case VK_DELETE:
+        if (focus_.index>=0 && focus_.index<static_cast<int>(rows_.size())) {
+            if (focus_.control==Control::row) removeTrack(rows_[focus_.index]);
+            else if (focus_.control==Control::group) clearGroup(rows_[focus_.index].group,true);
+        }
+        break;
+    case VK_LEFT:
+    case VK_RIGHT: {
+        int direction=code==VK_LEFT?-1:1;
+        if (ctrl) step(direction);
+        else if (panel_==Panel::rate) setRate(lib_.rate+direction*.01);
+        else if (panel_==Panel::volume || focus_.control==Control::sound) setVolume(lib_.volume+direction*.05);
+        else seek(playback_.seconds+5*direction);
+        break;
+    }
+    case VK_UP:
+    case VK_DOWN: {
+        int delta=code==VK_UP?1:-1;
+        if (panel_==Panel::volume) setVolume(lib_.volume+delta*.05);
+        else if (focus_.index>=0 && !rows_.empty()) {
+            focus_.index=std::clamp(focus_.index-delta,0,static_cast<int>(rows_.size())-1);
+            focus_.control=rows_[focus_.index].track<0?Control::group:Control::row;
+            reveal(focus_.index);
+            refresh();
+        } else setVolume(lib_.volume+delta*.05);
+        break;
+    }
+    case 'O': if (ctrl) choose(shift); break;
+    case 'N': if (ctrl) nameGroup(); break;
+    case 'M': if (ctrl) toggleMini(); else click({Control::mute}); break;
+    case 'T': if (ctrl) click({Control::pin}); break;
+    case 'E': if (ctrl && !mini_) openPanel(Panel::eq); break;
+    case VK_OEM_MINUS: {
+        auto it=std::lower_bound(speedChoices.begin(),speedChoices.end(),lib_.rate-.0001);
+        if (it!=speedChoices.begin()) setRate(*std::prev(it));
+        break;
+    }
+    case VK_OEM_PLUS: {
+        auto it=std::upper_bound(speedChoices.begin(),speedChoices.end(),lib_.rate+.0001);
+        if (it!=speedChoices.end()) setRate(*it);
+        break;
+    }
+    }
+}

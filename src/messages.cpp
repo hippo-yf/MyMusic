@@ -1,0 +1,376 @@
+#include "app.h"
+#include <windowsx.h>
+#include <shellapi.h>
+#include <algorithm>
+#include <cmath>
+#include <winrt/base.h>
+
+LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
+    auto point = [this, lParam] {
+        return Point{GET_X_LPARAM(lParam)/scale_, GET_Y_LPARAM(lParam)/scale_};
+    };
+    switch (message) {
+    case WM_NCHITTEST: return nonClient(lParam);
+    case WM_NCLBUTTONDBLCLK:
+        if (mini_ && wParam == HTCAPTION) { toggleMini(); return 0; }
+        break;
+    case WM_NCRBUTTONUP:
+        if (wParam==HTCAPTION) {
+            POINT p{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+            ScreenToClient(window_,&p);
+            windowMenu({p.x/scale_,p.y/scale_});
+            return 0;
+        }
+        break;
+    case WM_SYSCOMMAND:
+        if ((wParam&0xfff0)==SC_KEYMENU && lParam==VK_SPACE) {
+            windowMenu({12,40});
+            return 0;
+        }
+        if (mini_ && (wParam & 0xfff0) == SC_MAXIMIZE) { toggleMini(); return 0; }
+        break;
+    case WM_SIZE:
+        syncPlaybackTimers(wParam==SIZE_MINIMIZED);
+        layout();
+        refresh();
+        return 0;
+    case WM_DPICHANGED: {
+        scale_ = HIWORD(wParam)/96.f;
+        updateWindowIcons(HIWORD(wParam));
+        const auto& r = *reinterpret_cast<RECT*>(lParam);
+        SetWindowPos(window_, nullptr, r.left, r.top, r.right-r.left, r.bottom-r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        layout();
+        refresh();
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(window_, &ps);
+        draw(ps.rcPaint);
+        EndPaint(window_, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            if (drag_.active()) {
+                SetCursor(LoadCursorW(nullptr,drag_.target.slot.valid()?IDC_SIZEALL:IDC_NO));
+                return TRUE;
+            }
+            auto pos=GetMessagePos();
+            POINT here{GET_X_LPARAM(pos),GET_Y_LPARAM(pos)};
+            ScreenToClient(window_,&here);
+            auto h=hit({here.x/scale_,here.y/scale_}).control;
+            SetCursor(LoadCursorW(nullptr,h==Control::splitter || pressed_.control==Control::splitter?IDC_SIZEWE:
+                      h==Control::none || h==Control::panelBody?IDC_ARROW:IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
+        TrackMouseEvent(&track);
+        mouseMove(point());
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (drag_.active()) return 0;
+        hover_ = {};
+        showTip_ = false;
+        cursor_ = {-1,-1};
+        KillTimer(window_, tipTimer);
+        refresh();
+        return 0;
+    case WM_LBUTTONDBLCLK: {
+        auto target=hit(point());
+        if (target.control==Control::browseEntry) {
+            auto& entry=picker_.entries[target.index];
+            if (entry.folder) navigate(entry.path);
+            else {picker_.selected={target.index};choosePaths();}
+            return 0;
+        }
+        if (target.control==Control::splitter) {lib_.session.split=.45f;layout();refresh();return 0;}
+        if (target.control==Control::band) {
+            auto reset=lib_.gains;
+            reset[target.index]=0;
+            setBands(reset);
+            return 0;
+        }
+        return handle(WM_LBUTTONDOWN,wParam,lParam);
+    }
+    case WM_LBUTTONDOWN: {
+        SetFocus(window_);
+        focus_ = {};
+        if (panel_ != Panel::none && !ui_.panel.contains(point())) {
+            if (panel_>=Panel::commands || panel_==Panel::colors || panel_==Panel::eq) {
+                auto control=hit(point()).control;
+                bool toolbar=control==Control::theme || control==Control::appearance || control==Control::equalizer;
+                bool passThrough=panel_<Panel::commands && toolbar;
+                bool same=(panel_==Panel::colors && control==Control::theme) ||
+                          (panel_==Panel::eq && control==Control::equalizer);
+                cancelPopup();
+                if (!passThrough || same) return 0;
+            }
+            auto c = hit(point()).control;
+            if (c != Control::speed && c != Control::theme && c != Control::equalizer && c!=Control::sound && c!=Control::visualizer)
+                openPanel(Panel::none);
+        }
+        pressed_ = hit(point());
+        drag_.origin=point();
+        showTip_ = false;
+        if (pressed_.control == Control::none) { refresh(); return 0; }
+        SetCapture(window_);
+        if (pressed_.control==Control::browseScroll) {
+            auto thumb=picker_.thumb(ui_.browser);
+            picker_.grab=thumb.contains(point())?point().y-thumb.top:thumb.height()/2;
+        }
+        if (pressed_.control == Control::scrollbar) {
+            auto thumb = scrollThumb();
+            scrollGrab_ = thumb.contains(point()) ? point().y - thumb.top : thumb.height()/2;
+        }
+        mouseMove(point());
+        refresh();
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (drag_.active() || pressed_.control==Control::row || pressed_.control==Control::group) {
+            mouseMove(point());
+            if (drag_.active()) {endDrag(true);return 0;}
+        }
+        auto action = pressed_;
+        if (action.control == Control::volume || action.control == Control::rateSlider ||
+            action.control == Control::spectrumSlider || action.control == Control::spectrumHeight ||
+            action.control == Control::band || action.control == Control::scrollbar ||
+            action.control==Control::splitter || action.control==Control::browseScroll)
+            mouseMove(point());
+        pressed_ = {};
+        if (GetCapture() == window_) ReleaseCapture();
+        mouseMove(point());
+        if (action.control == Control::seek) seek(seekTarget(point().x));
+        else if (action == hover_) click(action);
+        refresh();
+        return 0;
+    }
+    case WM_CANCELMODE:
+        if (drag_.active()) endDrag(false);
+        break;
+    case WM_CAPTURECHANGED:
+        if (drag_.active()) endDrag(false);
+        pressed_ = {};
+        refresh();
+        return 0;
+    case WM_MOUSEWHEEL: {
+        const auto delta = GET_WHEEL_DELTA_WPARAM(wParam) / float(WHEEL_DELTA);
+        POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(window_, &p);
+        if (drag_.active()) {
+            scrollTo(scroll_-delta*ui_.rowHeight*2);
+            mouseMove({p.x/scale_,p.y/scale_});
+            return 0;
+        }
+        if (panel_==Panel::picker) {
+            picker_.scroll=std::clamp(picker_.scroll-delta*Picker::rowHeight*3,0.f,picker_.range(ui_.browser));
+            hover_=hit(cursor_);
+            refresh();
+            return 0;
+        }
+        if (panel_>=Panel::commands) return 0;
+        auto control = hit({p.x/scale_,p.y/scale_});
+        if (control.control==Control::eqCount) {
+            if (delta && pressed_.control==Control::none)
+                changeEqCount(lib_.gains.size()+(delta>0?1:-1));
+            return 0;
+        }
+        if (control.control==Control::spectrumHeight) {
+            auto& s=lib_.session;
+            if (delta) setSpectrumHeight((mini_?s.miniSpectrumHeight:s.spectrumHeight)+(delta>0?1:-1));
+            return 0;
+        }
+        if (control.control==Control::visualizer || (panel_==Panel::spectrum && ui_.panel.contains({p.x/scale_,p.y/scale_}))) {
+            if (delta) setSpectrum(lib_.session.spectrumBands+(delta>0?1:-1));
+            return 0;
+        }
+        if (panel_==Panel::eq && control.control!=Control::band) {
+            if (ui_.panel.contains({p.x/scale_,p.y/scale_}) && p.y/scale_>=ui_.eqTags[0].top-8)
+                changeEqPage(delta>0?-1:1);
+            return 0;
+        }
+        if (control.control == Control::rateSlider || control.control == Control::speed)
+            setRate(lib_.rate + delta*.01);
+        else if (control.control == Control::band) {
+            auto gains=lib_.gains;
+            auto& value=gains[control.index];
+            value=std::clamp(value+(delta>0?1:-1),-12,12);
+            setBands(gains);
+        } else if (p.x / scale_ >= ui_.split && !mini_) scrollTo(scroll_ - delta * ui_.rowHeight * 2);
+        else setVolume(lib_.volume + delta * .05);
+        return 0;
+    }
+    case WM_CONTEXTMENU: {
+        if (drag_.active()) {endDrag(false);return 0;}
+        if (mini_ || panel_>=Panel::confirm) return 0;
+        POINT screen{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        Point pos{ui_.list.cx(),ui_.list.cy()};
+        Hit target=focus_;
+        if (screen.x!=-1 || screen.y!=-1) {
+            ScreenToClient(window_,&screen);
+            pos={screen.x/scale_,screen.y/scale_};
+            target=hit(pos);
+            if (pos.x<ui_.split && target.control!=Control::mode) return 0;
+            if (target.control>=Control::panelBody) return 0;
+        }
+        menu(target,pos);
+        return 0;
+    }
+    case WM_ACTIVATE:
+        if (LOWORD(wParam)==WA_INACTIVE && drag_.active()) endDrag(false);
+        if (LOWORD(wParam)==WA_INACTIVE && panel_!=Panel::none && panel_<Panel::confirm)
+            openPanel(Panel::none);
+        break;
+    case WM_CTLCOLOREDIT:
+        if (edit_ && reinterpret_cast<HWND>(lParam)==edit_) {
+            auto rgb=[](Color c){return RGB((c>>16)&255,(c>>8)&255,c&255);};
+            auto dc=reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc,rgb(palette().ink));
+            SetBkColor(dc,rgb(palette().hover));
+            return reinterpret_cast<LRESULT>(editBrush_);
+        }
+        break;
+    case editEnter:
+        if (panel_==Panel::picker) {
+            auto path=editorText();
+            if (path==L"此电脑") navigate({});
+            else if (std::filesystem::path(path)==picker_.folder) SetFocus(window_);
+            else navigate(path);
+        } else if (panel_==Panel::edit) acceptPopup();
+        return 0;
+    case editEsc: cancelPopup();return 0;
+    case WM_KEYDOWN:
+        key(static_cast<UINT>(wParam), (lParam & (1 << 30)) != 0);
+        return 0;
+    case WM_APPCOMMAND:
+        switch (GET_APPCOMMAND_LPARAM(lParam)) {
+        case APPCOMMAND_MEDIA_NEXTTRACK: step(1); return TRUE;
+        case APPCOMMAND_MEDIA_PREVIOUSTRACK: step(-1); return TRUE;
+        case APPCOMMAND_MEDIA_PLAY_PAUSE: toggle(); return TRUE;
+        }
+        break;
+    case WM_DROPFILES: {
+        auto drop = reinterpret_cast<HDROP>(wParam);
+        POINT dropPoint{};
+        int destination=0;
+        if (DragQueryPoint(drop,&dropPoint) && !mini_) {
+            auto target=hit({dropPoint.x/scale_,dropPoint.y/scale_});
+            if (target.control>=Control::row && target.control<=Control::groupAdd && target.index>=0)
+                destination=std::max(0,rows_[target.index].group);
+        }
+        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        Paths paths;
+        for (UINT i = 0; i < count; ++i) {
+            auto length = DragQueryFileW(drop, i, nullptr, 0);
+            std::wstring path(length+1, L'\0');
+            if (DragQueryFileW(drop, i, path.data(), length+1)) {
+                path.resize(length);
+                paths.emplace_back(std::move(path));
+            }
+        }
+        DragFinish(drop);
+        add(std::move(paths), false, true, destination);
+        return 0;
+    }
+    case updates::finished:
+        if (!closing_ && panel_==Panel::about) refresh();
+        return 0;
+    case Monitor::changed:
+        if (!closing_) changed();
+        return 0;
+    case Imports::ready:
+        imports_.deliver();
+        refresh();
+        return 0;
+    case Meter::ready:
+        if (!closing_) levelReady();
+        return 0;
+    case Player::opened:
+        if (player_.accepts(wParam)) finishOpen();
+        return 0;
+    case Player::buffered:
+        if (player_.accepts(wParam)) scheduleLevels();
+        return 0;
+    case Player::ended:
+        if (player_.acceptsEnd(wParam,lParam)) step(1, true);
+        return 0;
+    case Player::failed:
+        if (player_.accepts(wParam)) failure(static_cast<HRESULT>(lParam));
+        return 0;
+    case WM_TIMER:
+        if (wParam==dragTimer) {scrollDrag();return 0;}
+        if (wParam==spectrumTimer) {updateSpectrum();return 0;}
+        if (wParam==cacheTimer) {
+            KillTimer(window_,cacheTimer);
+            if (!closing_ && !pendingTags_) saveSession();
+        } else if (wParam == clockTimer && player_.active() && !opening_) {
+            const auto last = playback_;
+            playback_ = player_.state();
+            if (playback_.playing != last.playing || playback_.duration != last.duration) {
+                syncSpectrum();
+                if (!IsIconic(window_)) refresh();
+            } else if (!IsIconic(window_) && (playback_.playing || playback_.seconds != last.seconds)) {
+                auto area=pixelBounds(progressBounds());
+                InvalidateRect(window_,&area,FALSE);
+            }
+        } else if (wParam == noticeTimer || wParam == tipTimer) {
+            KillTimer(window_, wParam);
+            if (wParam == noticeTimer) notice_.clear();
+            else showTip_ = true;
+            refresh();
+        }
+        return 0;
+    case WM_QUERYENDSESSION: saveSession(); return TRUE;
+    case WM_CLOSE:
+        if (drag_.active()) endDrag(false);
+        closing_=true;
+        saveSession();
+        closeEditor();
+        DestroyWindow(window_);
+        return 0;
+    case WM_DESTROY:
+        if (!closing_) saveSession();
+        closing_=true;
+        stop();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window_, message, wParam, lParam);
+}
+
+LRESULT CALLBACK playerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCALCSIZE) {
+        if (wParam && IsZoomed(hwnd)) {
+            auto& r = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0];
+            MONITORINFO info{sizeof(info)};
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info);
+            r = info.rcWork;
+        }
+        return 0;
+    }
+    auto app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_GETMINMAXINFO) {
+        auto& sizing = *reinterpret_cast<MINMAXINFO*>(lParam);
+        const int dpi = GetDpiForWindow(hwnd);
+        if (app && app->isMini()) {
+            sizing.ptMinTrackSize = {MulDiv(Layout::miniWidth,dpi,96),MulDiv(Layout::miniHeight,dpi,96)};
+            sizing.ptMaxTrackSize = sizing.ptMinTrackSize;
+        } else sizing.ptMinTrackSize = {MulDiv(728,dpi,96), MulDiv(510,dpi,96)};
+        return 0;
+    }
+    if (!app) return DefWindowProcW(hwnd, message, wParam, lParam);
+    try {
+        return app->handle(message, wParam, lParam);
+    } catch (const winrt::hresult_error& e) {
+        MessageBoxW(hwnd, e.message().c_str(), L"MyMusic", MB_OK | MB_ICONERROR);
+        PostQuitMessage(1);
+    } catch (const std::exception&) {
+        PostQuitMessage(1);
+    }
+    return 0;
+}

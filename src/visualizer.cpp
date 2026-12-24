@@ -1,0 +1,253 @@
+#include "app.h"
+#include <algorithm>
+#include <cmath>
+
+namespace {
+using spectrum::Style;
+
+Color flowingColor(float phase,bool dark) {
+    constexpr std::array day{0x0EABACu,0x278BE6u,0x5554EFu,0x9540E4u,0xDA3EA0u,0xF5666Bu,0xF6A335u,0x10B692u};
+    constexpr std::array night{0x4FF4E6u,0x58BCFFu,0x818BFFu,0xC38BFFu,0xFF72CFu,0xFF899Du,0xFFD270u,0x4FEBA4u};
+    const auto& palette=dark?night:day;
+    float position=(phase-std::floor(phase))*palette.size();
+    auto index=static_cast<size_t>(position);
+    auto a=palette[index%palette.size()],b=palette[(index+1)%palette.size()];
+    auto channel=[&](int shift) {
+        return static_cast<Color>(std::lround(std::lerp(float((a>>shift)&255),float((b>>shift)&255),position-index)));
+    };
+    return (channel(16)<<16)|(channel(8)<<8)|channel(0);
+}
+
+// Both the idle button and style thumbnails use a stationary icon. During
+// playback the renderer always reads the actual, clock-aligned spectrum.
+spectrum::Display icon(int count) {
+    constexpr std::array shape{.23f,.52f,.88f,.44f,.68f,.98f,.62f,.30f};
+    spectrum::Display result;
+    for (int i=0;i<count;++i) {
+        const float x=float(i)*(shape.size()-1)/(count-1);
+        const auto a=static_cast<size_t>(x);
+        result.bars[i]=std::lerp(shape[a],shape[std::min(a+1,shape.size()-1)],x-a);
+        result.peaks[i]=std::min(1.f,result.bars[i]+(i%2?.1f:.32f));
+        result.velocity[i]=1.3f;
+    }
+    return result;
+}
+
+void paintSpectrum(Graphics& g,const Theme& theme,Rect r,Style style,int count,
+                   const spectrum::Display& levels,bool compact,float opacity) {
+    const auto ink=theme.accent;
+    const float step=r.width()/count;
+    const float base=compact?1.5f:2.5f;
+    const auto span=r.height()-base;
+    const float width=std::min(compact?10.f:18.f,step*(step<6?.64f:.68f));
+    auto center=[&](int i) {return r.left+(i+.5f)*step;};
+    if (style==Style::wave) {
+        std::array<Point,spectrum::maximum+2> curve{};
+        curve[0]={r.left,r.bottom};
+        curve[count+1]={r.right,r.bottom};
+        auto trace=[&](const spectrum::Levels& bins,float strength) {
+            for (int i=0;i<count;++i)
+                curve[i+1]={center(i),r.bottom-base-span*bins[i]};
+            g.wave(std::span(curve).first(count+2),ink,compact?1.35f:2.1f,opacity*strength);
+        };
+        if (!compact) trace(levels.peaks,.23f);
+        trace(levels.bars,1.f);
+        return;
+    }
+
+    for (int i=0;i<count;++i) {
+        const float x=center(i),value=levels.bars[i];
+        const float h=base+span*value;
+        const float top=r.bottom-h;
+        const float alpha=opacity*(.46f+.54f*value);
+        const float radius=std::min({compact?2.5f:4.f,h*.5f,width*.5f});
+        switch (style) {
+        case Style::prism: {
+            const auto color=flowingColor(.72f*i/(count-1)-levels.phase,theme.dark());
+            auto bar=box(x,r.bottom-h/2,width,h);
+            if (!compact && value>.1f) {
+                g.fill(bar.inset(-3),color,radius+3,alpha*.07f);
+                g.fill(bar.inset(-1.4f),color,radius+1.4f,alpha*.16f);
+            }
+            g.fill(bar,color,radius,opacity*(.43f+.57f*std::sqrt(value)));
+            if (!compact && h>8 && width>5)
+                g.fill(box(x,top+2.1f,width-4,1.5f),0xffffff,.75f,alpha*.34f);
+            break;
+        }
+        case Style::fall: {
+            // The stem follows the band. A detached peak gains speed as it
+            // falls and leaves a trail proportional to its downward speed.
+            const auto size=std::min(compact?1.9f:3.2f,width*.46f);
+            const auto head=r.bottom-size-(r.height()-2*size)*levels.peaks[i];
+            const auto stem=std::min(width*.82f,compact?3.f:7.f);
+            g.fill(box(x,r.bottom-h/2,stem,h),ink,std::min(radius,stem/2),alpha*.48f);
+            for (int j=1;j<=3;++j) {
+                float y=head-j*std::min(levels.velocity[i],2.8f)*size*.72f;
+                if (y<head-size && y>r.top)
+                    g.circle(x,y,size*(1-.17f*j),ink,opacity*(.46f-.11f*j));
+            }
+            if (!compact) g.circle(x,head,size+2,ink,alpha*.16f);
+            g.circle(x,head,size,ink,opacity);
+            break;
+        }
+        case Style::classic:
+            g.fill(box(x,r.bottom-h/2,width,h),ink,radius,alpha);
+            break;
+        case Style::mirror: {
+            const auto w=std::min(width,compact?3.4f:10.f);
+            const auto half=h*.5f;
+            const float round=std::min(w,half)*.5f;
+            g.fill(box(x,r.cy()+half*.5f,w,half),ink,round,alpha*.47f);
+            g.fill(box(x,r.cy()-half*.5f,w,half),ink,round,alpha);
+            break;
+        }
+        case Style::dots: {
+            const int rows=compact?4:7;
+            const float unit=r.height()/rows;
+            const float dot=std::min(unit,step)*.38f;
+            const int columns=std::clamp(static_cast<int>(width/unit),1,4);
+            for (int j=0;j<rows;++j) {
+                const float light=std::clamp(value*(rows-1)+1-j,0.f,1.f);
+                if (!light) break;
+                for (int k=0;k<columns;++k)
+                    g.circle(x+(k-(columns-1)*.5f)*unit,r.bottom-(j+.5f)*unit,dot,ink,
+                             opacity*light*(.52f+.48f*j/(rows-1)));
+            }
+            break;
+        }
+        case Style::wave: break;
+        }
+    }
+}
+}
+
+void App::syncSpectrum() {
+    spectrum_={};
+    spectrumTick_=GetTickCount64();
+    syncPlaybackTimers(IsIconic(window_)!=FALSE);
+}
+
+void App::syncPlaybackTimers(bool minimized) {
+    const bool visible=lib_.session.showSpectrum && !minimized;
+    player_.enableSpectrum(visible);
+    const bool running=playback_.playing && !opening_ && !closing_ && !minimized;
+    if (running) SetTimer(window_,clockTimer,130,nullptr);
+    else KillTimer(window_,clockTimer);
+    if (visible && running) SetTimer(window_,spectrumTimer,33,nullptr);
+    else KillTimer(window_,spectrumTimer);
+}
+
+void App::toggleSpectrum() {
+    auto& s=lib_.session;
+    s.showSpectrum=!s.showSpectrum;
+    if (panel_==Panel::spectrum) openPanel(Panel::none);
+    if (focus_.control==Control::visualizer) focus_={Control::spectrumToggle};
+    layout();
+    syncSpectrum();
+    if (s.showSpectrum && playback_.playing)
+        spectrum_.update(player_.spectrumAtPlayback(s.spectrumBands),.06f);
+    hover_=hit(cursor_);
+    refresh();
+}
+
+void App::setSpectrumHeight(int height) {
+    auto& s=lib_.session;
+    auto& value=mini_?s.miniSpectrumHeight:s.spectrumHeight;
+    const auto range=mini_?spectrum::miniHeight:spectrum::mainHeight;
+    height=std::clamp(height,range.low,range.high);
+    if (height==value) return;
+    value=height;
+    layout();
+    refresh();
+}
+
+void App::setSpectrum(int bands) {
+    auto& session=lib_.session;
+    bands=std::clamp(bands,spectrum::minimum,spectrum::maximum);
+    if (bands==session.spectrumBands) return;
+    session.spectrumBands=bands;
+    const auto phase=spectrum_.phase;
+    spectrum_={};
+    spectrum_.phase=phase;
+    if (session.showSpectrum && playback_.playing) spectrum_.update(player_.spectrumAtPlayback(bands),.06f);
+    refresh();
+}
+
+void App::selectSpectrumStyle(int index) {
+    if (index<0 || index>=static_cast<int>(spectrum::styleNames.size())) return;
+    lib_.session.spectrumStyle=static_cast<Style>(index);
+    refresh();
+}
+
+RECT App::pixelBounds(Rect r) const {
+    return {static_cast<LONG>(std::floor(r.left*scale_)),static_cast<LONG>(std::floor(r.top*scale_)),
+            static_cast<LONG>(std::ceil(r.right*scale_)),static_cast<LONG>(std::ceil(r.bottom*scale_))};
+}
+
+void App::updateSpectrum() {
+    if (!lib_.session.showSpectrum || !playback_.playing || opening_ || IsIconic(window_)) return;
+    const auto now=GetTickCount64();
+    const float elapsed=static_cast<float>(std::min<ULONGLONG>(now-spectrumTick_,250))*.001f;
+    spectrumTick_=now;
+    const auto before=spectrum_;
+    spectrum_.update(player_.spectrumAtPlayback(lib_.session.spectrumBands),elapsed);
+    auto style=lib_.session.spectrumStyle;
+    if (before.bars!=spectrum_.bars || before.peaks!=spectrum_.peaks ||
+        (style==Style::prism && before.phase!=spectrum_.phase)) {
+        auto area=pixelBounds(ui_[Control::visualizer]);
+        InvalidateRect(window_,&area,FALSE);
+    }
+}
+
+void App::drawSpectrum() {
+    const auto& t=palette();
+    const auto r=ui_[Control::visualizer];
+    const bool hot=hover_.control==Control::visualizer || panel_==Panel::spectrum;
+    const auto count=lib_.session.spectrumBands;
+    const bool playingNow=playback_.playing && !opening_;
+    const auto style=lib_.session.spectrumStyle;
+    const auto plot=ui_.spectrumPlot(count,mini_);
+    g_.clip(r);
+    paintSpectrum(g_,t,plot,style,count,playingNow?spectrum_:icon(count),mini_,
+                  hot || playingNow?1.f:.78f);
+    g_.unclip();
+}
+
+void App::drawSpectrumPanel() {
+    using enum Control;
+    const auto& t=palette();
+    const auto r=ui_.panel;
+    const auto& s=lib_.session;
+    if (!mini_) g_.text(L"动态频谱",box(r.left+55,r.top+19,76,30),16,t.ink,600,Align::center);
+    if (hover_.control==dismiss) g_.fill(ui_.panelClose,t.hover,8);
+    g_.icon(Icon::close,ui_.panelClose.cx(),ui_.panelClose.cy(),15,t.secondary);
+
+    const auto sample=icon(8);
+    for (int i=0;i<static_cast<int>(spectrum::styleNames.size());++i) {
+        const auto b=ui_.spectrumStyles[i];
+        const auto style=static_cast<Style>(i);
+        const bool selected=s.spectrumStyle==style;
+        const bool hot=hover_==Hit{spectrumStyle,i};
+        g_.fill(b,selected?t.light:hot?t.rail:t.hover,8);
+        if (selected) g_.outline(b.inset(.5f),t.accent,8,1.3f);
+        const auto plot=box(b.cx(),b.top+(mini_?11.f:12.f),mini_?40.f:52.f,mini_?12.f:14.f);
+        paintSpectrum(g_,t,plot,style,8,sample,true,1);
+        g_.text(spectrum::styleNames[i],box(b.cx(),b.bottom-11,b.width()-2,20),
+                mini_?11.f:12.f,selected?t.accent:t.ink,selected?600:500,Align::center);
+    }
+    auto adjust=[&](Rect bar,Control control,const wchar_t* label,int value,int low,int high) {
+        g_.text(label,box(bar.left-25,bar.cy(),36,24),12,t.secondary,500,Align::center);
+        g_.text(std::to_wstring(value),box(bar.right+(mini_?19.f:23.f),bar.cy(),28,24),13,t.accent,600,Align::center);
+        drawSlider(bar,double(value-low)/(high-low),true,hover_.control==control || pressed_.control==control);
+    };
+    adjust(ui_.spectrumBar,spectrumSlider,L"分段",s.spectrumBands,spectrum::minimum,spectrum::maximum);
+    const auto range=mini_?spectrum::miniHeight:spectrum::mainHeight;
+    adjust(ui_.spectrumHeightBar,spectrumHeight,L"高度",mini_?s.miniSpectrumHeight:s.spectrumHeight,range.low,range.high);
+    for (int i=0;i<static_cast<int>(spectrum::choices.size());++i) {
+        const auto b=ui_.spectrumChoices[i];
+        const auto value=spectrum::choices[i];
+        const bool selected=s.spectrumBands==value;
+        g_.fill(b,selected?t.accent:hover_==Hit{spectrumPreset,i}?t.light:t.hover,8);
+        g_.text(std::to_wstring(value),b,13,selected?onAccent():t.ink,500,Align::center);
+    }
+}

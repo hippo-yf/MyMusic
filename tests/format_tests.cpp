@@ -1,0 +1,199 @@
+// Manual test for the twelve 48 kHz stereo clips from create_format_samples.py.
+// Use the same core as MyMusic. No FFmpeg library, user playlist or visible UI.
+#include "library.h"
+#include "pcm_reader.h"
+#include "player.h"
+#include <winrt/base.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+
+namespace fs=std::filesystem;
+namespace {
+struct Result {
+    unsigned rate{},channels{};
+    double decoded{},duration{},rms{-1},peak{},seekOrigin{-1},correlation{};
+    bool stereo{},opened{},play{},pause{},resume{},speed{},ended{},seek{};
+    HRESULT decoderError{},seekError{},playbackError{};
+    const char* stage="open";
+
+    bool pass() const {
+        return stereo && rms>0 && opened && play && pause && resume && speed && ended && seek &&
+               std::abs(duration-decoded)<.15 && std::abs(seekOrigin-4.)<.15 && correlation>.9;
+    }
+};
+
+void decode(const fs::path& file,Result& r) {
+    try {
+        PcmReader reader(file);
+        r.rate=reader.rate();
+        r.channels=reader.channels();
+        if (r.channels!=2 || r.rate!=48000) return;
+        std::array<float,PcmReader::blockBytes/sizeof(float)> block;
+        uint64_t frames=0;
+        double power[2][2]{};
+        while (auto n=reader.read(block,{})) {
+            for (size_t i=0;i<n;i+=2,++frames) {
+                // Leave margins for encoder delay and padding.
+                auto second=frames/r.rate;
+                auto offset=frames%r.rate;
+                if (second>1 || offset<r.rate/10 || offset>=r.rate*65/100) continue;
+                for (int c=0;c<2;++c) power[second][c]+=double(block[i+c])*block[i+c];
+            }
+        }
+        r.decoded=static_cast<double>(frames)/r.rate;
+        r.stereo=reader.atEnd() && std::abs(r.decoded-8)<.3 &&
+                 power[0][0]>1 && power[1][1]>1 &&
+                 power[0][0]>64*power[0][1] && power[1][1]>64*power[1][0];
+    } catch (...) {r.decoderError=winrt::to_hresult().value;return;}
+
+    // The playback clock starts at the requested time. Independently count
+    // the decoded frames remaining after a seek to check the actual offset.
+    try {
+        PcmReader reader(file);
+        std::array<float,PcmReader::blockBytes/sizeof(float)> block;
+        reader.read(block,{});
+        reader.seek(4.);
+        uint64_t remaining=0;
+        std::array<float,PcmReader::blockBytes/sizeof(float)> probe{};
+        while (auto n=reader.read(block,{})) {
+            if (remaining==block.size()) probe=block;
+            remaining+=n;
+        }
+        if (!reader.atEnd() || remaining<2*block.size()) return;
+        const auto total=static_cast<uint64_t>(std::llround(r.decoded*r.rate))*r.channels;
+        if (total<remaining) return;
+        r.seekOrigin=static_cast<double>(total-remaining)/(r.channels*r.rate);
+
+        // Match the second post-seek PCM block against a sequential decode
+        // to verify that the frame count identifies the correct music.
+        PcmReader original(file);
+        for (uint64_t skip=total-remaining+block.size();skip;) {
+            const auto n=original.read(std::span(block).first(std::min<uint64_t>(skip,block.size())),{});
+            if (!n) return;
+            skip-=n;
+        }
+        if (original.read(block,{})!=probe.size()) return;
+        double a=0,b=0,dot=0;
+        for (size_t i=0;i<probe.size();++i) {
+            a+=double(block[i])*block[i];
+            b+=double(probe[i])*probe[i];
+            dot+=double(block[i])*probe[i];
+        }
+        if (a>0 && b>0) r.correlation=dot/std::sqrt(a*b);
+    } catch (...) {r.seekError=winrt::to_hresult().value;}
+}
+
+void play(Player& player,HWND window,const fs::path& file,Result& r) {
+    auto wait=[&](auto ready,ULONGLONG time=5000) {
+        const auto limit=GetTickCount64()+time;
+        do {
+            MSG m{};
+            while (PeekMessageW(&m,window,WM_APP,WM_APP+32,PM_REMOVE)) {
+                if (!player.accepts(m.wParam)) continue;
+                if (m.message==Player::failed) winrt::throw_hresult(static_cast<HRESULT>(m.lParam));
+                if (m.message==Player::opened) r.opened=true;
+                if (m.message==Player::ended && player.acceptsEnd(m.wParam,m.lParam)) r.ended=true;
+            }
+            if (ready(player.state())) return;
+            MsgWaitForMultipleObjects(0,nullptr,FALSE,10,QS_ALLINPUT);
+        } while (GetTickCount64()<limit);
+        winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+    };
+    try {
+        winrt::check_hresult(player.open(file,0.));
+        wait([&](auto){return r.opened;},8000);
+        r.duration=player.state().duration;
+        if (player.state().gain!=0.) winrt::throw_hresult(E_UNEXPECTED);
+        r.stage="play";
+        winrt::check_hresult(player.play(true));
+        wait([](auto s){return s.playing && s.seconds>.25;});
+        r.play=true;
+        r.stage="pause";
+        winrt::check_hresult(player.play(false));
+        const auto then=GetTickCount64();
+        const auto paused=player.state().seconds;
+        wait([&](auto){return GetTickCount64()-then>150;});
+        auto state=player.state();
+        r.pause=!state.playing && std::abs(state.seconds-paused)<.05;
+        r.stage="resume";
+        winrt::check_hresult(player.play(true));
+        wait([&](auto s){return s.playing && s.seconds>paused+.2;});
+        r.resume=true;
+        r.stage="speed";
+        winrt::check_hresult(player.setRate(3.));
+        const auto start=player.state().seconds;
+        const auto at=GetTickCount64();
+        wait([&](auto){return GetTickCount64()-at>=500;});
+        state=player.state();
+        r.speed=std::abs(state.rate-3.)<.001 &&
+                std::abs(state.seconds-start-.003*(GetTickCount64()-at))<.35;
+        r.stage="end";
+        wait([&](auto){return r.ended;},9000);
+        winrt::check_hresult(player.play(false));
+        if (std::abs(player.state().seconds-8.)>.3) {
+            r.ended=false;
+            winrt::throw_hresult(E_UNEXPECTED);
+        }
+
+        // A failed seek must not obscure whether ordinary playback reached EOF.
+        r.stage="seek";
+        if (!player.state().canSeek || r.duration<4.5) winrt::throw_hresult(E_NOTIMPL);
+        winrt::check_hresult(player.setRate(1.));
+        winrt::check_hresult(player.seek(4.));
+        wait([](auto s){return s.queuedBytes && std::abs(s.seconds-4.)<.05;});
+        winrt::check_hresult(player.play(true));
+        wait([](auto s){return s.playing && s.seconds>=4.25;});
+        r.seek=player.state().seconds<4.75;
+        r.stage="done";
+    } catch (...) {r.playbackError=winrt::to_hresult().value;}
+    player.close();
+}
+}
+
+int wmain(int argc,wchar_t** argv) {
+    if (argc!=2) {
+        std::cerr<<"Usage: format_tests <directory of the twelve generated clips>\n";
+        return 2;
+    }
+    winrt::init_apartment();
+    auto hwnd=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
+    if (!hwnd) return 2;
+    constexpr int expectedFiles=12;
+    int passed=0;
+    {
+        Playlist tracks;
+        tracks.append(collectAudio({fs::absolute(argv[1])},false));
+        std::cout<<"Imported "<<tracks.size()<<" files. Device gain = 0.\n";
+        Player player(hwnd);
+        for (const auto& track:tracks.items) {
+            const auto& path=track.path;
+            Result result;
+            decode(path,result);
+            auto level=measureFile(path);
+            result.rms=level.rms;
+            result.peak=level.peak;
+            play(player,hwnd,path,result);
+            if (result.pass()) ++passed;
+            std::cout<<std::fixed<<std::setprecision(5)
+                     <<winrt::to_string(path.filename().native())
+                     <<" rate="<<result.rate<<" channels="<<result.channels
+                     <<" decoded="<<result.decoded<<" stereo="<<result.stereo
+                     <<" rms="<<result.rms<<" peak="<<result.peak<<" duration="<<result.duration
+                     <<" open="<<result.opened<<" play="<<result.play<<" pause="<<result.pause
+                     <<" resume="<<result.resume<<" speed="<<result.speed<<" end="<<result.ended
+                     <<" seek="<<result.seek<<" seekOrigin="<<result.seekOrigin<<" corr="<<result.correlation<<" stage="<<result.stage
+                     <<std::hex<<" decoderHR=0x"<<static_cast<unsigned long>(result.decoderError)
+                     <<" seekHR=0x"<<static_cast<unsigned long>(result.seekError)
+                     <<" playerHR=0x"<<static_cast<unsigned long>(result.playbackError)
+                     <<std::dec<<" "<<(result.pass()?"PASS":"CHECK")<<std::endl;
+        }
+        std::cout<<passed<<" complete passes out of "<<tracks.size()<<std::endl;
+        if (tracks.size()!=expectedFiles) passed=0;
+    }
+    DestroyWindow(hwnd);
+    winrt::uninit_apartment();
+    return passed==expectedFiles?0:1;
+}

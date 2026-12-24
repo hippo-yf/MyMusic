@@ -1,0 +1,30 @@
+#include <winres.h>
+#include "mymusic_version.h"
+#pragma code_page(65001)
+
+101 ICON "MyMusic.ico"
+1 VERSIONINFO
+FILEVERSION MYMUSIC_VERSION_RC
+PRODUCTVERSION MYMUSIC_VERSION_RC
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", MYMUSIC_AUTHOR
+            VALUE "FileDescription", "MyMusic"
+            VALUE "FileVersion", MYMUSIC_VERSION
+            VALUE "InternalName", "MyMusic"
+            VALUE "OriginalFilename", "MyMusic.exe"
+            VALUE "ProductName", "MyMusic"
+            VALUE "ProductVersion", MYMUSIC_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

@@ -1,0 +1,77 @@
+#pragma once
+#include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+#include <map>
+#include <string_view>
+#include <span>
+#include <tuple>
+#include <vector>
+
+using Color = unsigned;
+using Point = D2D1_POINT_2F;
+struct Rect {
+    float left{}, top{}, right{}, bottom{};
+    float width() const { return right - left; }
+    float height() const { return bottom - top; }
+    float cx() const { return (left + right) / 2; }
+    float cy() const { return (top + bottom) / 2; }
+    bool contains(Point p) const {
+        return p.x >= left && p.x < right && p.y >= top && p.y < bottom;
+    }
+    Rect inset(float n) const { return {left + n, top + n, right - n, bottom - n}; }
+    D2D1_RECT_F native() const { return {left, top, right, bottom}; }
+};
+inline Rect box(float x, float y, float w, float h) {
+    return {x - w / 2, y - h / 2, x + w / 2, y + h / 2};
+}
+
+enum class Align { left, center, right };
+enum class Icon {
+    wave, add, folder, trash, more, close, minimize, maximize, restore,
+    play, pause, previous, next, order, loop, repeat, shuffle, speaker, muted, note,
+    reverse, pin, unpin, mini, expand, equalizer, sun, moon, refresh, chevron, down
+};
+
+class Graphics {
+public:
+    Graphics();
+    bool begin(HWND window, float scale, bool& partial);
+    void end();
+    void clip(Rect r);
+    void unclip();
+    void fill(Rect r, Color c, float radius = 0, float opacity = 1);
+    void gradient(Rect r, Color top, Color bottom);
+    void outline(Rect r, Color c, float radius, float width = 1);
+    void circle(float x, float y, float radius, Color c, float opacity = 1);
+    void line(Point a, Point b, Color c, float width = 1.6f);
+    void path(std::initializer_list<Point> points, Color c, float stroke = 0);
+    void wave(std::span<const Point> points,Color color,float width,float opacity);
+    void text(std::wstring_view value, Rect r, float size, Color color,
+              int weight = 400, Align align = Align::left);
+    void icon(Icon icon, float x, float y, float size, Color color);
+    void logo(Rect bounds,Color background,Color ink);
+    HICON windowIcon(int size,Color background,Color ink) const;
+    void cover(Rect r);
+    void changeCover(std::vector<unsigned char> bytes);
+    void emptyArt(float x, float y, Color accent, Color light);
+
+private:
+    friend class ViewTest;
+    template<typename T> using Ptr = Microsoft::WRL::ComPtr<T>;
+    ID2D1SolidColorBrush* brush(Color c, float opacity = 1);
+    Ptr<ID2D1Bitmap> artwork();
+    Ptr<ID2D1Factory> factory_;
+    Ptr<IDWriteFactory> fonts_;
+    Ptr<ID2D1HwndRenderTarget> windowTarget_;
+    Ptr<ID2D1RenderTarget> target_;
+    Ptr<ID2D1SolidColorBrush> brush_;
+    Ptr<ID2D1LinearGradientBrush> gradient_;
+    Color gradientTop_{},gradientBottom_{};
+    Ptr<ID2D1StrokeStyle> rounded_;
+    Ptr<ID2D1Bitmap> cover_, fallback_;
+    std::vector<unsigned char> encoded_;
+    using Key = std::tuple<float, int, Align, bool>;
+    std::map<Key, Ptr<IDWriteTextFormat>> formats_;
+};
