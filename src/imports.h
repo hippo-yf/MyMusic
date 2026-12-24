@@ -1,5 +1,6 @@
 #pragma once
 #include "library.h"
+#include "lyrics.h"
 #include <windows.h>
 #include <condition_variable>
 #include <deque>
@@ -30,7 +31,10 @@ public:
     void cover(std::filesystem::path path, std::filesystem::path playlist,
                std::function<void(ImageBytes,std::string)> done);
     void deliver();
-    void browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done);
+    void browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done,
+                bool lyricsOnly=false);
+    void loadLyrics(std::filesystem::path path,std::filesystem::path manual,
+                    std::function<void(lyrics::Sheet)> done);
 
 private:
     using Completion = std::function<void()>;
@@ -43,5 +47,6 @@ private:
     std::condition_variable_any signal_;
     std::deque<Job> pending_;
     std::deque<Completion> results_;
+    std::stop_source lyricRequest_;
     std::jthread thread_; // Must join before the queues are destroyed.
 };

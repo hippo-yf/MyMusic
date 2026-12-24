@@ -10,9 +10,9 @@
 LRESULT CALLBACK playerWindowProc(HWND,UINT,WPARAM,LPARAM);
 
 enum class Control {
-    none, sound, mute, volume, matchVolume, splitter, seek, spectrumToggle, visualizer, mode, previous, play, next, speed,
+    none, sound, mute, volume, matchVolume, splitter, seek, spectrumToggle, lyricToggle, visualizer, mode, previous, play, next, speed,
     add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
-    scrollbar, row, remove, group, groupPlay, groupRefresh, groupMore, groupAdd,
+    lyricMenu, lyric, scrollbar, row, remove, group, groupPlay, groupRefresh, groupMore, groupAdd,
     panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumPreset, spectrumStyle,
     band, eqCount, eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
     color, choice, projectLink, checkUpdate, accept, cancel, recursive, browseUp, browsePath,
@@ -20,7 +20,8 @@ enum class Control {
 };
 enum class Panel { none, rate, eq, colors, volume, spectrum, commands, confirm, info, about, edit, picker };
 enum class Action { start, details, sortNumbers, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
-                    togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset };
+                    togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset,
+                    chooseLyrics, automaticLyrics, reloadLyrics, earlierLyrics, laterLyrics, resetLyrics };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
     Row row{};
@@ -39,7 +40,7 @@ struct Popup {
 struct Picker {
     static constexpr float rowHeight=35;
     int destination{},anchor=-1,cursor=-1;
-    bool loading{},recursive{};
+    bool loading{},recursive{},lyricsOnly{};
     float scroll{},grab{};
     std::filesystem::path folder;
     std::vector<BrowserEntry> entries,places;
@@ -122,7 +123,7 @@ struct Layout {
     Rect groupButton(Control control,int index,float offset) const;
     Rect spectrumPlot(int bands,bool compact) const;
     void arrange(float width, float height, int count, bool mini, Panel open, const Session& session,
-                 int eqBands=Bands::initial,int presetCount=0);
+                 int eqBands=Bands::initial,int presetCount=0,int lyricRows=0);
 };
 
 class App {
@@ -202,7 +203,8 @@ private:
     bool showTip_{}, pinned_{}, mini_{};
     WINDOWPLACEMENT big_{sizeof(WINDOWPLACEMENT)};
     Panel panel_ = Panel::none;
-    static constexpr UINT_PTR clockTimer = 1, tipTimer = 2, noticeTimer = 3, cacheTimer=4, dragTimer=5, spectrumTimer=6;
+    static constexpr UINT_PTR clockTimer = 1, tipTimer = 2, noticeTimer = 3, cacheTimer=4, dragTimer=5, spectrumTimer=6,
+                              lyricTimer=7;
 
     void refresh() { InvalidateRect(window_, nullptr, FALSE); }
     const Theme& palette() const { return themes[lib_.theme]; }
@@ -249,10 +251,28 @@ private:
     void pickerSelect(int index,bool extend,bool toggle);
     void choosePaths(bool currentFolder=false);
     void popupKey(UINT code);
-    void openPicker(int destination);
+    void openPicker(int destination,bool lyricsOnly=false);
     void popupClick(Hit hit);
     static constexpr UINT editEnter=WM_APP+6,editEsc=WM_APP+7;
     void updateCover();
+    lyrics::Sheet lyrics_;
+    std::filesystem::path lyricTrack_;
+    int lyricBrowse_=-1,lyricDelay_{};
+    bool lyricLoading_{},lyricScrolling_{};
+    int64_t lyricPaintTime_{};
+    int lyricRows();
+    void toggleLyrics();
+    void loadLyrics(std::optional<std::filesystem::path> selected=std::nullopt);
+    void saveLyrics(std::filesystem::path path,int delay);
+    void drawLyrics();
+    bool lyricsChanged();
+    void adjustLyrics(int delay);
+    int64_t lyricTime();
+    int lyricCenter(int64_t time) const;
+    void scrollLyrics(int steps);
+    void clickLyrics();
+    void lyricOptions();
+    void lyricAction(Action action);
     void add(Paths paths, bool startPlaying, bool askFolders = true, int destination = 0, bool startup = false);
     void choose(bool folder, int destination = 0);
     void nameGroup(int id = 0);

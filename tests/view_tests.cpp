@@ -3,6 +3,7 @@
 #include <wincodec.h>
 #include <winrt/base.h>
 #include <iostream>
+#include <fstream>
 #include <cmath>
 
 using winrt::check_hresult;
@@ -20,7 +21,8 @@ class ViewTest {
         app.lib_.theme=theme;
         app.panel_=panel;
         app.ui_.arrange(static_cast<float>(w),static_cast<float>(h),static_cast<int>(app.rows_.size()),
-                        app.mini_,panel,app.lib_.session,app.lib_.gains.size(),static_cast<int>(app.lib_.userPresets.size()));
+                        app.mini_,panel,app.lib_.session,app.lib_.gains.size(),static_cast<int>(app.lib_.userPresets.size()),
+                        app.lyricRows());
         if (panel>=Panel::commands) app.positionPopup();
         auto& g=app.g_;
         g.brush_.Reset();
@@ -110,7 +112,7 @@ class ViewTest {
         };
         app.playback_.seconds=0;
         draw(false);
-        for (const double position:{123.,2.,188.,0.}) {
+        for (const double position:{123.,2.,51.2,51.8,52.2,53.1,188.,0.}) {
             app.playback_.seconds=position;
             const auto tick=draw(true);
             const auto full=draw(false);
@@ -166,8 +168,12 @@ class ViewTest {
         };
         const auto original=ui[spectrumToggle];
         const float art=ui.art.height();
-        require(original.cx()==ui[seek].cx() && original.top>=ui[seek].bottom &&
-                original.bottom<ui[play].top,"separate switch below the progress bar");
+        require((original.cx()+ui[lyricToggle].cx())/2==ui[seek].cx() && original.right<ui[lyricToggle].left &&
+                original.top>=ui[seek].bottom && original.bottom<ui[play].top,"switches centered below the progress bar");
+        tap(ui[lyricToggle]);
+        require(!s.showLyrics && s.showSpectrum && ui[lyricToggle].width()>0,"toggle lyrics even without a track");
+        tap(ui[lyricToggle]);
+        require(s.showLyrics && s.showSpectrum,"restore lyrics independently of the spectrum");
         tap(original);
         require(!s.showSpectrum && !ui[visualizer].width() && ui.art.height()>art &&
                 app.hit({original.cx(),original.cy()})==Hit{spectrumToggle},"hidden chart leaves switch in place");
@@ -225,6 +231,10 @@ class ViewTest {
         require(!s.showSpectrum && !ui[visualizer].width() && sameWindow(),"hide without resizing mini");
         tap(ui[spectrumToggle]);
         require(s.showSpectrum && sameWindow(),"reopen spectrum without resizing mini");
+        tap(ui[lyricToggle]);
+        require(!s.showLyrics && s.showSpectrum && sameWindow(),"hide lyrics without resizing mini");
+        tap(ui[lyricToggle]);
+        require(s.showLyrics && sameWindow(),"restore lyrics in mini");
         app.setSpectrum(spectrum::initial);
         app.setSpectrumHeight(spectrum::miniHeight.initial);
         app.toggleMini();
@@ -313,7 +323,7 @@ class ViewTest {
                 !ui.hasList() && !ui[splitter].width() && !ui[add].width() && !ui[clearAll].width(),
                 "hiding the playlist keeps the current playback");
         render(L"solo-min.png",300,510);
-        for (auto c:{play,next,previous,mode,speed,sound,seek,visualizer,spectrumToggle,theme,
+        for (auto c:{play,next,previous,mode,speed,sound,seek,visualizer,spectrumToggle,lyricToggle,theme,
                      appearance,equalizer,about,playlist,pin,mini,minimize,maximize,close}) {
             const auto b=ui[c];
             require(b.width()>0 && b.left>=0 && b.right<=ui.width && b.top>=0 && b.bottom<=ui.height &&
@@ -340,6 +350,112 @@ class ViewTest {
         app.click({playlist});
         require(!app.playlistHidden() && app.playing() && lib.current()==now && app.playback_.seconds==seconds,
                 "show the playlist without changing playback");
+    }
+
+    void lyricControls(const std::filesystem::path& file) {
+        using enum Control;
+        auto& ui=app.ui_;
+        auto& settings=app.lib_.session;
+        const auto before=settings;
+        const auto sample=std::filesystem::path(file.native()+L".lrc");
+        require(!std::filesystem::exists(sample),"isolated test lyrics");
+        std::ofstream(sample,std::ios::binary)<<"[00:45]序章  ·  沿海公路\n"
+                "[00:51]<00:51>第一章<00:51.6>　南方<00:53>的小镇\n[00:55]第二章　海上日落";
+        auto waitForLyrics=[&] {
+            for (int i=0;i<250 && app.lyricLoading_;++i) {
+                Sleep(10);
+                app.imports_.deliver();
+            }
+            require(!app.lyricLoading_,"lyric load completed");
+        };
+        app.click({lyricToggle});
+        app.loadLyrics(sample);
+        waitForLyrics();
+        require(settings.showLyrics && app.lyrics_.lines.size()==3 && app.lyrics_.timed &&
+                app.lib_.current()->lyricSettings->file==sample,"async manual lyrics");
+        auto frame=render(L"lyrics.png",856,640);
+        auto hit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
+        require(app.g_.fallback_ && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
+                hit(ui[lyric])==Hit{lyric} && hit(ui[lyricMenu])==Hit{lyricMenu},"lyrics below fallback cover");
+        checkClockRepaint(frame);
+        const float coverSize=ui.art.height();
+        const auto switchBefore=ui[lyricToggle];
+        const float seekY=ui[seek].cy();
+        app.click(hit(ui[lyricToggle]));
+        checkClockRepaint(render(L"lyrics-off.png",856,640));
+        require(!settings.showLyrics && settings.showSpectrum && !ui[lyric].width() && !ui[lyricMenu].width() &&
+                ui.art.height()>coverSize && hit(switchBefore)==Hit{lyricToggle} &&
+                ui[lyricToggle].cy()==switchBefore.cy() && ui[seek].cy()==seekY &&
+                app.playing() && app.playback_.seconds==52,"hidden lyrics release their space without affecting playback");
+        app.loadLyrics();
+        require(!app.lyricLoading_ && app.lyrics_.lines.empty(),"skip automatic loading while hidden");
+        app.key('L',false);
+        waitForLyrics();
+        require(settings.showLyrics && app.lyrics_.source==sample && app.lyricCenter(app.lyricTime())==1,
+                "shortcut restores the chosen file at the current position");
+        app.scrollLyrics(1);
+        require(app.lyricCenter(app.lyricTime())==2,"preview next line");
+        app.handle(WM_TIMER,App::lyricTimer,0);
+        require(app.lyricCenter(app.lyricTime())==1,"return to timed position");
+        app.click({lyricMenu});
+        require(app.panel_==Panel::commands && app.popup_.options.size()==6,"lyric options");
+        render(L"lyrics-menu.png",856,640,Panel::commands,4);
+        app.runOption(4);
+        require(app.lyricDelay_==100 && app.lib_.current()->lyricSettings->delay==100,"per-track timing");
+        app.opening_=true;
+        app.pendingSeek_=52;
+        app.cursor_={ui[lyric].cx(),ui[lyric].bottom-4};
+        app.click({lyric});
+        require(std::abs(app.pendingSeek_-55.1)<.001,"seek to the next line including its local delay");
+        app.opening_=false;
+        app.pendingSeek_=0;
+        app.cursor_={-1,-1};
+        app.picker_.lyricsOnly=true;
+        app.picker_.entries={{L"folder",L"字幕",true},{sample,L"测试.lrc",false},{L"test.srt",L"第一章.srt",false}};
+        app.pickerSelect(1,false,false);
+        app.pickerSelect(2,true,true);
+        app.popup_.title=L"选择歌词文件";
+        render(L"lyrics-picker.png",856,640,Panel::picker,3);
+        require(!ui.checkBox.width() && !ui.currentBtn.width() && app.picker_.selected==std::set<int>{2},
+                "single file lyric picker");
+        app.picker_={};
+        app.panel_=Panel::none;
+        app.notice_.clear();
+        settings.expanded.width=856;
+        settings.spectrumHeight=spectrum::mainHeight.high;
+        auto narrowFrame=render(L"lyrics-solo.png",300,510,Panel::none,4);
+        require(ui.art.top>=86 && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
+                ui[visualizer].bottom<ui.title.top && ui[play].bottom<ui.height,"lyrics and tallest graph fit");
+        checkClockRepaint(narrowFrame);
+        require(hit(ui[lyricToggle])==Hit{lyricToggle} && hit(ui[spectrumToggle])==Hit{spectrumToggle},
+                "both switches usable in the narrowest player");
+        settings.showSpectrum=false;
+        checkClockRepaint(render(L"lyrics-no-graph.png",385,584,Panel::none,3));
+        settings=before;
+        settings.miniSpectrumHeight=spectrum::miniHeight.high;
+        auto compact=render(L"lyrics-mini.png",Layout::miniWidth,Layout::miniHeight,Panel::none,3);
+        require(ui.art.bottom<ui[lyric].top && ui[visualizer].top>ui[pin].bottom &&
+                ui[visualizer].bottom<ui[lyric].top &&
+                ui[lyric].bottom<ui[seek].top,"mini lyrics fit below the cover");
+        checkClockRepaint(compact);
+        require(hit(ui[lyricToggle])==Hit{lyricToggle} && ui[spectrumToggle].right<ui[lyricToggle].left &&
+                ui[lyricToggle].right<ui[seek].left,"mini switches leave the slider available");
+        const auto miniSwitch=ui[lyricToggle];
+        app.click(hit(ui[lyricToggle]));
+        checkClockRepaint(render(L"lyrics-mini-off.png",Layout::miniWidth,Layout::miniHeight,Panel::none,3));
+        require(!settings.showLyrics && !ui[lyric].width() && hit(miniSwitch)==Hit{lyricToggle} &&
+                miniSwitch.cy()==ui[lyricToggle].cy(),
+                "mini switch stays available without lyrics");
+        app.click(hit(ui[lyricToggle]));
+        waitForLyrics();
+        require(app.lyricDelay_==100 && app.lyrics_.source==sample,"restored lyrics keep their offset");
+        std::filesystem::remove(sample);
+        app.mini_=false;
+        settings=before;
+        app.saveLyrics({},0);
+        app.lyrics_={};
+        app.hover_={};
+        app.popup_={};
     }
 
     void spectrumControls() {
@@ -713,6 +829,7 @@ public:
         spectrumPreview();
         app.rebuild(false);
         playlistLayout();
+        lyricControls(file);
         render(L"collections.png");
         require(app.rows_.size()==7,"visible tracks");
         spectrumControls();

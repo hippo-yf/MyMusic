@@ -1,4 +1,5 @@
 #include "playlist_binary.h"
+#include "lyrics.h"
 #include "cover_cache.h"
 #include <windows.h>
 #include <compressapi.h>
@@ -271,7 +272,12 @@ void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
 }
 
 void writeList(Output& out,Playlist& list,covers::Writer& artwork,std::ostream& file) {
-    const uint8_t flags=int(list.expanded) | (list.manualOrder<<1) | (list.folderName<<2);
+    // Keep the normal record layout unchanged. Only customized tracks need a
+    // path and a delay, and the text itself never belongs in the playlist.
+    std::vector<uint32_t> customized;
+    for (uint32_t i=0;i<list.items.size();++i)
+        if (list.items[i].lyricSettings) customized.push_back(i);
+    const uint8_t flags=int(list.expanded) | (list.manualOrder<<1) | (list.folderName<<2) | (!customized.empty()<<3);
     out.fields(flags,list.current,list.singlesBefore);
     out.count(list.folders.size());
     for (const auto& folder:list.folders) {
@@ -288,11 +294,19 @@ void writeList(Output& out,Playlist& list,covers::Writer& artwork,std::ostream& 
         writeTrack(out,t,prev,key);
         prev=&t;
     }
+    if (!customized.empty()) {
+        out.count(customized.size());
+        for (auto i:customized) {
+            const auto& prefs=*list.items[i].lyricSettings;
+            out.fields(i,prefs.delay);
+            out.text(prefs.file.native(),maxPath);
+        }
+    }
 }
 void readList(Input& in,Playlist& list,Revisions current) {
     uint8_t flags;
     in.fields(flags,list.current,list.singlesBefore);
-    check(flags<8);
+    check(flags<16);
     list.expanded=(flags&1)!=0;
     list.manualOrder=(flags&2)!=0;
     list.folderName=(flags&4)!=0;
@@ -310,14 +324,29 @@ void readList(Input& in,Playlist& list,Revisions current) {
         auto& track=list.items.emplace_back();
         readTrack(in,track,i?&list.items[i-1]:nullptr,current);
     }
+    if (flags&8) {
+        auto n=in.count(count);
+        while (n--) {
+            uint32_t index;
+            LyricSettings prefs;
+            in.fields(index,prefs.delay);
+            prefs.file=in.path();
+            check(index<count && !list.items[index].lyricSettings &&
+                  prefs.delay>=-lyrics::maxDelay && prefs.delay<=lyrics::maxDelay &&
+                  (prefs.file.empty() || (prefs.file.is_absolute() && lyrics::supported(prefs.file))));
+            list.items[index].lyricSettings=std::make_shared<LyricSettings>(std::move(prefs));
+        }
+    }
     // Both natural and drag-sorted lists are already in display order. Do
     // not rebuild filename number keys on startup or disturb the selection.
     if (!list.valid(list.current)) list.current=list.first();
 }
 
 void writeSession(Output& out,const Session& s) {
+    // Store "hidden" so sessions written before the switch still show lyrics.
     const uint8_t flags=int(s.maximized) | (s.mini<<1) | (s.pinned<<2) | (s.playing<<3) | (s.showSpectrum<<4)
-                        | (s.playlistHidden()<<5) | ((s.playlistHidden() && s.expanded.maximized)<<6);
+                        | (s.playlistHidden()<<5) | ((s.playlistHidden() && s.expanded.maximized)<<6)
+                        | (s.showLyrics?0:128);
     out.fields(flags,s.x,s.y,s.width,s.height,s.dpi,s.miniX,s.miniY,s.position,s.lastVolume,s.split,s.scroll,
                s.lightTheme,s.darkTheme,s.spectrumBands,static_cast<int>(s.spectrumStyle),
                s.spectrumHeight,s.miniSpectrumHeight);
@@ -334,12 +363,13 @@ void readSession(Input& in,Session& s) {
     int style;
     in.fields(flags,s.x,s.y,s.width,s.height,s.dpi,s.miniX,s.miniY,s.position,s.lastVolume,s.split,s.scroll,
               s.lightTheme,s.darkTheme,s.spectrumBands,style,s.spectrumHeight,s.miniSpectrumHeight);
-    check(flags<128 && (!(flags&64) || (flags&32)) && style>=0 && style<static_cast<int>(spectrum::styleNames.size()));
+    check((!(flags&64) || (flags&32)) && style>=0 && style<static_cast<int>(spectrum::styleNames.size()));
     s.maximized=(flags&1)!=0;
     s.mini=(flags&2)!=0;
     s.pinned=(flags&4)!=0;
     s.playing=(flags&8)!=0;
     s.showSpectrum=(flags&16)!=0;
+    s.showLyrics=(flags&128)==0;
     s.position=std::max(s.position,0.);
     s.lastVolume=std::clamp(s.lastVolume,.01,1.);
     s.split=std::clamp(s.split,.05f,.95f);

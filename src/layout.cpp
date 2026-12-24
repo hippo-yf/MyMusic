@@ -29,7 +29,7 @@ Rect Layout::spectrumPlot(int bands,bool compact) const {
 }
 
 void Layout::arrange(float w, float h, int count, bool compact, Panel open, const Session& session,
-                     int eqBands,int presetCount) {
+                     int eqBands,int presetCount,int lyricRows) {
     using enum Control;
     width = w;
     height = h;
@@ -67,23 +67,28 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     };
     if (compact) {
         split = w;
-        art = box(49,54,72,72);
+        const bool hasLine=lyricRows==3;
+        const float buttons=hasLine?58.f:69.f;
+        art = hasLine?box(46,39,60,60):box(49,54,72,72);
         b[pin] = box(w-109,19,28,30);
         b[mini] = box(w-79,19,29,30);
         b[minimize] = box(w-49,19,29,30);
         b[close] = box(w-19,19,29,30);
-        b[previous] = box(119,69,34,32);
-        b[play] = box(164,69,38,38);
-        b[next] = box(209,69,34,32);
-        b[sound]=box(w-26,69,34,34);
-        b[spectrumToggle]=box(25,108,34,24);
+        b[previous] = box(119,buttons,34,32);
+        b[play] = box(164,buttons,38,38);
+        b[next] = box(209,buttons,34,32);
+        b[sound]=box(w-26,buttons,34,34);
+        constexpr float bar=115.f;
+        b[spectrumToggle]=box(25,bar,34,24);
+        b[lyricToggle]=box(65,bar,34,24);
+        if (hasLine) b[lyric]={14,82,w-14,102};
         if (session.showSpectrum) {
             const float half=(session.miniSpectrumHeight+8)*.5f;
-            b[visualizer]={b[next].right+4,69-half,b[sound].left-4,69+half};
+            b[visualizer]={b[next].right+4,buttons-half,b[sound].left-4,buttons+half};
         }
         if (open==Panel::spectrum) spectrumPopup(w/2,h/2,w-16,116);
         if (open==Panel::volume) volumePopup(w-77,h/2,h-16);
-        b[seek] = {54,96,w-116,120};
+        b[seek] = {b[lyricToggle].right+12,bar-12,w-116,bar+12};
         return;
     }
     const bool solo=session.playlistHidden();
@@ -94,17 +99,26 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     // The spectrum grows equally above and below its center. The cover
     // gives up half of the added height, the rows above Play the other half.
     const float maxCover=split-56;
-    const float footer=h-212;
+    const float lyricHeight=std::clamp(h-452.f,60.f,74.f);
+    const float space=lyricRows==3?lyricHeight:lyricRows==1?28.f:0.f;
+    const float footer=h-203;
     const float toolbar=solo?87.f:54.f;
-    const float baseline=footer-std::max(0.f,footer-toolbar-maxCover-12)*.5f;
+    // Center the controls between the two layouts. Only the cover should
+    // move when lyrics arrive or the user clicks the switch a second time.
+    const float baseline=footer-std::max(0.f,footer-toolbar-maxCover-lyricHeight/2-12)*.5f;
     const auto range=spectrum::mainHeight;
     const float shift=session.showSpectrum?(session.spectrumHeight-range.initial)*.5f:0.f;
     const float scale=(164-shift)/164;
     artY=baseline+shift;
-    const float gap=session.showSpectrum?session.spectrumHeight+20.f:12.f;
+    const float gap=space+(session.showSpectrum?session.spectrumHeight+20.f:12.f);
     const float limit=session.showSpectrum?maxCover-(session.spectrumHeight-range.low)*.5f:maxCover;
-    const float edge=std::clamp(artY-gap-toolbar,100.f,limit);
+    const float edge=std::clamp(artY-gap-toolbar,72.f,limit);
     art=box(x,artY-gap-edge/2,edge,edge);
+    if (lyricRows) {
+        const float y=art.bottom+8+space/2;
+        b[lyric]=box(x,y,std::min(split-72,540.f),space);
+        b[lyricMenu]=box(b[lyric].right+14,y,26,26);
+    }
     headerY = 76;
     emptyY = h/2-26;
     if (!solo) list = {split+18,109,w-18,h-12};
@@ -129,10 +143,14 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     const float seekY=artY+90*scale;
     b[speed]=box(x+dx-26,seekY,56,28);
     b[seek]={x-dx,seekY-12,b[speed].left-14,seekY+12};
-    b[spectrumToggle]=box(b[seek].cx(),seekY+24,36,24);
+    // Leave room on both sides for elapsed time and duration, including hours.
+    const float buttonWidth=std::clamp(b[seek].width()/2-56,26.f,36.f);
+    const float offset=buttonWidth/2+3;
+    b[spectrumToggle]=box(b[seek].cx()-offset,seekY+24,buttonWidth,24);
+    b[lyricToggle]=box(b[seek].cx()+offset,seekY+24,buttonWidth,24);
     if (session.showSpectrum) {
         const float half=std::clamp(art.width()+shift,212.f,292.f)/2;
-        b[visualizer]={x-half,art.bottom+8,x+half,artY-4};
+        b[visualizer]={x-half,art.bottom+space+8,x+half,artY-4};
     }
     const float controlsY=baseline+164;
     const float diameter=std::round(std::min(58.f,58*scale));
@@ -237,7 +255,7 @@ void App::layout() {
     if (r.right <= 0 || r.bottom <= 0) return;
     const int previousSize=ui_.eqPageSize;
     ui_.arrange(r.right/scale_, r.bottom/scale_, static_cast<int>(rows_.size()), mini_, panel_,lib_.session,
-                lib_.gains.size(),static_cast<int>(lib_.userPresets.size()));
+                lib_.gains.size(),static_cast<int>(lib_.userPresets.size()),lyricRows());
     if (panel_==Panel::eq && previousSize!=ui_.eqPageSize) {
         const int first=lib_.currentPreset()?lib_.selectedPreset:eqPage_*previousSize;
         eqPage_=std::min(first/ui_.eqPageSize,lastEqPage());

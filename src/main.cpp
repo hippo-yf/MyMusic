@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Hippo-yf
 // SPDX-License-Identifier: GPL-3.0-only
 #include "app.h"
+#include <algorithm>
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <winrt/base.h>
@@ -17,7 +18,8 @@ static int run(HINSTANCE instance, int show) {
     RECT area{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
     const int dpi = GetDpiForSystem();
-    const int width = MulDiv(856, dpi, 96), height = MulDiv(584, dpi, 96);
+    const int width = MulDiv(856, dpi, 96);
+    const int height = std::min<int>(MulDiv(640, dpi, 96),area.bottom-area.top);
     HWND window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"MyMusic",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, (area.left+area.right-width)/2, (area.top+area.bottom-height)/2,
         width, height, nullptr, nullptr, instance, nullptr);

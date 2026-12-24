@@ -16,8 +16,10 @@ Rect Picker::thumb(Rect list) const {
     return box(list.right-6,list.top+length/2+(list.height()-length)*scroll/range(list),12,length);
 }
 
-void App::openPicker(int destination) {
+void App::openPicker(int destination,bool lyricsOnly) {
+    if (lyricsOnly && !lib_.current()) return;
     picker_={};
+    picker_.lyricsOnly=lyricsOnly;
     picker_.destination=destination;
     picker_.recursive=lib_.recursive;
     picker_.places.push_back({{},L"此电脑",true});
@@ -37,8 +39,14 @@ void App::openPicker(int destination) {
         picker_.places.push_back({group->folders.back().root,L"最近加入",true});
     popup_={};
     popup_.title=group?L"添加到「"+group->name+L"」":L"选择音乐或文件夹";
-    openPanel(Panel::picker);
     auto folder=lib_.session.directory;
+    if (lyricsOnly) {
+        popup_.title=L"选择歌词文件";
+        popup_.trackPath=lib_.current()->path;
+        folder=popup_.trackPath.parent_path();
+        picker_.places.push_back({folder,L"曲目目录",true});
+    }
+    openPanel(Panel::picker);
     if (folder.empty() && group && !group->folders.empty()) folder=group->folders.back().root;
     if (folder.empty() && picker_.places.size()>1) folder=picker_.places[1].path;
     navigate(folder);
@@ -50,9 +58,15 @@ void App::navigate(fs::path path) {
         if (path.is_relative()) path=picker_.folder/path;
         path=path.lexically_normal();
         if (path!=path.root_path() && path.filename().empty()) path=path.parent_path();
-        if (isAudio(path)) {
+        if (picker_.lyricsOnly?lyrics::supported(path):isAudio(path)) {
             std::error_code ec;
             if (fs::is_regular_file(path,ec)) {
+                if (picker_.lyricsOnly) {
+                    openPanel(Panel::none);
+                    if (!lib_.current() || lib_.current()->path!=popup_.trackPath) toast(L"当前曲目已切换");
+                    else loadLyrics(path);
+                    return;
+                }
                 auto dest=picker_.destination;
                 lib_.session.directory=path.parent_path();
                 openPanel(Panel::none);
@@ -73,9 +87,9 @@ void App::navigate(fs::path path) {
         picker_.loading=false;
         picker_.entries=std::move(entries);
         if (error) picker_.warning=L"无法访问此目录，请检查路径或换一个目录。";
-        else lib_.session.directory=picker_.folder;
+        else if (!picker_.lyricsOnly) lib_.session.directory=picker_.folder;
         hover_=hit(cursor_);
-    });
+    },picker_.lyricsOnly);
     refresh();
 }
 
@@ -83,6 +97,7 @@ void App::pickerSelect(int index,bool extend,bool toggle) {
     auto& p=picker_;
     if (index<0 || index>=static_cast<int>(p.entries.size())) return;
     p.warning.clear();
+    if (p.lyricsOnly) extend=toggle=false;
     p.cursor=index;
     if (extend && p.anchor>=0) {
         if (!toggle) p.selected.clear();
@@ -103,6 +118,11 @@ void App::choosePaths(bool currentFolder) {
         closeEditor();
     }
     Paths paths;
+    if (picker_.lyricsOnly) {
+        if (picker_.selected.size()!=1) {picker_.warning=L"请选择一个歌词文件";refresh();return;}
+        navigate(picker_.entries[*picker_.selected.begin()].path);
+        return;
+    }
     if (currentFolder && !picker_.folder.empty()) paths.push_back(picker_.folder);
     else for (auto index:picker_.selected) paths.push_back(picker_.entries[index].path);
     if (paths.empty()) {picker_.warning=L"请先选择音乐或文件夹";refresh();return;}
@@ -136,7 +156,7 @@ void App::drawPicker() {
     }
     if (ui_.places.width()>0) g_.fill({b.left-6,b.top,b.left-5,b.bottom},t.rail);
     g_.clip(b);
-    if (p.entries.empty()) g_.text(p.loading?L"正在读取目录…":L"没有音频或子文件夹",b,14,t.secondary,400,center);
+    if (p.entries.empty()) g_.text(p.loading?L"正在读取目录…":p.lyricsOnly?L"没有歌词或子文件夹":L"没有音频或子文件夹",b,14,t.secondary,400,center);
     for (int i=static_cast<int>(p.scroll/Picker::rowHeight);i<static_cast<int>(p.entries.size());++i) {
         auto& entry=p.entries[i];
         float y=b.top+(i+.5f)*Picker::rowHeight-p.scroll;
@@ -145,15 +165,16 @@ void App::drawPicker() {
         bool selected=p.selected.contains(i);
         if (selected || hover_==Hit{Control::browseEntry,i} || hover_==Hit{Control::browseInto,i})
             g_.fill(row,selected?t.light:t.hover,7);
-        if (!p.folder.empty()) {
+        if (!p.folder.empty() && !p.lyricsOnly) {
             auto check=box(row.left+16,y,15,15);
             if (selected) {
                 g_.fill(check,t.accent,4);
                 g_.path({{check.cx()-4,y},{check.cx()-1,y+3},{check.cx()+4,y-3}},onAccent(),1.6f);
             } else g_.outline(check,t.rail,4,1.3f);
         }
-        g_.icon(entry.folder?Icon::folder:Icon::note,row.left+42,y,17,t.accent);
-        g_.text(entry.name,{row.left+60,row.top,row.right-40,row.bottom},13,selected?t.accent:t.ink,500);
+        auto iconX=row.left+(p.lyricsOnly?20.f:42.f);
+        g_.icon(entry.folder?Icon::folder:Icon::note,iconX,y,17,t.accent);
+        g_.text(entry.name,{iconX+18,row.top,row.right-40,row.bottom},13,selected?t.accent:t.ink,500);
         if (entry.folder) g_.icon(Icon::chevron,row.right-18,y,15,t.secondary);
     }
     g_.unclip();
@@ -163,6 +184,7 @@ void App::drawPicker() {
     }
     std::wstring summary;
     if (!p.warning.empty()) summary=p.warning;
+    else if (p.lyricsOnly) summary=p.selected.empty()?L"LRC · ELRC · SRT · TXT":p.entries[*p.selected.begin()].name;
     else if (p.selected.empty()) summary=p.destination>0?L"所选单曲和文件夹都会加入这张专辑。":
         b.width()<280?L"单曲加入列表，文件夹新建专辑。":L"单曲直接加入列表，每个文件夹新建一张专辑。";
     else {
@@ -177,7 +199,7 @@ void App::drawPicker() {
         else summary=std::format(L"将添加 {} 首独立单曲",songs);
     }
     g_.text(summary,{r.left+20,b.bottom+6,r.right-20,b.bottom+37},13,t.secondary);
-    if (!p.folder.empty()) {
+    if (!p.folder.empty() && !p.lyricsOnly) {
         if (hover_.control==Control::browseCurrent) g_.fill(ui_.currentBtn,t.light,8);
         g_.text(L"选当前目录",ui_.currentBtn,13,t.accent,600,center);
     }

@@ -7,6 +7,7 @@
 #include <iosfwd>
 #include <set>
 #include <map>
+#include <memory>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -39,6 +40,11 @@ struct CoverRef {
     size_t length{};
 };
 
+struct LyricSettings {
+    std::filesystem::path file;
+    int delay{}; // Positive values display lyrics later, in milliseconds.
+};
+
 struct Track {
     std::filesystem::path path;
     std::wstring title;
@@ -53,6 +59,7 @@ struct Track {
     bool levelFailed{};
     uint64_t fileId{};
     CoverRef storedCover{};
+    std::shared_ptr<const LyricSettings> lyricSettings;
     bool updateStamp(FileStamp stamp);
     std::wstring displayName() const {return path.empty()?title:path.stem().wstring();}
 };
@@ -155,7 +162,7 @@ struct Session {
     int lightTheme{}, darkTheme{4};
     int spectrumBands{spectrum::initial};
     spectrum::Style spectrumStyle{spectrum::Style::prism};
-    bool showSpectrum{true};
+    bool showSpectrum{true},showLyrics{true};
     int spectrumHeight{spectrum::mainHeight.initial};
     int miniSpectrumHeight{spectrum::miniHeight.initial};
 };

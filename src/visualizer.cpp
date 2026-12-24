@@ -131,7 +131,7 @@ void App::syncPlaybackTimers(bool minimized) {
     const bool visible=lib_.session.showSpectrum && !minimized;
     player_.enableSpectrum(visible);
     const bool running=playback_.playing && !opening_ && !closing_ && !minimized;
-    if (running) SetTimer(window_,clockTimer,130,nullptr);
+    if (running) SetTimer(window_,clockTimer,lyrics_.timed?80:130,nullptr);
     else KillTimer(window_,clockTimer);
     if (visible && running) SetTimer(window_,spectrumTimer,33,nullptr);
     else KillTimer(window_,spectrumTimer);

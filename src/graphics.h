@@ -50,6 +50,8 @@ public:
     void wave(std::span<const Point> points,Color color,float width,float opacity);
     void text(std::wstring_view value, Rect r, float size, Color color,
               int weight = 400, Align align = Align::left);
+    bool lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
+                   size_t highlighted,float progress);
     void icon(Icon icon, float x, float y, float size, Color color);
     void logo(Rect bounds,Color background,Color ink);
     HICON windowIcon(int size,Color background,Color ink) const;
@@ -61,6 +63,7 @@ private:
     friend class ViewTest;
     template<typename T> using Ptr = Microsoft::WRL::ComPtr<T>;
     ID2D1SolidColorBrush* brush(Color c, float opacity = 1);
+    IDWriteTextFormat* textFormat(std::wstring_view value,float size,int weight,Align align);
     Ptr<ID2D1Bitmap> artwork();
     Ptr<ID2D1Factory> factory_;
     Ptr<IDWriteFactory> fonts_;

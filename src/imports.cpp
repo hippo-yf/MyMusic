@@ -52,8 +52,27 @@ void Imports::deliver() {
     for (auto& complete : batch) complete();
 }
 
-void Imports::browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done) {
-    submit([folder=std::move(folder),done](std::stop_token stop) {
+void Imports::loadLyrics(std::filesystem::path path,std::filesystem::path manual,
+                         std::function<void(lyrics::Sheet)> done) {
+    lyricRequest_.request_stop();
+    if (path.empty()) return;
+    lyricRequest_=std::stop_source{};
+    submit([path=std::move(path),manual=std::move(manual),done=std::move(done),request=lyricRequest_]
+           (std::stop_token stop) mutable -> Completion {
+        std::stop_callback cancel(stop,[&]{request.request_stop();});
+        if (request.stop_requested()) return []{};
+        lyrics::Sheet sheet;
+        try { sheet=lyrics::load(path,manual,request.get_token()); }
+        catch (const std::exception&) { /* A bad tag must not interrupt playback. */ }
+        return [done=std::move(done),request,sheet=std::move(sheet)]() mutable {
+            if (!request.stop_requested()) done(std::move(sheet));
+        };
+    },true);
+}
+
+void Imports::browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done,
+                     bool lyricsOnly) {
+    submit([folder=std::move(folder),done,lyricsOnly](std::stop_token stop) {
         std::vector<BrowserEntry> entries;
         std::error_code ec;
         if (folder.empty()) {
@@ -70,7 +89,8 @@ void Imports::browse(std::filesystem::path folder, std::function<void(std::vecto
                 auto attr=GetFileAttributesW(path.c_str());
                 if (attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM))) continue;
                 bool dir=(attr&FILE_ATTRIBUTE_DIRECTORY)!=0;
-                if (dir || isAudio(path)) entries.push_back({path,path.filename().wstring(),dir});
+                if (dir || (lyricsOnly?lyrics::supported(path):isAudio(path)))
+                    entries.push_back({path,path.filename().wstring(),dir});
             }
             std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b) {
                 if (a.folder!=b.folder) return a.folder;

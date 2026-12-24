@@ -53,7 +53,7 @@ void upgrade(const fs::path& dir) {
     require(contents(backup)=="earlier backup" && contents(backup+L".1")==text.str() &&
             !fs::exists(backup+L".2"),"keep original backups and upgrade once");
     Library check;
-    require(check.load(file) && check.current() && check.current()->path.filename()==L"第20章.m4b" &&
+    require(check.load(file) && check.session.showLyrics && check.current() && check.current()->path.filename()==L"第20章.m4b" &&
             check.current()->level==AudioLevel{.125,.5,true} && check.match.reference==.12 &&
             check.mode==Mode::reverse && check.gains==Bands{1,-2,3} && check.currentPreset() &&
             check.currentPreset()->gains==Bands{2,4,6,-1,-4},"migration preserves cache, active track and EQ");
@@ -82,6 +82,7 @@ void large(const fs::path& dir) {
     lib.session.position=57.625;
     lib.session.directory=dir;
     lib.session.expanded={1197,144,true,-1080,32,780};
+    lib.session.showLyrics=false;
     group.folders={{dir/L"声音",true,999999999999ULL},{dir/L"子目录",false,57}};
     group.excluded.insert(dir/L"声音"/L"跳过.wav");
     group.folderName=group.manualOrder=true;
@@ -113,6 +114,7 @@ void large(const fs::path& dir) {
             copy.singles.size()==1 && copy.singles.items[0].title==lib.singles.items[0].title &&
             copy.singles.items[0].artist==lib.singles.items[0].artist &&
             copy.session.position==lib.session.position && copy.session.directory==dir &&
+            !copy.session.showLyrics && copy.session.showSpectrum &&
             copy.session.playlistHidden() && copy.session.expanded.width==1197 && copy.session.expanded.dpi==144 &&
             copy.session.expanded.maximized && copy.session.expanded.x==-1080 &&
             copy.session.expanded.y==32 && copy.session.expanded.height==780 &&

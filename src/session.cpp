@@ -189,6 +189,7 @@ void App::updateCaption() {
 
 void App::updateCover() {
     updateCaption();
+    loadLyrics();
     auto item=lib_.current();
     auto image=item?lib_.coverFor(*item):ImageBytes{};
     if (item && (item->storedCover.length || !item->coverKey.empty()) && image.empty()) {
@@ -254,6 +255,7 @@ void App::changed() {
             refresh();
         }
         if (data.manual) {
+            if (active && !result) loadLyrics();
             refreshing_.erase(list->id);
             watch|=!data.deleted.empty();
             auto message=std::format(L"新增 {}  ·  更新 {}  ·  移除 {}",result.added,result.updated,result.removed);
@@ -273,6 +275,7 @@ void App::changed() {
                 if (player_.active()) openCurrent(resume,opening_?pendingSeek_:playback_.seconds);
                 else updateCover();
             } else if (offline && !now->unavailable) updateCover();
+            else if (result.selectedRenamed || data.manual) loadLyrics();
         }
     }
     if (update) {

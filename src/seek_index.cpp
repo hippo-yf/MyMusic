@@ -1,4 +1,5 @@
 #include "seek_index.h"
+#include "media_file.h"
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -17,25 +18,8 @@ namespace {
 using Header=std::array<BYTE,42>;
 constexpr size_t blockSize=64*1024;
 
-struct File {
-    winrt::file_handle handle;
-    uint64_t size{},modified{};
-    explicit File(const std::filesystem::path& path):handle(CreateFileW(path.c_str(),GENERIC_READ,
-            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)) {
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (handle && GetFileInformationByHandle(handle.get(),&info)) {
-            size=uint64_t(info.nFileSizeHigh)<<32 | info.nFileSizeLow;
-            modified=uint64_t(info.ftLastWriteTime.dwHighDateTime)<<32 | info.ftLastWriteTime.dwLowDateTime;
-        }
-    }
-};
-
-bool readAt(HANDLE file,uint64_t offset,void* data,DWORD count,DWORD& got) {
-    OVERLAPPED at{};
-    at.Offset=static_cast<DWORD>(offset);
-    at.OffsetHigh=static_cast<DWORD>(offset>>32);
-    return ReadFile(file,data,count,&got,&at)!=FALSE;
-}
+using media_file::File;
+using media_file::readAt;
 
 // Refill only when the next header crosses a window boundary.
 class Window {

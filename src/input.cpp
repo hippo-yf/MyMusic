@@ -113,9 +113,15 @@ void App::toggleMini() {
 }
 
 void App::mouseMove(Point p) {
+    const auto previous=cursor_;
     cursor_=p;
     if (moveDrag(p)) return;
     auto h=hit(p);
+    if (!mini_ && h==hover_ && h.control==Control::lyric && !lyrics_.lines.empty()) {
+        const auto area=ui_[Control::lyric];
+        auto row=[&](Point pos){return int(3*(pos.y-area.top)/area.height());};
+        if (row(previous)!=row(p)) refresh();
+    }
     if (h!=hover_) {
         hover_=h;
         showTip_=false;
@@ -186,6 +192,8 @@ void App::click(Hit button) {
                          SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)) pinned_=!pinned_;
         break;
     case Control::playlist: togglePlaylist(); break;
+    case Control::lyric: clickLyrics(); break;
+    case Control::lyricMenu: lyricOptions(); break;
     case Control::mini: toggleMini(); break;
     case Control::clearAll: clearAll(); break;
     case Control::sound: openPanel(Panel::volume); break;
@@ -196,6 +204,7 @@ void App::click(Hit button) {
     case Control::play: toggle(); break;
     case Control::speed: openPanel(Panel::rate); break;
     case Control::spectrumToggle: toggleSpectrum(); break;
+    case Control::lyricToggle: toggleLyrics(); break;
     case Control::visualizer: openPanel(Panel::spectrum); break;
     case Control::spectrumStyle: selectSpectrumStyle(button.index); break;
     case Control::spectrumPreset: setSpectrum(spectrum::choices[button.index]); break;
@@ -252,8 +261,8 @@ void App::click(Hit button) {
 
 void App::changeFocus(int direction) {
     using enum Control;
-    const Control order[]{play,next,previous,mode,speed,sound,seek,spectrumToggle,visualizer,theme,appearance,equalizer,
-                          about,playlist,pin,mini,add,newGroup,clearAll,group};
+    const Control order[]{play,next,previous,mode,speed,sound,seek,spectrumToggle,lyricToggle,visualizer,theme,appearance,equalizer,
+                          lyricMenu,about,playlist,pin,mini,add,newGroup,clearAll,group};
     std::vector<Hit> available;
     int current=-1;
     for (auto id:order) {
@@ -327,7 +336,11 @@ void App::key(UINT code,bool repeat) {
     case 'O': if (ctrl) choose(shift); break;
     case 'N': if (ctrl) nameGroup(); break;
     case 'M': if (ctrl) toggleMini(); else click({Control::mute}); break;
-    case 'L': if (ctrl) togglePlaylist(); break;
+    case 'L':
+        if (ctrl && shift && !mini_ && lib_.current()) openPicker(0,true);
+        else if (ctrl && !shift) togglePlaylist();
+        else if (!ctrl && !shift) toggleLyrics();
+        break;
     case 'T': if (ctrl) click({Control::pin}); break;
     case 'E': if (ctrl && !mini_) openPanel(Panel::eq); break;
     case VK_OEM_MINUS: {

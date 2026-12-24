@@ -58,13 +58,14 @@ void App::drawMini() {
     auto& t = palette();
     g_.cover(ui_.art);
     auto item = lib_.current();
-    g_.text(item ? item->displayName() : L"MyMusic",{102,9,ui_.width-125,39},15,t.ink,600);
+    float top=ui_[lyric].width()>0?5.f:9.f;
+    g_.text(item ? item->displayName() : L"MyMusic",{102,top,ui_.width-125,top+30},15,t.ink,600);
 }
 
 Rect App::progressBounds() const {
     const auto bar=ui_[Control::seek];
     // The mini cover shadow extends seven units below the artwork.
-    if (mini_) return {bar.left-8,bar.cy()-10,ui_.width-10,121};
+    if (mini_) return {bar.left-8,bar.cy()-10,ui_.width-10,bar.cy()+13};
     return {bar.left-8,bar.cy()-9,bar.right+8,ui_[Control::spectrumToggle].bottom+1};
 }
 
@@ -77,17 +78,22 @@ void App::drawProgress() {
                       opening_ ? pendingSeek_ : playback_.seconds;
     if (mini_) {
         g_.text(timeLabel(position)+L" / "+timeLabel(duration()),
-                {ui_[seek].right+7,95,ui_.width-14,120},11,t.secondary,500,Align::right);
+                {bar.right+7,bar.cy()-13,ui_.width-14,bar.cy()+12},11,t.secondary,500,Align::right);
     } else {
-        const auto wave=ui_[spectrumToggle];
-        g_.text(timeLabel(position),{bar.left,wave.top,wave.left-4,wave.bottom},12,t.secondary,500);
-        g_.text(timeLabel(duration()),{wave.right+4,wave.top,bar.right,wave.bottom},12,t.secondary,500,Align::right);
+        const auto wave=ui_[spectrumToggle],words=ui_[lyricToggle];
+        const float size=bar.width()<184 && duration()>=3600?11.f:12.f;
+        g_.text(timeLabel(position),{bar.left,wave.top,wave.left-4,wave.bottom},size,t.secondary,500);
+        g_.text(timeLabel(duration()),{words.right+4,words.top,bar.right,words.bottom},size,t.secondary,500,Align::right);
     }
-    const auto toggle=ui_[spectrumToggle];
-    const bool shown=lib_.session.showSpectrum;
-    g_.fill(toggle,shown?(hot(spectrumToggle)?t.hot:t.accent):(hot(spectrumToggle)?t.light:t.paper),8);
-    if (!shown) g_.outline(toggle.inset(.5f),hot(spectrumToggle)?t.accent:t.rail,8);
-    g_.icon(Icon::wave,toggle.cx(),toggle.cy(),16,shown?onAccent():hot(spectrumToggle)?t.accent:t.secondary);
+    for (auto id:{spectrumToggle,lyricToggle}) {
+        const auto toggle=ui_[id];
+        const bool shown=id==spectrumToggle?lib_.session.showSpectrum:lib_.session.showLyrics;
+        g_.fill(toggle,shown?(hot(id)?t.hot:t.accent):(hot(id)?t.light:t.paper),8);
+        if (!shown) g_.outline(toggle.inset(.5f),hot(id)?t.accent:t.rail,8);
+        const auto ink=shown?onAccent():hot(id)?t.accent:t.secondary;
+        if (id==spectrumToggle) g_.icon(Icon::wave,toggle.cx(),toggle.cy(),16,ink);
+        else g_.text(L"词",toggle,14,ink,600,center);
+    }
     drawSlider(bar,duration() > 0 ? position/duration() : 0,!mini_,hot(seek));
 }
 
@@ -153,6 +159,7 @@ void App::drawPlayer() {
         g_.icon(icons[static_cast<int>(lib_.mode)],m.cx(),m.cy(),22,hot(mode) || lib_.mode != Mode::order ? t.accent : t.secondary);
         g_.text(rateLabel(lib_.rate),s,14,hot(speed) || panel_==Panel::rate || lib_.rate != 1 ? t.accent : t.secondary,600,center);
     }
+    drawLyrics();
     if (lib_.session.showSpectrum) drawSpectrum();
     drawProgress();
     auto button=ui_[sound];
@@ -421,8 +428,18 @@ void App::drawOverlay() {
     case play: tip=playing()?L"暂停":L"播放"; break;
     case speed: tip=L"播放速度"; break;
     case spectrumToggle: tip=lib_.session.showSpectrum?L"关闭频谱":L"打开频谱"; break;
+    case lyricToggle: tip=lib_.session.showLyrics?L"隐藏歌词  L":L"显示歌词  L"; break;
     case visualizer: if (panel_!=Panel::spectrum) tip=L"动态频谱 · 点击设置，滚轮调节分段"; break;
     case details: tip=L"查看音频信息"; break;
+    case lyricMenu:
+        tip=L"歌词选项";
+        if (!lyrics_.lines.empty()) tip+=lyrics_.source.empty()?L" · 内嵌歌词":L" · "+lyrics_.source.filename().wstring();
+        break;
+    case lyric:
+        if (lyrics_.lines.empty()) tip=L"选择歌词文件，也可直接拖入";
+        else if (lyrics_.timed) tip=L"点击跳转 · 滚轮浏览 · Ctrl + 滚轮校时";
+        else tip=L"滚轮浏览歌词";
+        break;
     case about: tip=L"关于 MyMusic"; break;
     case equalizer: tip=std::format(L"均衡器 · {} 段",lib_.gains.size()); break;
     case eqCount: tip=L"点击选择段数，滚轮逐段调节"; break;
@@ -466,6 +483,7 @@ void App::drawOverlay() {
     float w=std::min(ui_.width-24,24.f+static_cast<float>(tip.size())*12.f);
     float x=std::clamp(cursor_.x,w/2+10,ui_.width-w/2-10);
     float y=cursor_.y>60?cursor_.y-36:cursor_.y+36;
+    if (c==lyric || c==lyricMenu) y=ui_[lyric].top-20;
     Rect r=box(x,y,w,28);
     g_.fill(r,palette().ink,7,.96f);
     g_.text(tip,{r.left+7,r.top,r.right-7,r.bottom},12,palette().paper,400,center);
@@ -483,6 +501,11 @@ void App::drawTick(bool progress,bool visualizer) {
         g_.unclip();
     }
     if (!progress) return;
+    if (lyricsChanged() && ui_[Control::lyric].width()>0) {
+        background(ui_[Control::lyric]);
+        drawLyrics();
+        g_.unclip();
+    }
     background(progressBounds());
     drawProgress();
     g_.unclip();

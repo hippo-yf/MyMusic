@@ -108,6 +108,10 @@ void App::positionPopup() {
             ui_.checkBox={r.left+22,r.bottom-56,r.left+215,r.bottom-22};
             ui_.currentBtn=box(r.right-296,r.bottom-40,122,35);
         }
+        if (picker_.lyricsOnly) {
+            ui_.checkBox=ui_.currentBtn={};
+            ui_.browser.bottom=r.bottom-100;
+        }
     }
     if (edit_) {
         auto b=ui_.editBox;
@@ -205,6 +209,9 @@ void App::runOption(int index) {
         row.track=static_cast<int>(it-group->items.begin());
     }
     switch (action) {
+    case Action::chooseLyrics: case Action::automaticLyrics: case Action::reloadLyrics:
+    case Action::earlierLyrics: case Action::laterLyrics: case Action::resetLyrics:
+        lyricAction(action);break;
     case Action::togglePin: click({Control::pin});break;
     case Action::togglePlaylist: togglePlaylist();break;
     case Action::toggleMini: click({Control::mini});break;
@@ -348,7 +355,7 @@ void App::popupKey(UINT code) {
     } else if (panel_==Panel::picker) {
         if (code==VK_BACK) popupClick({Control::browseUp});
         if (code=='L' && GetKeyState(VK_CONTROL)<0) popupClick({Control::browsePath});
-        if (code=='A' && GetKeyState(VK_CONTROL)<0 && !picker_.folder.empty())
+        if (code=='A' && GetKeyState(VK_CONTROL)<0 && !picker_.folder.empty() && !picker_.lyricsOnly)
             for (int i=0;i<static_cast<int>(picker_.entries.size());++i) picker_.selected.insert(i);
         if ((code==VK_UP || code==VK_DOWN) && !picker_.entries.empty()) {
             int i=std::clamp(picker_.cursor+(code==VK_DOWN?1:-1),0,static_cast<int>(picker_.entries.size())-1);
@@ -455,7 +462,7 @@ void App::drawPopup() {
         g_.text(popup_.message,{r.left+24,r.top+56,r.right-24,r.top+86},14,t.ink);
         if (!folder) g_.text(popup_.action==Action::deletePreset?L"当前音效会保留，删除后无法恢复此预设。":L"磁盘上的音频文件会保留。",{r.left+24,r.top+91,r.right-24,r.top+118},13,t.secondary);
     }
-    if (folder || picker) {
+    if (folder || (picker && !picker_.lyricsOnly)) {
         auto b=ui_.checkBox;
         auto mark=box(b.left+9,b.cy(),17,17);
         if (picker_.recursive) {

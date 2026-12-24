@@ -176,6 +176,12 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         if (panel_>=Panel::commands) return 0;
         auto control = hit({p.x/scale_,p.y/scale_});
+        if (control.control==Control::lyric) {
+            if (delta && lyrics_.timed && (GET_KEYSTATE_WPARAM(wParam)&MK_CONTROL))
+                adjustLyrics(lyricDelay_+(delta>0?-100:100));
+            else if (delta) scrollLyrics(delta>0?-1:1);
+            return 0;
+        }
         if (control.control==Control::eqCount) {
             if (delta && pressed_.control==Control::none)
                 changeEqCount(lib_.gains.size()+(delta>0?1:-1));
@@ -216,6 +222,10 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             ScreenToClient(window_,&screen);
             pos={screen.x/scale_,screen.y/scale_};
             target=hit(pos);
+            if (target.control==Control::lyric || target.control==Control::lyricMenu) {
+                lyricOptions();
+                return 0;
+            }
             if (pos.x<ui_.split && target.control!=Control::mode) return 0;
             if (target.control>=Control::panelBody) return 0;
         }
@@ -275,7 +285,11 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             }
         }
         DragFinish(drop);
-        add(std::move(paths), false, true, destination);
+        std::error_code ec;
+        if (paths.size()==1 && lyrics::supported(paths.front()) && !std::filesystem::is_directory(paths.front(),ec)) {
+            if (!lib_.current()) toast(L"请先选择一首曲目");
+            else loadLyrics(paths.front());
+        } else add(std::move(paths), false, true, destination);
         return 0;
     }
     case updates::finished:
@@ -306,6 +320,12 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam==dragTimer) {scrollDrag();return 0;}
         if (wParam==spectrumTimer) {updateSpectrum();return 0;}
+        if (wParam==lyricTimer) {
+            KillTimer(window_,lyricTimer);
+            lyricBrowse_=-1;
+            refresh();
+            return 0;
+        }
         if (wParam==cacheTimer) {
             KillTimer(window_,cacheTimer);
             if (!closing_ && !pendingTags_) saveSession();

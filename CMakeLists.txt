@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.1.0 LANGUAGES CXX RC)
+project(MyMusic VERSION 1.2.0 LANGUAGES CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -13,11 +13,12 @@ add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WIN
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc;/MP>")
 
 add_library(music_core STATIC src/player.cpp src/sound.cpp src/spectrum.cpp src/library.cpp src/playlist_binary.cpp src/cover_cache.cpp src/cover_image.cpp src/filename_order.cpp src/playlist_move.cpp src/levels.cpp src/pcm_reader.cpp src/seek_index.cpp src/names.cpp)
+target_sources(music_core PRIVATE src/lyrics.cpp src/lyrics_tags.cpp)
 target_include_directories(music_core PUBLIC src)
 target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
 
 add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp
-    src/graphics.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp
+    src/graphics.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/lyrics_ui.cpp
     src/popup.cpp src/updates.cpp src/picker.cpp src/visualizer.cpp src/drag.cpp src/equalizer.cpp src/meter.cpp src/matching.cpp)
 target_include_directories(music_ui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(music_ui PUBLIC music_core winhttp d2d1 dwrite windowscodecs comctl32 shlwapi)
@@ -45,6 +46,9 @@ target_link_libraries(migrate_covers PRIVATE music_core)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(lyrics_tests tests/lyrics_tests.cpp)
+    target_link_libraries(lyrics_tests PRIVATE music_core)
+    add_test(NAME lyrics COMMAND lyrics_tests)
     add_executable(playlist_probe EXCLUDE_FROM_ALL tools/playlist_probe.cpp)
     target_link_libraries(playlist_probe PRIVATE music_core)
     add_executable(resource_probe EXCLUDE_FROM_ALL tools/resource_probe.cpp)

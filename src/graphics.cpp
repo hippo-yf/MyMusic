@@ -134,8 +134,7 @@ void Graphics::wave(std::span<const Point> points,Color color,float width,float 
     target_->DrawGeometry(curve.Get(),brush(color,opacity),width,rounded_.Get());
 }
 
-void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align) {
-    if (value.empty() || r.width() < 1) return;
+IDWriteTextFormat* Graphics::textFormat(std::wstring_view value,float size,int weight,Align align) {
     const bool chinese = std::any_of(value.begin(), value.end(), [](wchar_t ch) { return ch >= 0x3000; });
     auto& format = formats_[{size, weight, align, chinese}];
     if (!format) {
@@ -151,8 +150,40 @@ void Graphics::text(std::wstring_view value, Rect r, float size, Color color, in
         DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
         format->SetTrimming(&trim, ellipsis.Get());
     }
-    target_->DrawText(value.data(), static_cast<UINT32>(value.size()), format.Get(), r.native(),
+    return format.Get();
+}
+
+void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align) {
+    if (value.empty() || r.width() < 1) return;
+    target_->DrawText(value.data(),static_cast<UINT32>(value.size()),textFormat(value,size,weight,align),r.native(),
                       brush(color), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
+                         size_t highlighted,float progress) {
+    if (value.empty() || r.width()<1) return false;
+    Ptr<IDWriteTextLayout> layout;
+    check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),
+        textFormat(value,size,600,Align::left),100000.f,r.height(),&layout));
+    DWRITE_TEXT_METRICS metrics{};
+    layout->GetMetrics(&metrics);
+    const float overflow=metrics.width-r.width();
+    float x=overflow>0?r.left-overflow*progress:r.cx()-metrics.width*.5f;
+    if (highlighted && highlighted<value.size()) {
+        Ptr<ID2D1SolidColorBrush> active;
+        check_hresult(target_->CreateSolidColorBrush(ColorF(accent),&active));
+        layout->SetDrawingEffect(active.Get(),{0,static_cast<UINT32>(highlighted)});
+        if (overflow>0) {
+            float caret{},top{};
+            DWRITE_HIT_TEST_METRICS hit{};
+            layout->HitTestTextPosition(static_cast<UINT32>(highlighted),FALSE,&caret,&top,&hit);
+            x=r.left-std::clamp(caret-r.width()*.66f,0.f,overflow);
+        }
+    }
+    clip(r);
+    target_->DrawTextLayout({x,r.top},layout.Get(),brush(highlighted==value.size()?accent:base));
+    unclip();
+    return overflow>0;
 }
 
 namespace {
