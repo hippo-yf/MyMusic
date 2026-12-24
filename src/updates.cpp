@@ -73,13 +73,6 @@ std::optional<Release> download(Host host) {
 const wchar_t* homepage(Host host) {
     return host==Host::github?L"https://github.com/hippo-yf/MyMusic":L"https://gitee.com/hippo-yf/MyMusic";
 }
-const wchar_t* downloadPage(const Check* check) {
-    // User-initiated navigation always goes to a fixed web page, never an
-    // attachment or a URL from the release's JSON.
-    if (check && check->status!=Status::checking && check->result && check->result->host==Host::gitee)
-        return L"https://gitee.com/hippo-yf/MyMusic/releases";
-    return L"https://github.com/hippo-yf/MyMusic/releases/latest";
-}
 
 std::optional<Release> parse(Host host,std::wstring_view json) try {
     using winrt::Windows::Data::Json::JsonObject;

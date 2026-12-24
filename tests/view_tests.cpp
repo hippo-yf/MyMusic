@@ -612,7 +612,7 @@ public:
         auto aboutHit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         require(!app.update_ && aboutHit(app.ui_.aboutLinks[0])==Hit{Control::projectLink,0} &&
                 aboutHit(app.ui_.aboutLinks[1])==Hit{Control::projectLink,1} &&
-                aboutHit(app.ui_.downloadBtn)==Hit{Control::downloadPage} &&
+                app.ui_.panel.height()<=220 && app.ui_.panel.width()<=340 &&
                 aboutHit(app.ui_.updateBtn)==Hit{Control::checkUpdate},"explicit About actions, no automatic request");
         app.update_=std::make_shared<updates::Check>();
         render(L"about-checking.png",728,510,Panel::about,4);
@@ -623,8 +623,9 @@ public:
         app.update_->status=updates::Status::newer;
         render(L"about-dark.png",728,510,Panel::about,4);
         require(aboutHit(app.ui_.updateBtn)==Hit{Control::checkUpdate} &&
-                aboutHit(app.ui_.downloadBtn)==Hit{Control::downloadPage},
-                "new version keeps download and check separate on small layout");
+                aboutHit(app.ui_.aboutLinks[0])==Hit{Control::projectLink,0} &&
+                aboutHit(app.ui_.aboutLinks[1])==Hit{Control::projectLink,1},
+                "version result never changes the check action into a link");
         app.update_->status=updates::Status::failed;
         render(L"about-retry.png",728,510,Panel::about,0);
         app.update_.reset();

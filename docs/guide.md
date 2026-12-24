@@ -11,7 +11,7 @@
 点击主窗口左上角的 **MyMusic** 或图标，在「关于」里查看当前版本和作者 **Hippo-yf**。MyMusic 采用 [GPL-3.0-only](../LICENSE) 许可。可直接打开 [GitHub 主页](https://github.com/hippo-yf/MyMusic) 或 [Gitee 主页](https://gitee.com/hippo-yf/MyMusic)。
 
 - 点击 **检查更新** 后，播放器在后台查询 GitHub 上的最新正式发布，查询失败时尝试 Gitee。播放不会暂停，启动时不自动检查，也不会上传播放列表、路径或音频。
-- 检查只显示最新版本号，不会打开网页或下载文件。**下载页** 按钮始终可用，点击后才会在默认浏览器打开发行页。下载文件名含 `Windows-x64-Portable` 的 ZIP。关闭播放器后解压到新目录。将旧目录的 `MyMusic.playlist` 和 `cache\covers` 一并复制到新目录，再运行新程序。直接覆盖安装时，务必保留已有播放列表。
+- 检查只显示最新版本号，不会打开网页或下载文件。如需更新，可在 [GitHub 发布页](https://github.com/hippo-yf/MyMusic/releases/latest) 或 [Gitee 发布页](https://gitee.com/hippo-yf/MyMusic/releases) 下载文件名含 `Windows-x64-Portable` 的 ZIP。关闭播放器后解压到新目录。将旧目录的 `MyMusic.playlist` 和 `cache\covers` 一并复制到新目录，再运行新程序。直接覆盖安装时，务必保留已有播放列表。
 - 1.0.0 为首个公开发行版，版本号从这里开始计算。开发版 3.17 的列表可直接使用。
 
 ## 添加音乐与管理播放列表

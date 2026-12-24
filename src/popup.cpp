@@ -79,15 +79,14 @@ void App::positionPopup() {
     }
     float width=panel_==Panel::picker?std::min(764.f,w-44):panel_==Panel::info?std::min(590.f,w-48):422.f;
     float height=panel_==Panel::picker?std::min(548.f,h-32):panel_==Panel::info?384.f:panel_==Panel::edit?176.f:205.f;
-    if (panel_==Panel::about) {width=366;height=326;}
+    if (panel_==Panel::about) {width=332;height=218;}
     r=box(w/2,h/2,width,height);
     ui_.panelClose=box(r.right-27,r.top+27,32,32);
     ui_.acceptBtn=box(r.right-72,r.bottom-40,98,35);
     if (panel_==Panel::about) {
-        ui_.aboutLinks[0]=box(r.cx()-82,r.top+184,154,36);
-        ui_.aboutLinks[1]=box(r.cx()+82,r.top+184,154,36);
-        ui_.downloadBtn=box(r.cx()-82,r.top+284,154,36);
-        ui_.updateBtn=box(r.cx()+82,r.top+284,154,36);
+        ui_.aboutLinks[0]=box(r.cx()-76,r.top+133,142,32);
+        ui_.aboutLinks[1]=box(r.cx()+76,r.top+133,142,32);
+        ui_.updateBtn=box(r.right-70,r.top+185,102,32);
         return;
     }
     ui_.cancelBtn=box(r.right-178,r.bottom-40,92,35);
@@ -155,7 +154,6 @@ Hit App::popupHit(Point point) {
     if (ui_.panelClose.contains(point)) return {dismiss};
     if (panel_==Panel::about) {
         for (int i=0;i<2;++i) if (ui_.aboutLinks[i].contains(point)) return {projectLink,i};
-        if (ui_.downloadBtn.contains(point)) return {downloadPage};
         if (ui_.updateBtn.contains(point)) return {checkUpdate};
         return {panelBody};
     }
@@ -290,12 +288,9 @@ void App::popupClick(Hit hit) {
             update_=updates::start(window_);
         }
         break;
-    case projectLink:
-    case downloadPage: {
+    case projectLink: {
         if (panel_!=Panel::about) break;
-        const auto url=hit.control==projectLink?
-            updates::homepage(hit.index?updates::Host::gitee:updates::Host::github):
-            updates::downloadPage(update_.get());
+        const auto url=updates::homepage(hit.index?updates::Host::gitee:updates::Host::github);
         linkFailed_=reinterpret_cast<INT_PTR>(ShellExecuteW(window_,L"open",url,nullptr,nullptr,SW_SHOWNORMAL))<=32;
         break;
     }
@@ -323,11 +318,10 @@ void App::popupKey(UINT code) {
         auto& selected=popup_.highlight;
         if (code==VK_TAB) {
             const bool reverse=GetKeyState(VK_SHIFT)<0;
-            selected=reverse?(selected<=0?3:selected-1):(selected+1)%4;
+            selected=reverse?(selected<=0?2:selected-1):(selected+1)%3;
         } else if (code==VK_RETURN || code==VK_SPACE) {
             if (selected<0) cancelPopup();
             else if (selected<2) popupClick({Control::projectLink,selected});
-            else if (selected==2) popupClick({Control::downloadPage});
             else popupClick({Control::checkUpdate});
         }
         refresh();
@@ -387,10 +381,12 @@ void App::drawPopup() {
         if (edit_) g_.outline(ui_.editBox,t.accent,8);
     }
     if (panel_==Panel::about) {
-        const float x=r.cx(), y=r.top;
-        g_.logo(box(x,y+62,54,54),t.accent,onAccent());
-        g_.text(L"MyMusic",box(x,y+113,300,34),23,t.ink,700,center);
-        g_.text(L"作者  " MYMUSIC_AUTHOR "   ·   GPL v3",box(x,y+142,280,24),14,t.secondary,500,center);
+        const float y=r.top, left=r.left+19;
+        g_.logo(box(left+24,y+78,48,48),t.accent,onAccent());
+        g_.text(L"MyMusic",{left+62,y+50,left+166,y+81},21,t.ink,700);
+        g_.fill(box(left+201,y+66,66,24),t.light,7);
+        g_.text(L"v" MYMUSIC_VERSION,box(left+201,y+66,66,24),13,t.accent,600,center);
+        g_.text(L"作者  " MYMUSIC_AUTHOR "   ·   GPL v3",{left+63,y+80,r.right-16,y+104},13,t.secondary,500);
         auto external=[&](Rect link,const wchar_t* label,Hit target,int tab) {
             const bool hot=hover_==target || popup_.highlight==tab;
             g_.fill(link,hot?t.light:t.hover,9);
@@ -401,9 +397,8 @@ void App::drawPopup() {
         };
         external(ui_.aboutLinks[0],L"GitHub 主页",{Control::projectLink,0},0);
         external(ui_.aboutLinks[1],L"Gitee 主页",{Control::projectLink,1},1);
-        external(ui_.downloadBtn,L"下载页",{Control::downloadPage},2);
-        g_.path({{r.left+24,y+221},{r.right-24,y+221}},t.rail,1);
-        std::wstring status=L"尚未检查";
+        g_.path({{left,y+159},{r.right-19,y+159}},t.rail,1);
+        std::wstring status=L"尚未检查更新";
         bool busy=false,newer=false;
         if (update_) {
             const auto state=update_->status.load();
@@ -415,9 +410,8 @@ void App::drawPopup() {
             }
         }
         if (linkFailed_) status=L"无法打开浏览器";
-        g_.text(L"当前版本  " MYMUSIC_VERSION,box(x-82,y+243,158,24),13,t.ink,600,center);
-        g_.text(status,box(x+82,y+243,164,24),13,newer?t.accent:t.secondary,500,center);
-        const bool hot=hover_.control==Control::checkUpdate || popup_.highlight==3;
+        g_.text(status,{left+2,y+167,ui_.updateBtn.left-6,y+203},13,newer?t.accent:t.secondary,500);
+        const bool hot=hover_.control==Control::checkUpdate || popup_.highlight==2;
         g_.fill(ui_.updateBtn,busy?t.hover:hot?t.hot:t.accent,9);
         g_.text(busy?L"检查中…":L"检查更新",ui_.updateBtn,14,busy?t.secondary:onAccent(),600,center);
         return;

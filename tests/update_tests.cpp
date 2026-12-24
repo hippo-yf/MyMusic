@@ -20,15 +20,9 @@ void offline() {
     require(next && next->newer,"numeric version ordering");
     auto mirror=parse(Host::gitee,LR"({"tag_name":"1.10.2","prerelease":false})");
     require(mirror && mirror->newer,"Gitee stable release");
-    Check check;
-    constexpr std::wstring_view gh=L"https://github.com/hippo-yf/MyMusic/releases/latest";
-    require(downloadPage(nullptr)==gh && downloadPage(&check)==gh,"download page always available");
-    check.result=next;
-    check.status=Status::newer;
-    require(downloadPage(&check)==gh,"ignore server-supplied URLs");
-    check.result=mirror;
-    require(std::wstring_view(downloadPage(&check))==L"https://gitee.com/hippo-yf/MyMusic/releases",
-            "mirror's download page");
+    require(std::wstring_view(homepage(Host::github))==L"https://github.com/hippo-yf/MyMusic" &&
+            std::wstring_view(homepage(Host::gitee))==L"https://gitee.com/hippo-yf/MyMusic",
+            "fixed project homepage addresses");
     require(!parse(Host::github,LR"({"tag_name":"9.2.3","draft":true})") &&
             !parse(Host::github,LR"({"tag_name":"9.2.3","prerelease":true})") &&
             !parse(Host::github,LR"({"tag_name":42})") && !parse(Host::github,L"{}") &&

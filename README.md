@@ -76,11 +76,11 @@ MyMusic 用 **C++20 和 Win32** 构建，界面由 **Direct2D 和 DirectWrite** 
 
 本机已验证 **WAV、MP3、WMA、AAC（ADTS）、M4A、M4B、FLAC** 样本的解码、播放、暂停、跳转和结束。OGG、OGA、Opus、AIF、AIFF 样本在本机未能打开。其他电脑的结果取决于 Windows 解码器和文件内实际的音频编码。
 
-**1.0.0 的 Windows x64 便携包约 1 MiB**（ZIP 为 1,047,549 字节），内含播放器、使用说明、插图和许可证。将便携包解压到可写目录，双击 `MyMusic.exe`。列表和设置保存在旁边的 `MyMusic.playlist`，封面保存在 `cache\covers`。**升级时保留自己的列表和缓存**，只替换程序和说明文件。迁移到其他电脑时，音乐文件的原路径也需要可用。
+**1.0.0 的 Windows x64 便携包约 1 MiB**，内含播放器、使用说明、插图和许可证。将便携包解压到可写目录，双击 `MyMusic.exe`。列表和设置保存在旁边的 `MyMusic.playlist`，封面保存在 `cache\covers`。**升级时保留自己的列表和缓存**，只替换程序和说明文件。迁移到其他电脑时，音乐文件的原路径也需要可用。
 
 首次公开发布版本为 **1.0.0**，可直接读取开发版 3.17 的二进制列表。首次保存旧版文本列表时，播放器会先备份原文件。**3.16 及更早的开发版无法读取新格式**，回退时请先恢复升级前的备份。
 
-点击左上角 **MyMusic** 打开「关于」，可访问 [GitHub 主页](https://github.com/hippo-yf/MyMusic) 或 [Gitee 主页](https://gitee.com/hippo-yf/MyMusic)。点击 **检查更新** 时，播放器查询 GitHub 的最新稳定版，连接失败时改查 Gitee。检查只显示最新版本号，不打开网页、不下载文件，也不会发送曲目或播放记录。需要更新时，点击独立的 **下载页** 按钮，在浏览器里选择便携包。
+点击左上角 **MyMusic** 打开「关于」，可访问 [GitHub 主页](https://github.com/hippo-yf/MyMusic) 或 [Gitee 主页](https://gitee.com/hippo-yf/MyMusic)。点击 **检查更新** 时，播放器查询 GitHub 的最新稳定版，连接失败时改查 Gitee。检查只显示最新版本号，不打开网页、不下载文件，也不会发送曲目或播放记录。需要更新时，可从上方的 GitHub 或 Gitee 发布链接下载便携包。
 
 [完整使用说明](docs/guide.md) · [10 万首曲目读写与资源占用实测](docs/performance.md)
 

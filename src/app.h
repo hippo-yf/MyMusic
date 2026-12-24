@@ -15,7 +15,7 @@ enum class Control {
     scrollbar, row, remove, group, groupPlay, groupRefresh, groupMore, groupAdd,
     panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumPreset, spectrumStyle,
     band, eqCount, eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
-    color, choice, projectLink, downloadPage, checkUpdate, accept, cancel, recursive, browseUp, browsePath,
+    color, choice, projectLink, checkUpdate, accept, cancel, recursive, browseUp, browsePath,
     browseEntry, browseInto, browsePlace, browseScroll, browseCurrent
 };
 enum class Panel { none, rate, eq, colors, volume, spectrum, commands, confirm, info, about, edit, picker };
@@ -100,7 +100,7 @@ struct Layout {
     float width{}, height{}, split{}, artY{}, headerY{}, emptyY{};
     Rect art, title, artist, list, panel, panelClose, rateBar;
     std::array<Rect,2> aboutLinks{};
-    Rect downloadBtn,updateBtn;
+    Rect updateBtn;
     Rect acceptBtn,cancelBtn,editBox,browser,places,upBtn,currentBtn,checkBox;
     std::array<Rect, speedChoices.size()> speeds{};
     Rect spectrumBar, spectrumHeightBar;

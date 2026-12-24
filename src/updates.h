@@ -26,6 +26,5 @@ struct Check {
     std::atomic<Status> status{Status::checking};
     std::optional<Release> result;
 };
-const wchar_t* downloadPage(const Check* check);
 std::shared_ptr<Check> start(HWND window);
 }
