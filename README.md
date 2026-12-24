@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">MyMusic 简洁、美观、顺手的本地音乐播放器</h1>
 <h3 align="center">便携包约 1 MiB · 免安装 · 解压即用</h3>
-<p align="center">MyMusic 1.0.0 · Windows 10 / 11 x64</p>
+<p align="center">MyMusic 1.1.0 · Windows 10 / 11 x64</p>
 <p align="center">
   <strong><a href="https://github.com/hippo-yf/MyMusic/releases/latest">↓ GitHub 便携版</a></strong> &nbsp; · &nbsp;
   <strong><a href="https://gitee.com/hippo-yf/MyMusic/releases">↓ Gitee 便携版</a></strong> &nbsp; · &nbsp;
@@ -29,6 +29,7 @@ MyMusic 用 **C++20 和 Win32** 构建，界面由 **Direct2D 和 DirectWrite** 
 - 📁 **专辑随目录更新**　文件增删或改名后在后台更新列表。曲目信息保存在本地，封面缩小后单独缓存，相同封面只存一份。
 - 🎚️ **按曲调音**　均衡器支持 3～12 段，每个自定义预设都能保存自己的段数和增益。音量均衡按曲目设置增益，保留一首歌里的强弱变化。
 - 🎨 **12 种主题**　点击左上方的三色圆点选择配色。太阳和月亮按钮可在上次使用的浅色、深色主题间切换。运行时的程序图标跟随主题换色。
+- ↔️ **收起播放列表**　点击图钉左侧的分栏按钮或按 `Ctrl + L`，窗口会缩窄到完整播放区的宽度。再次展开时恢复原来的窗口宽度和分栏比例。下次启动会记住上次的收起或展开状态。
 - 📌 **小窗置顶**　小窗保留进度、音量、切歌和频谱。增加频谱段数时，柱宽自动调整，窗口宽度保持不变。
 
 <p align="center">
@@ -44,6 +45,7 @@ MyMusic 用 **C++20 和 Win32** 构建，界面由 **Direct2D 和 DirectWrite** 
 | 静音 / 恢复 | `M` | 切换倍速预设 | `− / +` |
 | 添加文件或文件夹 | `Ctrl + O` | 新建专辑 | `Ctrl + N` |
 | 手动刷新 | `F5` | 打开均衡器 | `Ctrl + E` |
+| 收起 / 展开播放列表 | `Ctrl + L` | 窗口菜单 | `Alt + 空格` |
 | 切换置顶 | `Ctrl + T` | 切换小窗 | `Ctrl + M` |
 | 选择控件 | `Tab / Shift + Tab` | 关闭面板或退出小窗 | `Esc` |
 
@@ -76,9 +78,9 @@ MyMusic 用 **C++20 和 Win32** 构建，界面由 **Direct2D 和 DirectWrite** 
 
 本机已验证 **WAV、MP3、WMA、AAC（ADTS）、M4A、M4B、FLAC** 样本的解码、播放、暂停、跳转和结束。OGG、OGA、Opus、AIF、AIFF 样本在本机未能打开。其他电脑的结果取决于 Windows 解码器和文件内实际的音频编码。
 
-**1.0.0 的 Windows x64 便携包约 1 MiB**，内含播放器、使用说明、插图和许可证。将便携包解压到可写目录，双击 `MyMusic.exe`。列表和设置保存在旁边的 `MyMusic.playlist`，封面保存在 `cache\covers`。**升级时保留自己的列表和缓存**，只替换程序和说明文件。迁移到其他电脑时，音乐文件的原路径也需要可用。
+**1.1.0 的 Windows x64 便携包约 1 MiB**，内含播放器、使用说明、插图和许可证。将便携包解压到可写目录，双击 `MyMusic.exe`。列表和设置保存在旁边的 `MyMusic.playlist`，封面保存在 `cache\covers`。**升级时保留自己的列表和缓存**，只替换程序和说明文件。迁移到其他电脑时，音乐文件的原路径也需要可用。
 
-首次公开发布版本为 **1.0.0**，可直接读取开发版 3.17 的二进制列表。首次保存旧版文本列表时，播放器会先备份原文件。**3.16 及更早的开发版无法读取新格式**，回退时请先恢复升级前的备份。
+1.1.0 可直接读取 1.0.0 和开发版 3.17 的列表。**如需回退到 1.0.0，请先在 1.1.0 展开播放列表并正常退出**，以便旧版读取。首次保存更早的文本列表时，播放器会先备份原文件。回退到开发版 3.16 或更早版本时需要恢复该备份。
 
 点击左上角 **MyMusic** 打开「关于」，可访问 [GitHub 主页](https://github.com/hippo-yf/MyMusic) 或 [Gitee 主页](https://gitee.com/hippo-yf/MyMusic)。点击 **检查更新** 时，播放器查询 GitHub 的最新稳定版，连接失败时改查 Gitee。检查只显示最新版本号，不打开网页、不下载文件，也不会发送曲目或播放记录。需要更新时，可从上方的 GitHub 或 Gitee 发布链接下载便携包。
 
@@ -102,7 +104,7 @@ Copyright © 2026 Hippo-yf
 
 MyMusic 采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。本软件按现状提供，在适用法律允许的范围内不提供任何担保。完整许可文本随源码和 Windows 便携包一同分发。
 
-1.0.0 对应的完整源代码可从 [GitHub](https://github.com/hippo-yf/MyMusic/tree/1.0.0) 或 [Gitee](https://gitee.com/hippo-yf/MyMusic/tree/1.0.0) 获取。后续版本请在发布页选择与播放器版本一致的标签。
+1.1.0 对应的完整源代码可从 [GitHub](https://github.com/hippo-yf/MyMusic/tree/1.1.0) 或 [Gitee](https://gitee.com/hippo-yf/MyMusic/tree/1.1.0) 获取。其他版本请在发布页选择与播放器版本一致的标签。
 
 ---
 

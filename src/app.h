@@ -11,7 +11,7 @@ LRESULT CALLBACK playerWindowProc(HWND,UINT,WPARAM,LPARAM);
 
 enum class Control {
     none, sound, mute, volume, matchVolume, splitter, seek, spectrumToggle, visualizer, mode, previous, play, next, speed,
-    add, newGroup, clearAll, about, theme, appearance, equalizer, details, pin, mini, minimize, maximize, close,
+    add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
     scrollbar, row, remove, group, groupPlay, groupRefresh, groupMore, groupAdd,
     panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumPreset, spectrumStyle,
     band, eqCount, eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
@@ -20,7 +20,7 @@ enum class Control {
 };
 enum class Panel { none, rate, eq, colors, volume, spectrum, commands, confirm, info, about, edit, picker };
 enum class Action { start, details, sortNumbers, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
-                    togglePin, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset };
+                    togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
     Row row{};
@@ -97,6 +97,8 @@ std::wstring formatInfo(const Track& item, InfoLevel level = InfoLevel::player);
 struct Layout {
     static constexpr float rowHeight = 54;
     static constexpr int miniWidth=414,miniHeight=132;
+    static constexpr int minWidth=728, minHeight=510, minPlayerWidth=300;
+    bool hasList() const { return list.width()>0; }
     float width{}, height{}, split{}, artY{}, headerY{}, emptyY{};
     Rect art, title, artist, list, panel, panelClose, rateBar;
     std::array<Rect,2> aboutLinks{};
@@ -130,6 +132,7 @@ public:
     int initialShow(int show) const;
     void start(Paths files);
     bool isMini() const { return mini_; }
+    bool playlistHidden() const { return lib_.session.playlistHidden(); }
     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
 
 private:
@@ -287,6 +290,7 @@ private:
     void windowMenu(Point position);
     void openPanel(Panel panel);
     void toggleMini();
+    void togglePlaylist();
     void placeMini(int x,int y);
     void key(UINT code, bool repeat);
     void changeFocus(int direction);

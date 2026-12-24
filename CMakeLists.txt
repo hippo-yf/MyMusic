@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.0.0 LANGUAGES CXX RC)
+project(MyMusic VERSION 1.1.0 LANGUAGES CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)

@@ -155,7 +155,8 @@ void App::drawEqualizer() {
     auto selected=lib_.currentPreset();
     const int count=lib_.gains.size();
     g_.text(L"Hz / dB",{r.left+86,r.top+7,r.left+150,r.top+48},12,t.secondary);
-    g_.text(L"双击滑杆归零",{r.left+200,r.top+7,r.right-57,r.top+48},12,t.secondary,400,Align::right);
+    if (r.width()>=344)
+        g_.text(L"双击滑杆归零",{r.left+200,r.top+7,r.right-57,r.top+48},12,t.secondary,400,Align::right);
     const auto& first=ui_.eqCounts.front();
     const auto& endButton=ui_.eqCounts.back();
     g_.text(L"频段",{first.left-37,first.top,first.left-5,first.bottom},13,t.secondary,500);
@@ -177,12 +178,14 @@ void App::drawEqualizer() {
         auto b=ui_.sliders[i];
         auto db=lib_.gains[i];
         bool hot=hover_==Hit{band,i} || pressed_==Hit{band,i};
-        g_.text(db?std::format(L"{:+}",db):L"0",box(b.cx(),b.top-22,b.width(),24),
-                13,db?t.accent:t.secondary,600,center);
+        const bool thin=b.width()<32;
+        g_.text(db?std::format(L"{:+}",db):L"0",box(b.cx(),b.top-22,b.width()+2,24),
+                thin?10.f:13.f,db?t.accent:t.secondary,600,center);
         drawVertical(b,(db+12)/24.,hot,true);
         const int hz=lib_.gains.frequency(i);
         auto label=hz<1000?std::to_wstring(hz):std::format(L"{}k",hz/1000.);
-        g_.text(label,box(b.cx(),b.bottom+20,b.width(),24),13,t.ink,500,center);
+        auto caption=thin?box(b.cx(),b.bottom+13+14*(i%2),2*b.width(),14):box(b.cx(),b.bottom+20,b.width(),24);
+        g_.text(label,caption,thin?11.f:13.f,t.ink,500,center);
     }
     bool builtIn=false;
     for (int i=0;i<static_cast<int>(std::size(presets));++i) {
@@ -198,8 +201,9 @@ void App::drawEqualizer() {
     const bool dirty=selected && lib_.gains!=selected->gains;
     const auto end=ui_.eqRenameBtn.left-2;
     const bool shortStatus=dirty && end<r.left+135;
-    g_.text(shortStatus?L"已修改":L"我的预设",{r.left+20,y-16,r.left+94,y+16},15,
-            shortStatus?t.accent:t.ink,600);
+    if (!selected || end>=r.left+82)
+        g_.text(shortStatus?L"已修改":L"我的预设",{r.left+20,y-16,r.left+94,y+16},15,
+                shortStatus?t.accent:t.ink,600);
     auto button=[&](Rect b,Control c,const wchar_t* label,Color ink) {
         bool hot=hover_.control==c;
         if (c==eqSave) g_.fill(b,hot?t.hot:t.accent,9);
@@ -216,7 +220,7 @@ void App::drawEqualizer() {
         button(ui_.eqRenameBtn,eqRename,L"重命名",t.secondary);
         button(ui_.eqDeleteBtn,eqDelete,L"删除",t.dark()?0xFF92A1:0xBC4054);
     } else if (!builtIn) {
-        g_.text(L"未保存",{r.left+99,y-15,r.left+206,y+15},12,t.accent,500);
+        g_.text(L"未保存",{r.left+90,y-15,ui_.eqSaveAsBtn.left-4,y+15},12,t.accent,500);
     }
     button(ui_.eqSaveAsBtn,eqSaveAs,L"另存为",t.accent);
     button(ui_.eqSaveBtn,eqSave,L"保存",onAccent());

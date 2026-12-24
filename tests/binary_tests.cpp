@@ -81,6 +81,7 @@ void large(const fs::path& dir) {
     lib.targetId=first;
     lib.session.position=57.625;
     lib.session.directory=dir;
+    lib.session.expanded={1197,144,true,-1080,32,780};
     group.folders={{dir/L"声音",true,999999999999ULL},{dir/L"子目录",false,57}};
     group.excluded.insert(dir/L"声音"/L"跳过.wav");
     group.folderName=group.manualOrder=true;
@@ -112,6 +113,9 @@ void large(const fs::path& dir) {
             copy.singles.size()==1 && copy.singles.items[0].title==lib.singles.items[0].title &&
             copy.singles.items[0].artist==lib.singles.items[0].artist &&
             copy.session.position==lib.session.position && copy.session.directory==dir &&
+            copy.session.playlistHidden() && copy.session.expanded.width==1197 && copy.session.expanded.dpi==144 &&
+            copy.session.expanded.maximized && copy.session.expanded.x==-1080 &&
+            copy.session.expanded.y==32 && copy.session.expanded.height==780 &&
             copy.targetId==copy.groups[0].id && copy.activeId==copy.groups[1].id && copy.current() &&
             copy.current()->path==lib.current()->path,"cross-block Unicode and ID remapping");
     const auto& restored=*copy.active();

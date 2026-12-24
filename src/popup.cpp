@@ -77,15 +77,17 @@ void App::positionPopup() {
         r={x,y,x+width,y+height};
         return;
     }
-    float width=panel_==Panel::picker?std::min(764.f,w-44):panel_==Panel::info?std::min(590.f,w-48):422.f;
+    float width=panel_==Panel::picker?764.f:panel_==Panel::info?590.f:422.f;
     float height=panel_==Panel::picker?std::min(548.f,h-32):panel_==Panel::info?384.f:panel_==Panel::edit?176.f:205.f;
     if (panel_==Panel::about) {width=332;height=218;}
+    width=std::min(width,w-(w<500?16:44));
     r=box(w/2,h/2,width,height);
     ui_.panelClose=box(r.right-27,r.top+27,32,32);
     ui_.acceptBtn=box(r.right-72,r.bottom-40,98,35);
     if (panel_==Panel::about) {
-        ui_.aboutLinks[0]=box(r.cx()-76,r.top+133,142,32);
-        ui_.aboutLinks[1]=box(r.cx()+76,r.top+133,142,32);
+        const float link=(width-48)/2;
+        ui_.aboutLinks[0]=box(r.cx()-5-link/2,r.top+133,link,32);
+        ui_.aboutLinks[1]=box(r.cx()+5+link/2,r.top+133,link,32);
         ui_.updateBtn=box(r.right-70,r.top+185,102,32);
         return;
     }
@@ -95,10 +97,17 @@ void App::positionPopup() {
     if (panel_==Panel::picker) {
         ui_.upBtn=box(r.left+38,r.top+76,36,34);
         ui_.editBox={r.left+67,r.top+58,r.right-22,r.top+94};
-        ui_.places={r.left+16,r.top+107,r.left+141,r.bottom-100};
-        ui_.browser={r.left+152,r.top+107,r.right-20,r.bottom-100};
-        ui_.checkBox={r.left+22,r.bottom-56,r.left+215,r.bottom-22};
-        ui_.currentBtn=box(r.right-296,r.bottom-40,122,35);
+        if (width<580) {
+            ui_.places={};
+            ui_.browser={r.left+16,r.top+107,r.right-16,r.bottom-136};
+            ui_.checkBox={r.left+22,r.bottom-96,r.left+144,r.bottom-64};
+            ui_.currentBtn=box(r.right-74,r.bottom-80,118,32);
+        } else {
+            ui_.places={r.left+16,r.top+107,r.left+141,r.bottom-100};
+            ui_.browser={r.left+152,r.top+107,r.right-20,r.bottom-100};
+            ui_.checkBox={r.left+22,r.bottom-56,r.left+215,r.bottom-22};
+            ui_.currentBtn=box(r.right-296,r.bottom-40,122,35);
+        }
     }
     if (edit_) {
         auto b=ui_.editBox;
@@ -113,6 +122,7 @@ void App::windowMenu(Point pos) {
     popup_.anchor=pos;
     auto& items=popup_.options;
     if (!mini_) items.push_back({L"窗口置顶",Action::togglePin,pinned_});
+    if (!mini_) items.push_back({playlistHidden()?L"展开播放列表":L"收起播放列表",Action::togglePlaylist});
     items.push_back({mini_?L"恢复主窗口":L"小窗模式",Action::toggleMini});
     items.push_back({L"最小化",Action::minimize});
     if (!mini_) items.push_back({IsZoomed(window_)?L"还原":L"最大化",Action::maximize});
@@ -196,6 +206,7 @@ void App::runOption(int index) {
     }
     switch (action) {
     case Action::togglePin: click({Control::pin});break;
+    case Action::togglePlaylist: togglePlaylist();break;
     case Action::toggleMini: click({Control::mini});break;
     case Action::minimize: click({Control::minimize});break;
     case Action::maximize: click({Control::maximize});break;

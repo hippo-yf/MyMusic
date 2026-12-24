@@ -126,7 +126,7 @@ void App::drawPicker() {
     g_.path({{up.cx()-6,up.cy()-1},{up.cx(),up.cy()-7},{up.cx()+6,up.cy()-1}},t.ink,1.8f);
     g_.line({up.cx(),up.cy()-7},{up.cx(),up.cy()+7},t.ink,1.8f);
     if (!edit_) g_.text(p.folder.empty()?L"此电脑":p.folder.native(),ui_.editBox.inset(7),13,t.ink);
-    for (int i=0;i<static_cast<int>(p.places.size());++i) {
+    for (int i=0;ui_.places.width()>0 && i<static_cast<int>(p.places.size());++i) {
         auto& place=p.places[i];
         auto rect=box(ui_.places.cx(),ui_.places.top+i*38.f+17,ui_.places.width(),34);
         bool selected=place.path==p.folder;
@@ -134,7 +134,7 @@ void App::drawPicker() {
         g_.icon(Icon::folder,rect.left+19,rect.cy(),17,selected?t.accent:t.secondary);
         g_.text(place.name,{rect.left+36,rect.top,rect.right-5,rect.bottom},13,selected?t.accent:t.ink,500);
     }
-    g_.fill({b.left-6,b.top,b.left-5,b.bottom},t.rail);
+    if (ui_.places.width()>0) g_.fill({b.left-6,b.top,b.left-5,b.bottom},t.rail);
     g_.clip(b);
     if (p.entries.empty()) g_.text(p.loading?L"正在读取目录…":L"没有音频或子文件夹",b,14,t.secondary,400,center);
     for (int i=static_cast<int>(p.scroll/Picker::rowHeight);i<static_cast<int>(p.entries.size());++i) {
@@ -164,7 +164,7 @@ void App::drawPicker() {
     std::wstring summary;
     if (!p.warning.empty()) summary=p.warning;
     else if (p.selected.empty()) summary=p.destination>0?L"所选单曲和文件夹都会加入这张专辑。":
-        L"单曲直接加入列表，每个文件夹新建一张专辑。";
+        b.width()<280?L"单曲加入列表，文件夹新建专辑。":L"单曲直接加入列表，每个文件夹新建一张专辑。";
     else {
         int folders=0;
         for (auto i:p.selected) if (p.entries[i].folder) ++folders;
@@ -176,7 +176,7 @@ void App::drawPicker() {
         else if (folders) summary=std::format(L"将按文件夹新建 {} 张专辑",folders);
         else summary=std::format(L"将添加 {} 首独立单曲",songs);
     }
-    g_.text(summary,{r.left+24,r.bottom-94,r.right-24,r.bottom-63},13,t.secondary);
+    g_.text(summary,{r.left+20,b.bottom+6,r.right-20,b.bottom+37},13,t.secondary);
     if (!p.folder.empty()) {
         if (hover_.control==Control::browseCurrent) g_.fill(ui_.currentBtn,t.light,8);
         g_.text(L"选当前目录",ui_.currentBtn,13,t.accent,600,center);

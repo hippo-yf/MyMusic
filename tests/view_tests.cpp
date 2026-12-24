@@ -232,6 +232,116 @@ class ViewTest {
         app.mouseMove({-1,-1});
     }
 
+    void playlistWindow(const std::filesystem::path& state) {
+        using enum Control;
+        const auto hwnd=app.window_;
+        const auto& ui=app.ui_;
+        auto& s=app.lib_.session;
+        const auto savedRatio=s.split;
+        s.split=.52f;
+        app.layout();
+        auto bounds=[&] {
+            RECT r{};
+            GetWindowRect(hwnd,&r);
+            return r;
+        };
+        auto toggle=[&] {
+            const auto p=ui[playlist];
+            require(p.width()>0 && app.hit({p.cx(),p.cy()})==Hit{playlist},"playlist toggle reachable");
+            auto point=MAKELPARAM(std::lround(p.cx()*app.scale_),std::lround(p.cy()*app.scale_));
+            SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
+            SendMessageW(hwnd,WM_LBUTTONUP,0,point);
+        };
+        const auto original=bounds();
+        const auto playerWidth=std::lround(ui.split*app.scale_);
+        toggle();
+        const auto narrow=bounds();
+        require(!app.isMini() && app.playlistHidden() && !ui.hasList() &&
+                narrow.right-narrow.left==playerWidth && narrow.top==original.top && narrow.bottom==original.bottom &&
+                narrow.left==original.left && s.expanded.width==original.right-original.left && s.split==.52f,
+                "collapse keeps the left pane, splitter ratio and height");
+        require(app.saveSession(),"save collapsed window");
+        toggle();
+        auto restored=bounds();
+        require(ui.hasList() && EqualRect(&original,&restored),"restore both panes");
+        require(app.lib_.load(state),"read collapsed state");
+        app.restoreSession();
+        restored=bounds();
+        require(!ui.hasList() && EqualRect(&narrow,&restored),"restart with the playlist collapsed");
+        app.toggleMini();
+        require(!ui[playlist].width() && app.saveSession(),"remember mini over collapsed");
+        app.toggleMini();
+        toggle();
+        require(app.lib_.load(state),"read mini over collapsed");
+        app.restoreSession();
+        require(app.isMini() && app.playlistHidden(),"restore independent mini and playlist settings");
+        app.big_.showCmd=SW_HIDE;
+        app.toggleMini();
+        require(!ui.hasList() && !app.isMini(),"return to the collapsed player from mini");
+        toggle();
+        restored=bounds();
+        require(ui.hasList() && restored.right-restored.left==original.right-original.left &&
+                s.split==.52f && std::lround(ui.split*app.scale_)==playerWidth,
+                "restore original expanded width and split after restart");
+        app.click({maximize});
+        const auto fullHeight=std::lround(ui.height*app.scale_);
+        const auto fullPlayer=std::lround(ui.split*app.scale_);
+        require(IsZoomed(hwnd),"maximize player");
+        toggle();
+        auto tall=bounds();
+        require(!IsZoomed(hwnd) && !ui.hasList() && tall.bottom-tall.top==fullHeight &&
+                tall.right-tall.left==fullPlayer,"collapse just the right pane from maximized");
+        toggle();
+        require(IsZoomed(hwnd) && ui.hasList(),"re-expand maximized");
+        app.click({maximize});
+        auto normal=bounds();
+        require(EqualRect(&normal,&restored),"preserve normal bounds through maximized playlist toggle");
+        s.split=savedRatio;
+        app.layout();
+        app.mouseMove({-1,-1});
+    }
+
+    void playlistLayout() {
+        using enum Control;
+        auto& lib=app.lib_;
+        const auto& ui=app.ui_;
+        auto now=lib.current();
+        const double seconds=app.playback_.seconds;
+        app.click({playlist});
+        render(L"solo.png",385,584,Panel::none,3);
+        require(app.playing() && lib.current()==now && app.playback_.seconds==seconds &&
+                !ui.hasList() && !ui[splitter].width() && !ui[add].width() && !ui[clearAll].width(),
+                "hiding the playlist keeps the current playback");
+        render(L"solo-min.png",300,510);
+        for (auto c:{play,next,previous,mode,speed,sound,seek,visualizer,spectrumToggle,theme,
+                     appearance,equalizer,about,playlist,pin,mini,minimize,maximize,close}) {
+            const auto b=ui[c];
+            require(b.width()>0 && b.left>=0 && b.right<=ui.width && b.top>=0 && b.bottom<=ui.height &&
+                    app.hit({b.cx(),b.cy()})==Hit{c},"full player controls at minimum width");
+        }
+        const auto gains=lib.gains;
+        lib.gains=gains.resample(12);
+        lib.gains[0]=-12;
+        lib.gains[1]=12;
+        render(L"solo-eq.png",300,510,Panel::eq);
+        require(ui.eqCounts.front().left>=ui.panel.left && ui.eqCounts.back().right<=ui.panel.right &&
+                ui.sliders.size()==12,"12-band equalizer fits");
+        lib.gains=gains;
+        render(L"solo-colors.png",300,510,Panel::colors);
+        for (auto b:ui.colors)
+            require(b.left>=ui.panel.left && b.right<=ui.panel.right && b.top>=ui.panel.top &&
+                    b.bottom<=ui.panel.bottom,"all theme choices fit");
+        render(L"solo-picker.png",300,510,Panel::picker);
+        require(ui.browser.left>=ui.panel.left && ui.checkBox.right<ui.currentBtn.left &&
+                ui.currentBtn.bottom<ui.acceptBtn.top,"file picker actions fit");
+        render(L"solo-spectrum.png",300,510,Panel::spectrum);
+        require(ui.panel.left>=0 && ui.panel.right<=ui.width && ui.panel.top>=0,"spectrum options fit");
+        app.openPanel(Panel::none);
+        app.click({playlist});
+        require(!app.playlistHidden() && app.playing() && lib.current()==now && app.playback_.seconds==seconds,
+                "show the playlist without changing playback");
+    }
+
     void spectrumControls() {
         using enum Control;
         auto& s=app.lib_.session;
@@ -565,6 +675,7 @@ public:
         app.setSpectrumHeight(spectrum::miniHeight.initial);
         app.toggleMini();
         app.setSpectrum(spectrum::initial);
+        playlistWindow(state);
         app.statePath_.clear();
         std::filesystem::remove(state);
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
@@ -601,6 +712,7 @@ public:
         app.playback_={52,188,1.0,true,true};
         spectrumPreview();
         app.rebuild(false);
+        playlistLayout();
         render(L"collections.png");
         require(app.rows_.size()==7,"visible tracks");
         spectrumControls();
@@ -619,7 +731,7 @@ public:
         auto pending=app.update_;
         app.click({Control::checkUpdate});
         require(app.update_==pending && app.playing(),"do not start two update requests");
-        app.update_->result=updates::Release{updates::Host::github,L"1.1.0",true};
+        app.update_->result=updates::Release{updates::Host::github,L"1.2.0",true};
         app.update_->status=updates::Status::newer;
         render(L"about-dark.png",728,510,Panel::about,4);
         require(aboutHit(app.ui_.updateBtn)==Hit{Control::checkUpdate} &&
@@ -826,12 +938,21 @@ public:
     }
 };
 
+// Exercise Windows' real maximize/restore logic without displaying or activating the test window.
+static LRESULT CALLBACK offscreenProc(HWND hwnd,UINT message,WPARAM wParam,LPARAM lParam) {
+    if (message==WM_WINDOWPOSCHANGING) {
+        auto& flags=reinterpret_cast<WINDOWPOS*>(lParam)->flags;
+        flags=(flags&~SWP_SHOWWINDOW)|SWP_NOACTIVATE;
+    }
+    return playerWindowProc(hwnd,message,wParam,lParam);
+}
+
 int main() {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW wc{};
     wc.hInstance=GetModuleHandleW(nullptr);
-    wc.lpfnWndProc=playerWindowProc;
+    wc.lpfnWndProc=offscreenProc;
     wc.lpszClassName=L"MyMusic.OffscreenTest";
     if (!RegisterClassW(&wc)) return 2;
     auto hwnd=CreateWindowExW(0,wc.lpszClassName,L"",WS_OVERLAPPEDWINDOW,

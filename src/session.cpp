@@ -4,10 +4,10 @@
 #include <cmath>
 
 namespace {
-RECT visibleRect(int x,int y,int width,int height) {
+RECT visibleRect(int x,int y,int width,int height,HMONITOR monitor=nullptr) {
     RECT rc{x,y,x+width,y+height};
     MONITORINFO screen{sizeof(screen)};
-    if (GetMonitorInfoW(MonitorFromRect(&rc,MONITOR_DEFAULTTONEAREST),&screen)) {
+    if (GetMonitorInfoW(monitor?monitor:MonitorFromRect(&rc,MONITOR_DEFAULTTONEAREST),&screen)) {
         const RECT& work=screen.rcWork;
         width=std::min<int>(width,work.right-work.left);
         height=std::min<int>(height,work.bottom-work.top);
@@ -29,6 +29,46 @@ void App::placeMini(int x,int y) {
     const auto pos=visibleRect(x,y,width,height);
     SetWindowPos(window_,nullptr,pos.left,pos.top,width,height,
                  SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+}
+
+void App::togglePlaylist() {
+    if (mini_ || drag_.active()) return;
+    openPanel(Panel::none);
+    hover_=focus_=pressed_={};
+    if (GetCapture()==window_) ReleaseCapture();
+
+    // Measure the visible player before leaving maximized mode. Windows keeps
+    // separate restore bounds, which must also survive a hide/show cycle.
+    auto monitor=MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST);
+    const int playerWidth=std::lround(ui_.split*scale_);
+    const int playerHeight=std::lround(ui_.height*scale_);
+    POINT origin{};
+    ClientToScreen(window_,&origin);
+    const bool zoomed=IsZoomed(window_)!=FALSE;
+    if (zoomed) ShowWindow(window_,SW_RESTORE);
+    RECT rc{};
+    GetWindowRect(window_,&rc);
+    const int dpi=static_cast<int>(GetDpiForWindow(window_));
+    auto& saved=lib_.session.expanded;
+    const bool maximize=saved.maximized;
+    RECT area{};
+    if (!playlistHidden()) {
+        saved={rc.right-rc.left,dpi,zoomed,rc.left,rc.top,rc.bottom-rc.top};
+        area=visibleRect(origin.x,origin.y,playerWidth,playerHeight,monitor);
+    } else {
+        // A normal player can be moved or resized vertically while collapsed.
+        int x=maximize?std::clamp(saved.x,-100000,100000):rc.left;
+        int y=maximize?std::clamp(saved.y,-100000,100000):rc.top;
+        int height=maximize?MulDiv(saved.height,dpi,saved.dpi):rc.bottom-rc.top;
+        area=visibleRect(x,y,MulDiv(saved.width,dpi,saved.dpi),height,monitor);
+        saved={};
+    }
+    // WM_GETMINMAXINFO must see the new state during SetWindowPos.
+    SetWindowPos(window_,nullptr,area.left,area.top,area.right-area.left,area.bottom-area.top,
+                 SWP_NOZORDER|SWP_NOACTIVATE);
+    if (maximize) ShowWindow(window_,SW_MAXIMIZE);
+    layout();
+    refresh();
 }
 
 void App::restoreSession() {

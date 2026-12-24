@@ -39,7 +39,7 @@ Hit App::hit(Point p) {
         if (c==details && !lib_.current()) continue;
         if (ui_[c].width()>0 && ui_[c].contains(p)) return {c};
     }
-    if (!mini_ && ui_.list.contains(p)) {
+    if (ui_.list.contains(p)) {
         int i=static_cast<int>((p.y-ui_.list.top+scroll_)/ui_.rowHeight);
         if (i>=0 && i<static_cast<int>(rows_.size())) {
             const auto entry=rows_[i];
@@ -74,7 +74,7 @@ LRESULT App::nonClient(LPARAM coordinates) {
         if (top) return HTTOP;
         if (bottom) return HTBOTTOM;
     }
-    if (panel_==Panel::none && (mini_ || p.y<47) && hit(p).control==Control::none) return HTCAPTION;
+    if (panel_==Panel::none && (mini_ || p.y<(playlistHidden()?80:47)) && hit(p).control==Control::none) return HTCAPTION;
     return HTCLIENT;
 }
 
@@ -185,6 +185,7 @@ void App::click(Hit button) {
         if (SetWindowPos(window_,pinned_?HWND_NOTOPMOST:HWND_TOPMOST,0,0,0,0,
                          SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)) pinned_=!pinned_;
         break;
+    case Control::playlist: togglePlaylist(); break;
     case Control::mini: toggleMini(); break;
     case Control::clearAll: clearAll(); break;
     case Control::sound: openPanel(Panel::volume); break;
@@ -252,11 +253,11 @@ void App::click(Hit button) {
 void App::changeFocus(int direction) {
     using enum Control;
     const Control order[]{play,next,previous,mode,speed,sound,seek,spectrumToggle,visualizer,theme,appearance,equalizer,
-                          about,pin,mini,add,newGroup,clearAll,group};
+                          about,playlist,pin,mini,add,newGroup,clearAll,group};
     std::vector<Hit> available;
     int current=-1;
     for (auto id:order) {
-        if (id==group ? mini_ || rows_.empty() : ui_[id].width()<=0) continue;
+        if (id==group ? !ui_.hasList() || rows_.empty() : ui_[id].width()<=0) continue;
         if (id==focus_.control || (id==group && focus_.control==row)) current=static_cast<int>(available.size());
         if (id==group) available.push_back({rows_.front().track<0?group:row,0});
         else available.push_back({id});
@@ -326,6 +327,7 @@ void App::key(UINT code,bool repeat) {
     case 'O': if (ctrl) choose(shift); break;
     case 'N': if (ctrl) nameGroup(); break;
     case 'M': if (ctrl) toggleMini(); else click({Control::mute}); break;
+    case 'L': if (ctrl) togglePlaylist(); break;
     case 'T': if (ctrl) click({Control::pin}); break;
     case 'E': if (ctrl && !mini_) openPanel(Panel::eq); break;
     case VK_OEM_MINUS: {

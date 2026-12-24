@@ -268,6 +268,13 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
         line({6,3},{18,3},c,1.9f);
         line({12,14},{12,22},c,1.9f);
         break;
+    case Icon::hideList:
+    case Icon::showList:
+        outline({2,3.5f,22,20.5f},c,3,1.7f);
+        line({15,4},{15,20},c,1.7f);
+        if (icon==Icon::hideList) stroke({{7,8.5f},{10.5f,12},{7,15.5f}});
+        else stroke({{10.5f,8.5f},{7,12},{10.5f,15.5f}});
+        break;
     case Icon::mini:
         outline({2,4,22,20},c,2,1.8f);
         fill({11,11,19,17},c,1);

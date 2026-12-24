@@ -142,6 +142,13 @@ struct UserPreset {
 struct Session {
     int x{},y{},width{},height{},dpi{96},miniX{},miniY{};
     bool maximized{},mini{},pinned{},playing{};
+    // Keep the two-pane restore bounds independent of the player and mini windows.
+    struct ExpandedWindow {
+        int width{},dpi{96};
+        bool maximized{};
+        int x{},y{},height{};
+    } expanded;
+    bool playlistHidden() const { return expanded.width>0; }
     double position{},lastVolume{.65};
     float split{.45f},scroll{};
     std::filesystem::path directory;

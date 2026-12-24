@@ -31,7 +31,7 @@ enum class Align { left, center, right };
 enum class Icon {
     wave, add, folder, trash, more, close, minimize, maximize, restore,
     play, pause, previous, next, order, loop, repeat, shuffle, speaker, muted, note,
-    reverse, pin, unpin, mini, expand, equalizer, sun, moon, refresh, chevron, down
+    reverse, pin, unpin, mini, expand, hideList, showList, equalizer, sun, moon, refresh, chevron, down
 };
 
 class Graphics {

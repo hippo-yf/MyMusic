@@ -122,10 +122,11 @@ void App::drawPlayer() {
     auto x = ui_.split/2;
     if (mini_) drawMini();
     else {
-        g_.fill({ui_.split-1,0,ui_.split,ui_.height},t.rail,0,.52f);
+        if (ui_.hasList()) g_.fill({ui_.split-1,0,ui_.split,ui_.height},t.rail,0,.52f);
         if (hot(about)) g_.fill(ui_[about],t.paper,10);
-        g_.logo(box(37,29,26,26),t.accent,onAccent());
-        g_.text(L"MyMusic",{59,10,ui_.split-150,48},17,hot(about)?t.accent:t.ink,700);
+        const auto brand=ui_[about];
+        g_.logo(box(brand.left+17,brand.cy()-1,26,26),t.accent,onAccent());
+        g_.text(L"MyMusic",{brand.left+39,brand.top,brand.right,brand.bottom-2},17,hot(about)?t.accent:t.ink,700);
         for (auto id : {theme,appearance,equalizer}) {
             auto r=ui_[id];
             bool selected=(id==theme && panel_==Panel::colors) ||
@@ -362,8 +363,9 @@ void App::drawPanel() {
             g_.text(title,{r.left+47,y-14,r.left+114,y+14},13,t.secondary,600);
             g_.fill({r.left+118,y-.5f,r.right-22,y+.5f},t.rail);
         };
-        heading(r.top+67,Icon::sun,L"浅色主题");
-        heading(r.top+255,Icon::moon,L"深色主题");
+        const bool twoColumns=ui_.colors[0].height()<50;
+        heading(r.top+(twoColumns?58:67),Icon::sun,L"浅色主题");
+        heading(r.top+(twoColumns?276:255),Icon::moon,L"深色主题");
         for (int i=0;i<static_cast<int>(ui_.colors.size());++i) {
             auto b=ui_.colors[i];
             const auto& choice=themes[i];
@@ -371,9 +373,11 @@ void App::drawPanel() {
             const auto background=selected || hot ? choice.light : choice.top;
             g_.fill(b,background,12);
             g_.outline(b,selected || hot?choice.accent:choice.rail,12,selected?2.f:1.f);
-            drawSwatch({b.left+36,b.cy()},choice,background,11.2f,selected);
-            g_.text(choice.name,{b.left+68,b.top,b.right-30,b.bottom},14,choice.ink,selected?650:500);
-            g_.icon(choice.dark()?Icon::moon:Icon::sun,b.right-19,b.cy(),15,choice.secondary);
+            const bool narrow=b.width()<143;
+            drawSwatch({b.left+(narrow?23:36),b.cy()},choice,background,narrow?8.f:11.2f,selected);
+            g_.text(choice.name,{b.left+(narrow?47:68),b.top,b.right-(narrow?23:30),b.bottom},
+                    narrow?13.f:14.f,choice.ink,selected?650:500);
+            g_.icon(choice.dark()?Icon::moon:Icon::sun,b.right-(narrow?14:19),b.cy(),narrow?13.f:15.f,choice.secondary);
         }
     }
 }
@@ -393,8 +397,8 @@ void App::drawOverlay() {
     if (drag_.active()) {drawDrag();return;}
     if (!notice_.empty() || (!adding_.empty() && !rows_.empty())) {
         std::wstring msg=notice_.empty()?L"正在查找音频…":notice_;
-        float w=std::min(mini_?ui_.width-20:ui_.list.width(),40.f+static_cast<float>(msg.size())*13.f);
-        Rect r=box(mini_?ui_.width/2:ui_.list.cx(),ui_.height-37,w,37);
+        float w=std::min(ui_.hasList()?ui_.list.width():ui_.width-20,40.f+static_cast<float>(msg.size())*13.f);
+        Rect r=box(ui_.hasList()?ui_.list.cx():ui_.width/2,ui_.height-37,w,37);
         g_.fill(r,palette().ink,10,.96f);
         g_.text(msg,r.inset(5),13,palette().paper,400,center);
     }
@@ -433,6 +437,7 @@ void App::drawOverlay() {
     case theme: tip=L"颜色主题"; break;
     case appearance: tip=palette().dark()?L"切换至浅色主题":L"切换至深色主题"; break;
     case pin: tip=pinned_?L"取消置顶":L"窗口置顶"; break;
+    case playlist: tip=playlistHidden()?L"展开播放列表  Ctrl + L":L"收起播放列表  Ctrl + L"; break;
     case mini: tip=mini_?L"恢复主窗口":L"小窗模式"; break;
     case group: tip=L"点击展开或收起，拖动调整专辑顺序"; break;
     case groupMore: tip=L"专辑操作"; break;
@@ -481,7 +486,7 @@ void App::drawTick(bool progress,bool visualizer) {
     background(progressBounds());
     drawProgress();
     g_.unclip();
-    if (mini_ || !playing()) return;
+    if (!ui_.hasList() || !playing()) return;
     const auto* group=lib_.active();
     if (!group || group->current<0) return;
     // The active row may have been collapsed or scrolled out of view.
@@ -519,10 +524,17 @@ void App::draw(const RECT& dirty) {
 void App::compose() {
     auto& t=palette();
     drawPlayer();
-    if (!mini_) {
+    if (ui_.hasList()) {
         drawList();
         bool drag=hover_.control==Control::splitter || pressed_.control==Control::splitter;
         g_.fill(box(ui_.split,ui_.height/2,drag?4.f:3.f,drag?64.f:40.f),drag?t.accent:t.rail,2);
+    }
+    auto toggle=ui_[Control::playlist];
+    if (toggle.width()>0) {
+        const bool hot=hover_.control==Control::playlist || pressed_.control==Control::playlist;
+        if (hot) g_.fill(toggle,t.light,8);
+        g_.icon(playlistHidden()?Icon::showList:Icon::hideList,toggle.cx(),toggle.cy(),19,
+                hot || playlistHidden()?t.accent:t.ink);
     }
     for (auto c : {Control::pin,Control::mini,Control::minimize,Control::maximize,Control::close}) {
         auto b=ui_[c];

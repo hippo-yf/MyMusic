@@ -34,6 +34,7 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     width = w;
     height = h;
     bounds = {};
+    list = {};
     panel = {};
     auto& b = *this;
     auto volumePopup=[&](float cx,float cy,float height) {
@@ -85,34 +86,42 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         b[seek] = {54,96,w-116,120};
         return;
     }
-    split = std::clamp(std::round(w*session.split),300.f,std::max(300.f,w-340));
-    b[splitter]={split-6,5,split+6,h-5};
+    const bool solo=session.playlistHidden();
+    constexpr float minimum=minPlayerWidth;
+    split = solo?w:std::clamp(std::round(w*session.split),minimum,std::max(minimum,w-340));
+    if (!solo) b[splitter]={split-6,5,split+6,h-5};
     const float x = split/2;
     // The spectrum grows equally above and below its center. The cover
     // gives up half of the added height, the rows above Play the other half.
     const float maxCover=split-56;
     const float footer=h-212;
-    const float baseline=footer-std::max(0.f,footer-54-maxCover-12)*.5f;
+    const float toolbar=solo?87.f:54.f;
+    const float baseline=footer-std::max(0.f,footer-toolbar-maxCover-12)*.5f;
     const auto range=spectrum::mainHeight;
     const float shift=session.showSpectrum?(session.spectrumHeight-range.initial)*.5f:0.f;
     const float scale=(164-shift)/164;
     artY=baseline+shift;
     const float gap=session.showSpectrum?session.spectrumHeight+20.f:12.f;
     const float limit=session.showSpectrum?maxCover-(session.spectrumHeight-range.low)*.5f:maxCover;
-    const float edge=std::clamp(artY-gap-54,100.f,limit);
+    const float edge=std::clamp(artY-gap-toolbar,100.f,limit);
     art=box(x,artY-gap-edge/2,edge,edge);
     headerY = 76;
     emptyY = h/2-26;
-    list = {split+18,109,w-18,h-12};
-    b[pin] = box(w-200,21,36,34);
-    b[mini] = box(w-162,21,36,34);
+    if (!solo) list = {split+18,109,w-18,h-12};
+    const float actionsY=solo?61.f:21.f;
+    const float miniX=solo?w-31:w-162;
+    b[playlist]=box(miniX-76,actionsY,36,34);
+    b[pin]=box(miniX-38,actionsY,36,34);
+    b[mini]=box(miniX,actionsY,36,34);
     b[minimize] = {w-134,0,w-90,40};
     b[maximize] = {w-90,0,w-46,40};
     b[close] = {w-46,0,w,40};
-    b[about]={20,10,136,50};
-    b[theme]=box(split-125,30,48,36);
-    b[appearance]=box(split-79,30,34,36);
-    b[equalizer]=box(split-37,30,36,36);
+    b[about]=solo?Rect{14,5,132,41}:Rect{20,10,136,50};
+    const float paletteX=solo?36.f:split-125;
+    const float paletteY=solo?actionsY:30.f;
+    b[theme]=box(paletteX,paletteY,48,36);
+    b[appearance]=box(paletteX+(solo?43:46),paletteY,34,36);
+    b[equalizer]=box(paletteX+(solo?81:88),paletteY,36,36);
     const float dx=std::clamp(x-36,115.f,230.f);
     title=box(x,artY+16*scale,split-46,32*scale);
     artist=box(x,artY+41*scale,split-52,22*scale);
@@ -132,21 +141,23 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     b[play]=box(x,controlsY,diameter,diameter);
     b[next]=box(x+dx*.48f,controlsY,42,42);
     b[sound]=box(x+dx-12,controlsY,42,40);
-    b[newGroup]=box(w-84,headerY,35,35);
-    if (count==0) {
-        b[add]=box(list.cx(),emptyY+118,54,48);
-        b[newGroup]=box(w-45,headerY,34,34);
-    } else {
-        b[add]=box(w-128,headerY,36,35);
-        b[clearAll]=box(w-40,headerY,35,35);
-        if (count*rowHeight>list.height()) b[scrollbar]={w-15,list.top,w-3,list.bottom};
+    if (!solo) {
+        if (count==0) {
+            b[add]=box(list.cx(),emptyY+118,54,48);
+            b[newGroup]=box(w-45,headerY,34,34);
+        } else {
+            b[newGroup]=box(w-84,headerY,35,35);
+            b[add]=box(w-128,headerY,36,35);
+            b[clearAll]=box(w-40,headerY,35,35);
+            if (count*rowHeight>list.height()) b[scrollbar]={w-15,list.top,w-3,list.bottom};
+        }
     }
     if (open==Panel::none || open>=Panel::commands) return;
     if (open==Panel::spectrum) {
         // Leave the entire graph visible and the slider stationary even
         // while the height changes. Short windows have room to the right.
         const float bottom=baseline-(range.high+range.initial)*.5f-20;
-        if (bottom>=271) spectrumPopup(x,bottom-109,std::min(318.f,split-24),218);
+        if (solo || bottom>=271) spectrumPopup(x,std::max(117.f,bottom-109),std::min(318.f,split-24),218);
         else spectrumPopup(split+169,h/2,318,218);
         return;
     }
@@ -155,13 +166,15 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         volumePopup(cx,cy,190);
         return;
     }
-    float ph=open==Panel::eq?450.f:open==Panel::rate?262.f:366.f;
+    const float available=w-(w<400?16:44);
+    const bool twoColumns=available<566;
+    float ph=open==Panel::eq?450.f:open==Panel::rate?262.f:twoColumns?404.f:366.f;
     float py=open==Panel::rate?b[speed].top-ph-10:54;
     panel=box(x,py+ph/2,std::min(split-26,370.f),ph);
     if (open==Panel::eq || open==Panel::colors) {
         eqBands=std::clamp(eqBands,Bands::minimum,Bands::maximum);
         const float desired=open==Panel::eq?236.f+38.f*eqBands:686.f;
-        panel=box(w/2,h/2,std::min(w-44,desired),ph);
+        panel=box(w/2,h/2,std::min(available,desired),ph);
         py=panel.top;
     }
     panelClose=box(panel.right-26,py+26,32,32);
@@ -174,14 +187,16 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         for (int i=0;i<static_cast<int>(speeds.size());++i) speeds[i] = card(i,py+148);
     } else if (open == Panel::eq) {
         // Keep the entire selector stationary as the panel changes width.
+        const float selectorStep=std::min(28.f,(panel.width()-64)/eqCounts.size());
         for (int i=0;i<static_cast<int>(eqCounts.size());++i)
-            eqCounts[i]=box(panel.cx()-108+28.f*i,py+68,28,30);
+            eqCounts[i]=box(panel.cx()+18+selectorStep*(i-4.5f),py+68,selectorStep,30);
         const bool wrap=panel.width()<450;
         sliders.resize(eqBands);
         const float step=std::min(77.f,(panel.width()-68)/eqBands);
         const float bottom=py+(wrap?219:254);
         for (int i=0;i<eqBands;++i)
-            sliders[i]=box(panel.cx()+8+step*(i+.5f-eqBands*.5f),(py+119+bottom)/2,step-5,bottom-py-119);
+            sliders[i]=box(panel.cx()+8+step*(i+.5f-eqBands*.5f),(py+119+bottom)/2,
+                           step-(step<34?1:5),bottom-py-119);
         const int columns=wrap?4:static_cast<int>(eqChoices.size());
         const float pw=(panel.width()-34)/columns;
         for (int i=0;i<static_cast<int>(eqChoices.size());++i)
@@ -203,12 +218,15 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         eqPrevBtn=box(right-76,tagY,28,30);
         eqNextBtn=box(right-14,tagY,28,30);
     } else {
-        const float col=(panel.width()-32)/4;
+        const float col=twoColumns?(panel.width()-24)/2:(panel.width()-32)/4;
         int light=0,dark=0;
         for (int i=0;i<static_cast<int>(colors.size());++i) {
             const bool night=themes[i].dark();
             int index=night?dark++:light++;
-            colors[i]=box(panel.left+16+col*(.5f+index%4),py+(night?310:122)+index/4*70.f,col-10,58);
+            if (twoColumns)
+                colors[i]=box(panel.left+12+col*(.5f+index%2),py+(night?316:96)+index/2*46.f,col-6,40);
+            else
+                colors[i]=box(panel.left+16+col*(.5f+index%4),py+(night?310:122)+index/4*70.f,col-10,58);
         }
     }
 }
@@ -225,7 +243,7 @@ void App::layout() {
         eqPage_=std::min(first/ui_.eqPageSize,lastEqPage());
     }
     if (panel_>=Panel::commands) positionPopup();
-    if (!mini_) scroll_ = std::clamp(scroll_, 0.f, maxScroll());
+    if (ui_.hasList()) scroll_ = std::clamp(scroll_, 0.f, maxScroll());
 }
 
 void App::rebuild(bool watch) {
@@ -266,7 +284,7 @@ void App::scrollTo(float offset) {
 }
 
 void App::reveal(int index) {
-    if (mini_ || index < 0 || index >= static_cast<int>(rows_.size())) return;
+    if (!ui_.hasList() || index < 0 || index >= static_cast<int>(rows_.size())) return;
     float y = index*ui_.rowHeight;
     if (y < scroll_) scrollTo(y);
     else if (y+ui_.rowHeight > scroll_+ui_.list.height()) scrollTo(y+ui_.rowHeight-ui_.list.height());

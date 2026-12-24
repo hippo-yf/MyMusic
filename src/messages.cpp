@@ -103,7 +103,8 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         if (panel_ != Panel::none && !ui_.panel.contains(point())) {
             if (panel_>=Panel::commands || panel_==Panel::colors || panel_==Panel::eq) {
                 auto control=hit(point()).control;
-                bool toolbar=control==Control::theme || control==Control::appearance || control==Control::equalizer;
+                bool toolbar=control==Control::theme || control==Control::appearance || control==Control::equalizer ||
+                             control==Control::playlist;
                 bool passThrough=panel_<Panel::commands && toolbar;
                 bool same=(panel_==Panel::colors && control==Control::theme) ||
                           (panel_==Panel::eq && control==Control::equalizer);
@@ -201,7 +202,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             auto& value=gains[control.index];
             value=std::clamp(value+(delta>0?1:-1),-12,12);
             setBands(gains);
-        } else if (p.x / scale_ >= ui_.split && !mini_) scrollTo(scroll_ - delta * ui_.rowHeight * 2);
+        } else if (ui_.hasList() && p.x / scale_ >= ui_.split) scrollTo(scroll_ - delta * ui_.rowHeight * 2);
         else setVolume(lib_.volume + delta * .05);
         return 0;
     }
@@ -218,7 +219,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             if (pos.x<ui_.split && target.control!=Control::mode) return 0;
             if (target.control>=Control::panelBody) return 0;
         }
-        menu(target,pos);
+        if (ui_.hasList() || target.control==Control::mode) menu(target,pos);
         return 0;
     }
     case WM_ACTIVATE:
@@ -258,7 +259,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         auto drop = reinterpret_cast<HDROP>(wParam);
         POINT dropPoint{};
         int destination=0;
-        if (DragQueryPoint(drop,&dropPoint) && !mini_) {
+        if (DragQueryPoint(drop,&dropPoint) && ui_.hasList()) {
             auto target=hit({dropPoint.x/scale_,dropPoint.y/scale_});
             if (target.control>=Control::row && target.control<=Control::groupAdd && target.index>=0)
                 destination=std::max(0,rows_[target.index].group);
@@ -360,7 +361,10 @@ LRESULT CALLBACK playerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         if (app && app->isMini()) {
             sizing.ptMinTrackSize = {MulDiv(Layout::miniWidth,dpi,96),MulDiv(Layout::miniHeight,dpi,96)};
             sizing.ptMaxTrackSize = sizing.ptMinTrackSize;
-        } else sizing.ptMinTrackSize = {MulDiv(728,dpi,96), MulDiv(510,dpi,96)};
+        } else {
+            int width=app && app->playlistHidden()?Layout::minPlayerWidth:Layout::minWidth;
+            sizing.ptMinTrackSize = {MulDiv(width,dpi,96), MulDiv(Layout::minHeight,dpi,96)};
+        }
         return 0;
     }
     if (!app) return DefWindowProcW(hwnd, message, wParam, lParam);

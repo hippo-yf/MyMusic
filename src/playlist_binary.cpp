@@ -316,18 +316,25 @@ void readList(Input& in,Playlist& list,Revisions current) {
 }
 
 void writeSession(Output& out,const Session& s) {
-    const uint8_t flags=int(s.maximized) | (s.mini<<1) | (s.pinned<<2) | (s.playing<<3) | (s.showSpectrum<<4);
+    const uint8_t flags=int(s.maximized) | (s.mini<<1) | (s.pinned<<2) | (s.playing<<3) | (s.showSpectrum<<4)
+                        | (s.playlistHidden()<<5) | ((s.playlistHidden() && s.expanded.maximized)<<6);
     out.fields(flags,s.x,s.y,s.width,s.height,s.dpi,s.miniX,s.miniY,s.position,s.lastVolume,s.split,s.scroll,
                s.lightTheme,s.darkTheme,s.spectrumBands,static_cast<int>(s.spectrumStyle),
                s.spectrumHeight,s.miniSpectrumHeight);
     out.text(s.directory.native(),maxPath);
+    // Keep the original session layout for every two-pane save.
+    if (s.playlistHidden()) {
+        const auto& e=s.expanded;
+        out.fields(e.width,e.dpi);
+        if (e.maximized) out.fields(e.x,e.y,e.height);
+    }
 }
 void readSession(Input& in,Session& s) {
     uint8_t flags;
     int style;
     in.fields(flags,s.x,s.y,s.width,s.height,s.dpi,s.miniX,s.miniY,s.position,s.lastVolume,s.split,s.scroll,
               s.lightTheme,s.darkTheme,s.spectrumBands,style,s.spectrumHeight,s.miniSpectrumHeight);
-    check(flags<32 && style>=0 && style<static_cast<int>(spectrum::styleNames.size()));
+    check(flags<128 && (!(flags&64) || (flags&32)) && style>=0 && style<static_cast<int>(spectrum::styleNames.size()));
     s.maximized=(flags&1)!=0;
     s.mini=(flags&2)!=0;
     s.pinned=(flags&4)!=0;
@@ -341,6 +348,17 @@ void readSession(Input& in,Session& s) {
     s.spectrumHeight=std::clamp(s.spectrumHeight,spectrum::mainHeight.low,spectrum::mainHeight.high);
     s.miniSpectrumHeight=std::clamp(s.miniSpectrumHeight,spectrum::miniHeight.low,spectrum::miniHeight.high);
     s.directory=in.path();
+    auto& e=s.expanded;
+    e={};
+    if (flags&32) {
+        in.fields(e.width,e.dpi);
+        check(e.width>0 && e.width<=20000 && e.dpi>=72 && e.dpi<=768);
+        e.maximized=(flags&64)!=0;
+        if (e.maximized) {
+            in.fields(e.x,e.y,e.height);
+            check(e.height>0 && e.height<=16000);
+        }
+    }
 }
 }
 
