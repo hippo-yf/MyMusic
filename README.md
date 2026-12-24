@@ -1,8 +1,9 @@
 <p align="center">
   <img src="artwork/mymusic.png" width="88" alt="MyMusic 落日橙声波图标">
 </p>
-<h1 align="center">MyMusic 简洁、顺手的本地音乐播放器</h1>
-<p align="center">MyMusic 1.0.0 · Windows 10 / 11 x64 · 免安装 · 解压即用</p>
+<h1 align="center">MyMusic 简洁、美观、顺手的本地音乐播放器</h1>
+<h3 align="center">便携包约 1 MiB · 免安装 · 解压即用</h3>
+<p align="center">MyMusic 1.0.0 · Windows 10 / 11 x64</p>
 <p align="center">
   <strong><a href="https://github.com/hippo-yf/MyMusic/releases/latest">↓ GitHub 便携版</a></strong> &nbsp; · &nbsp;
   <strong><a href="https://gitee.com/hippo-yf/MyMusic/releases">↓ Gitee 便携版</a></strong> &nbsp; · &nbsp;
@@ -75,7 +76,7 @@ MyMusic 用 **C++20 和 Win32** 构建，界面由 **Direct2D 和 DirectWrite** 
 
 本机已验证 **WAV、MP3、WMA、AAC（ADTS）、M4A、M4B、FLAC** 样本的解码、播放、暂停、跳转和结束。OGG、OGA、Opus、AIF、AIFF 样本在本机未能打开。其他电脑的结果取决于 Windows 解码器和文件内实际的音频编码。
 
-将便携包解压到可写目录，双击 `MyMusic.exe`。列表和设置保存在旁边的 `MyMusic.playlist`，封面保存在 `cache\covers`。**升级时保留自己的列表和缓存**，只替换程序和说明文件。迁移到其他电脑时，音乐文件的原路径也需要可用。
+**1.0.0 的 Windows x64 便携包约 1 MiB**（ZIP 为 1,047,549 字节），内含播放器、使用说明、插图和许可证。将便携包解压到可写目录，双击 `MyMusic.exe`。列表和设置保存在旁边的 `MyMusic.playlist`，封面保存在 `cache\covers`。**升级时保留自己的列表和缓存**，只替换程序和说明文件。迁移到其他电脑时，音乐文件的原路径也需要可用。
 
 首次公开发布版本为 **1.0.0**，可直接读取开发版 3.17 的二进制列表。首次保存旧版文本列表时，播放器会先备份原文件。**3.16 及更早的开发版无法读取新格式**，回退时请先恢复升级前的备份。
 
