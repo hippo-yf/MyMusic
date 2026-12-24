@@ -10,7 +10,7 @@ set(root "${CMAKE_CURRENT_LIST_DIR}/..")
 file(COPY_FILE "${root}/README.md" "${BIN_DIR}/README.md" ONLY_IF_DIFFERENT)
 
 file(MAKE_DIRECTORY "${BIN_DIR}/docs" "${BIN_DIR}/artwork")
-foreach(asset IN ITEMS docs/guide.md docs/performance.md
+foreach(asset IN ITEMS LICENSE docs/guide.md docs/performance.md
                        artwork/mymusic.png artwork/screenshot.png artwork/mini.png artwork/equalizer.png)
     file(COPY_FILE "${root}/${asset}" "${BIN_DIR}/${asset}" ONLY_IF_DIFFERENT)
 endforeach()

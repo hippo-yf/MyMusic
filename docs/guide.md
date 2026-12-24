@@ -8,7 +8,7 @@
 
 ## 主页与更新
 
-点击主窗口左上角的 **MyMusic** 或图标，在「关于」里查看当前版本和作者 **Hippo-yf**。可直接打开 [GitHub 主页](https://github.com/hippo-yf/MyMusic) 或 [Gitee 主页](https://gitee.com/hippo-yf/MyMusic)。
+点击主窗口左上角的 **MyMusic** 或图标，在「关于」里查看当前版本和作者 **Hippo-yf**。MyMusic 采用 [GPL-3.0-only](../LICENSE) 许可。可直接打开 [GitHub 主页](https://github.com/hippo-yf/MyMusic) 或 [Gitee 主页](https://gitee.com/hippo-yf/MyMusic)。
 
 - 点击 **检查更新** 后，播放器在后台查询 GitHub 上的最新正式发布，查询失败时尝试 Gitee。播放不会暂停，启动时不自动检查，也不会上传播放列表、路径或音频。
 - 检查只显示最新版本号，不会打开网页或下载文件。**下载页** 按钮始终可用，点击后才会在默认浏览器打开发行页。下载文件名含 `Windows-x64-Portable` 的 ZIP。关闭播放器后解压到新目录。将旧目录的 `MyMusic.playlist` 和 `cache\covers` 一并复制到新目录，再运行新程序。直接覆盖安装时，务必保留已有播放列表。
@@ -177,6 +177,6 @@ ctest --test-dir build -C Release --output-on-failure
 
 只有内容发生变化的程序、说明文件和文档插图会更新。首次构建时会创建空的便携列表，以后构建不会覆盖已有列表、设置或自行放入的其他文件。不同构建配置共用同一个 `bin`，运行的是最近同步的版本。
 
-使用上述 x64 Release 配置构建后，可在项目根目录运行 `powershell -NoProfile -File .\tools\package_portable.ps1` 生成便携 ZIP。脚本核对版本和文件内容，只打包程序、说明、插图、空播放列表和空缓存目录。已有同名压缩包时会停止，避免替换发行文件。
+使用上述 x64 Release 配置构建后，可在项目根目录运行 `powershell -NoProfile -File .\tools\package_portable.ps1` 生成便携 ZIP。脚本核对版本和文件内容，只打包程序、许可文本、说明、插图、空播放列表和空缓存目录。已有同名压缩包时会停止，避免替换发行文件。
 
 测试使用自动生成的音频、静音设备输出和独立的临时列表，需有可用的 Windows 音频设备及相应的编码组件。项目内有 `测试音频` 中的 AAC 和 FLAC 样本时，默认测试还会比较前后跳转与顺序解码的波形，可用 `ctest --test-dir build -C Release -R indexed_seek --output-on-failure` 单独复测。

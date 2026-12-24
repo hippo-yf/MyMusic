@@ -1,3 +1,5 @@
+// Copyright (C) 2026 Hippo-yf
+// SPDX-License-Identifier: GPL-3.0-only
 #include "app.h"
 #include <shellapi.h>
 #include <dwmapi.h>

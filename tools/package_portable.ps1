@@ -21,7 +21,7 @@ if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $releas
 }
 # Never zip the working bin directory. The user's playlist, caches and backups
 # stay local. An empty marker opts into portable storage on first launch.
-$files = @('MyMusic.exe','README.md','docs/guide.md','docs/performance.md',
+$files = @('MyMusic.exe','LICENSE','README.md','docs/guide.md','docs/performance.md',
            'artwork/mymusic.png','artwork/screenshot.png','artwork/mini.png','artwork/equalizer.png')
 foreach ($file in $files) {
     if ($file -ne 'MyMusic.exe' -and (Get-FileHash -LiteralPath (Join-Path $root $file)).Hash -ne

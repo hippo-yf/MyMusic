@@ -1,7 +1,7 @@
 <p align="center">
   <img src="artwork/mymusic.png" width="88" alt="MyMusic 落日橙声波图标">
 </p>
-<h1 align="center">MyMusic 简洁、美观、顺手的本地音乐播放器</h1>
+<h1 align="center">MyMusic 简洁、顺手的本地音乐播放器</h1>
 <p align="center">MyMusic 1.0.0 · Windows 10 / 11 x64 · 免安装 · 解压即用</p>
 <p align="center">
   <strong><a href="https://github.com/hippo-yf/MyMusic/releases/latest">↓ GitHub 便携版</a></strong> &nbsp; · &nbsp;
@@ -94,6 +94,14 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 日常更新可运行 `cmake --build build --config Release --target MyMusicBin --parallel`。构建会将变化的程序、文档和截图同步到 `bin`，保留已有播放列表与封面缓存。
+
+## 许可证
+
+Copyright © 2026 Hippo-yf
+
+MyMusic 采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。本软件按现状提供，在适用法律允许的范围内不提供任何担保。完整许可文本随源码和 Windows 便携包一同分发。
+
+1.0.0 对应的完整源代码可从 [GitHub](https://github.com/hippo-yf/MyMusic/tree/1.0.0) 或 [Gitee](https://gitee.com/hippo-yf/MyMusic/tree/1.0.0) 获取。后续版本请在发布页选择与播放器版本一致的标签。
 
 ---
 

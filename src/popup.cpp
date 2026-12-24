@@ -390,7 +390,7 @@ void App::drawPopup() {
         const float x=r.cx(), y=r.top;
         g_.logo(box(x,y+62,54,54),t.accent,onAccent());
         g_.text(L"MyMusic",box(x,y+113,300,34),23,t.ink,700,center);
-        g_.text(L"作者  " MYMUSIC_AUTHOR,box(x,y+142,280,24),14,t.secondary,500,center);
+        g_.text(L"作者  " MYMUSIC_AUTHOR "   ·   GPL v3",box(x,y+142,280,24),14,t.secondary,500,center);
         auto external=[&](Rect link,const wchar_t* label,Hit target,int tab) {
             const bool hot=hover_==target || popup_.highlight==tab;
             g_.fill(link,hot?t.light:t.hover,9);

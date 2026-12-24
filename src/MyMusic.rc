@@ -15,6 +15,8 @@ BEGIN
         BLOCK "080404B0"
         BEGIN
             VALUE "CompanyName", MYMUSIC_AUTHOR
+            VALUE "LegalCopyright", "Copyright (C) 2026 Hippo-yf"
+            VALUE "Comments", "GNU GPL v3.0 only (GPL-3.0-only)"
             VALUE "FileDescription", "MyMusic"
             VALUE "FileVersion", MYMUSIC_VERSION
             VALUE "InternalName", "MyMusic"
