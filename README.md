@@ -20,7 +20,7 @@
 **1.3.0 新增**　按 `Ctrl + F` 即可[搜索整个播放列表](docs/guide.md#搜索单曲与专辑)。每张专辑都记得上次听到哪一秒、用的倍速和均衡器。从音乐切回有声书，点击专辑旁的播放按钮就能接着听。
 
 <p align="center">
-  <img src="artwork/screenshot.png" width="872" alt="落日橙主题下的封面、同步歌词、动态频谱和播放列表">
+  <img src="artwork/screenshot.png" width="872" alt="夜森林主题下的 MyMusic 播放界面，展示逐字歌词、镜像频谱和专辑列表">
 </p>
 
 ## 技术路线与优势
