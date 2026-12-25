@@ -351,6 +351,33 @@ class ViewTest {
         require(!app.showWheelVolume_,"temporary volume hint expires");
     }
 
+    void minimizeWindow() {
+        const auto hwnd=app.window_;
+        app.layout();
+        const auto& ui=app.ui_;
+        const auto width=ui.width,height=ui.height;
+        const auto zoomed=IsZoomed(hwnd);
+        const auto playing=app.playback_.playing;
+        app.playback_.playing=true;
+        app.syncPlaybackTimers(false);
+        const auto button=ui[Control::minimize];
+        const auto point=MAKELPARAM(std::lround(button.cx()*app.scale_),std::lround(button.cy()*app.scale_));
+        SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
+        SendMessageW(hwnd,WM_LBUTTONUP,0,point);
+        require(IsIconic(hwnd) && app.playing() && !app.spectrumRunning_,"minimize stops visuals during playback");
+        require(ui.width==width && ui.height==height,"minimize keeps the visible player layout");
+        // Import and lyric completions can request both layout and paint while minimized.
+        app.layout();
+        app.handle(WM_PAINT,0,0);
+        require(ui.width==width && ui.height==height && !app.g_.windowTarget_,
+                "background updates skip minimized layout and painting");
+        SendMessageW(hwnd,WM_SYSCOMMAND,SC_RESTORE,0);
+        require(!IsIconic(hwnd) && IsZoomed(hwnd)==zoomed && ui.width==width && ui.height==height &&
+                app.spectrumRunning_,"restore player size and spectrum from the taskbar");
+        app.playback_.playing=playing;
+        app.syncPlaybackTimers(false);
+    }
+
     void spectrumWindowControls() {
         using enum Control;
         app.layout();
@@ -705,6 +732,7 @@ class ViewTest {
         const auto fullHeight=std::lround(ui.height*app.scale_);
         const auto fullPlayer=std::lround(ui.split*app.scale_);
         require(IsZoomed(hwnd),"maximize player");
+        minimizeWindow();
         toggle();
         auto tall=bounds();
         require(!IsZoomed(hwnd) && !ui.hasList() && tall.bottom-tall.top==fullHeight &&
@@ -1619,6 +1647,7 @@ public:
         RECT bounds{};
         GetWindowRect(hwnd,&bounds);
         require(normal.second==bounds.bottom-bounds.top,"no duplicate system caption");
+        minimizeWindow();
         spectrumWindowControls();
         floatingPanels();
         app.click({Control::pin});
@@ -1626,6 +1655,7 @@ public:
         app.click({Control::mini});
         auto compact=dimensions();
         require(compact.first<normal.first && compact.second<normal.second && app.mini_,"enter mini");
+        minimizeWindow();
         app.click({Control::mini});
         std::cout << "normal " << normal.first << "x" << normal.second
                   << " mini " << compact.first << "x" << compact.second

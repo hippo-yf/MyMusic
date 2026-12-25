@@ -46,6 +46,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         break;
     case WM_SIZE:
         syncPlaybackTimers(wParam==SIZE_MINIMIZED);
+        if (wParam==SIZE_MINIMIZED) return 0;
         layout();
         refresh();
         return 0;
@@ -61,7 +62,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         BeginPaint(window_, &ps);
-        draw(ps.rcPaint);
+        if (!IsIconic(window_)) draw(ps.rcPaint);
         EndPaint(window_, &ps);
         return 0;
     }

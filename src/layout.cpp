@@ -345,6 +345,9 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
 }
 
 void App::layout() {
+    // The custom frame can leave a nonempty client rect while minimized.
+    // Background updates must not lay out the player at the icon's size.
+    if (IsIconic(window_)) return;
     RECT r{};
     GetClientRect(window_, &r);
     if (r.right <= 0 || r.bottom <= 0) return;
