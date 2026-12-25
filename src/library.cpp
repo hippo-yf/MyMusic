@@ -80,6 +80,13 @@ FileStamp fileStamp(const fs::path& path) {
     return stampFrom(data);
 }
 
+void Track::setAlbum(std::wstring name,const Track* previous) {
+    static const auto empty=std::make_shared<const std::wstring>();
+    if (name.empty()) album=empty;
+    else if (previous && previous->album && *previous->album==name) album=previous->album;
+    else album=std::make_shared<const std::wstring>(std::move(name));
+}
+
 bool Track::updateStamp(FileStamp stamp) {
     if (!stamp.modified || (modified==stamp.modified && info.bytes==stamp.bytes)) return false;
     if (modified) {
@@ -89,6 +96,7 @@ bool Track::updateStamp(FileStamp stamp) {
     }
     title=path.stem().wstring();
     artist.clear();
+    album.reset();
     info={stamp.bytes};
     duration=0;
     level={};
@@ -196,9 +204,10 @@ int Playlist::append(const Paths& paths) {
 }
 
 int Playlist::applyOrder(int target) {
-    if (!manualOrder) return sortByFilename(target);
-    if (!valid(current)) current=first();
     resetShuffle();
+    // A random sequence stays in place until the user explicitly rolls it again.
+    if (!manualOrder && sorting.field!=SortField::random) return sortBy(sorting,target);
+    if (!valid(current)) current=first();
     return target;
 }
 
@@ -216,11 +225,13 @@ void Playlist::setMode(Mode next) {
 void Playlist::select(int index) {
     if (!valid(index)) return;
     current = index;
+    resumeSeconds.reset();
     resetShuffle();
 }
 
 Track Playlist::remove(int index) {
     if (!valid(index)) return {};
+    if (index==current) resumeSeconds.reset();
     if (linked(items[index].path)) excluded.insert(items[index].path);
     auto removed=std::move(items[index]);
     items.erase(items.begin() + index);
@@ -233,15 +244,18 @@ Track Playlist::remove(int index) {
 
 void Playlist::clear() {
     manualOrder=folderName=false;
+    sorting={};
     folders.clear();
     excluded.clear();
     items.clear();
     current = -1;
+    resumeSeconds.reset();
     resetShuffle();
 }
 
 bool Playlist::advance(int direction, bool automatic) {
     if (items.empty()) return false;
+    resumeSeconds.reset();
     if (automatic && mode == Mode::order && current == size() - 1) return false;
     if (automatic && mode == Mode::reverse && current == 0) return false;
     if (mode == Mode::reverse) direction = -direction;
@@ -301,14 +315,43 @@ Track* Library::current() {
     return group && group->valid(group->current) ? &group->items[group->current] : nullptr;
 }
 
+std::optional<Bands>& Library::eqSource() {
+    if (auto list=active()) return list->eqSource;
+    return initialEqSource_;
+}
+
+void Library::activate(int id) {
+    if (id==activeId) return;
+    auto next=id?find(id):nullptr;
+    if (id && !next) return;
+    auto previous=active();
+    if (previous) previous->savedPlayback=PlaybackSettings{rate,gains,currentPreset()?selectedPreset:-1};
+    // Honor adjustments made before the first track is selected. Once a
+    // playlist is active, never carry its settings into an unplayed album.
+    if (!previous && next && !next->savedPlayback) {
+        next->eqSource=initialEqSource_;
+    } else {
+        const auto settings=next && next->savedPlayback?*next->savedPlayback:PlaybackSettings{};
+        rate=settings.rate;
+        gains=settings.gains;
+        selectedPreset=settings.selectedPreset;
+    }
+    initialEqSource_.reset();
+    if (next) next->savedPlayback.reset();
+    activeId=id;
+}
+
 void Library::remove(int id) {
+    if (activeId==id) activate(0);
     std::erase_if(groups, [id](const auto& g) { return g.id == id; });
-    if (activeId == id) activeId = 0;
     if (targetId==id) targetId=groups.empty() ? (singles.size()?singlesId:0) : groups.front().id;
 }
 
 void Library::clear() {
     singles.clear();
+    singles.savedPlayback.reset();
+    singles.eqSource.reset();
+    initialEqSource_.reset();
     groups.clear();
     activeId = targetId = 0;
 }
@@ -385,13 +428,17 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
         items.push_back(std::move(track));
         ++changes.added;
     }
-    if (changes.added || changes.removed || changes.renamed) {
+    if (changes.added || changes.removed || changes.renamed ||
+        (changes.updated && !manualOrder && sorting.metadata())) {
         auto it=std::find_if(items.begin(),items.end(),[&](auto& item){return samePath(item.path,selected);});
         const bool removed=it==items.end() && current>=0;
         const int oldSlot=current;
         current=it==items.end() ? -1 : static_cast<int>(it-items.begin());
         applyOrder();
-        if (removed) current=std::min(oldSlot,size()-1);
+        if (removed) {
+            current=std::min(oldSlot,size()-1);
+            resumeSeconds.reset();
+        }
     }
     return changes;
 }
@@ -536,7 +583,7 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
                         s.showSpectrum=visible!=0;
                     if (row>>style && style>=0 && style<static_cast<int>(spectrum::styleNames.size()))
                         s.spectrumStyle=static_cast<spectrum::Style>(style);
-                    auto readHeight=[&](int& height,spectrum::HeightRange range) {
+                    auto readHeight=[&](int& height,spectrum::Range range) {
                         int value{};
                         if (row>>value && value>=range.low && value<=range.high) height=value;
                     };

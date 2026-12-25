@@ -5,25 +5,30 @@
 #include "monitor.h"
 #include "meter.h"
 #include "updates.h"
+#include <chrono>
 #include <optional>
 
 LRESULT CALLBACK playerWindowProc(HWND,UINT,WPARAM,LPARAM);
 
 enum class Control {
     none, sound, mute, volume, matchVolume, splitter, seek, spectrumToggle, lyricToggle, visualizer, mode, previous, play, next, speed,
-    add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
-    lyricMenu, lyric, scrollbar, row, remove, group, groupPlay, groupRefresh, groupMore, groupAdd,
-    panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumPreset, spectrumStyle,
+    search, searchClear, searchBox, add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
+    lyricMenu, lyric, scrollbar, row, remove, group, groupPlay, groupSort, groupMore, groupAdd,
+    panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumWidth, spectrumPreset, spectrumStyle,
     band, eqCount, eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
-    color, choice, projectLink, checkUpdate, accept, cancel, recursive, browseUp, browsePath,
-    browseEntry, browseInto, browsePlace, browseScroll, browseCurrent
+    color, choice, sortAsc, sortDesc, lyricSize, projectLink, checkUpdate, accept, cancel, recursive, browseUp, browsePath,
+    browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine
 };
 enum class Panel { none, rate, eq, colors, volume, spectrum, commands, confirm, info, about, edit, picker };
-enum class Action { start, details, sortNumbers, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
+inline constexpr std::array sortIcons{Icon::letter,Icon::number,Icon::fileSize,Icon::calendar,Icon::artist,Icon::album,Icon::clock,Icon::shuffle};
+static_assert(sortIcons.size()==sortNames.size());
+std::wstring sortLabel(TrackSort order);
+enum class Action { start, details, sortNumbers, sortAlbum, refreshAlbum, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
                     togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset,
-                    chooseLyrics, automaticLyrics, reloadLyrics, earlierLyrics, laterLyrics, resetLyrics };
+                    chooseLyrics, automaticLyrics, reloadLyrics, lyricSize, earlierLyrics, laterLyrics, resetLyrics };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
+    static constexpr float sortHeader=42;
     Row row{};
     Point anchor{};
     std::filesystem::path trackPath;
@@ -32,7 +37,7 @@ struct Popup {
     Action action{};
     std::wstring title, message;
     Paths dropped;
-    bool autoplay{},startup{};
+    bool autoplay{},startup{},descending{};
     bool presetDialog() const {
         return action==Action::newPreset || action==Action::renamePreset || action==Action::deletePreset;
     }
@@ -56,6 +61,22 @@ struct Hit {
     bool operator==(const Hit&) const = default;
 };
 
+struct InfoText {
+    struct Line {
+        Rect bounds;
+        Color ink;
+        UINT32 start,length;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    };
+    std::vector<Line> lines;
+    std::wstring text;
+    Rect viewport{};
+    float scroll{},limit{};
+    UINT32 anchor{},caret{};
+    UINT32 position(Point point) const;
+    std::wstring_view selection() const;
+};
+
 struct DropTarget {
     DropSlot slot;
     int header=-1;
@@ -67,46 +88,77 @@ struct ListDrag {
     Row source{};
     DropTarget target{};
     float scroll{};
+    int countedRows{},topLevelRows{};
+    float scrollSpeed{};
+    std::chrono::steady_clock::time_point lastScroll{};
     bool active() const {return source.group!=0;}
 };
 
 struct Theme {
     const wchar_t* name;
     Color accent, hot, light, top, bottom, paper, ink, secondary, rail, hover;
+    CoverPalette landscape;
     constexpr bool dark() const { return paper<0x808080; }
 };
 inline constexpr Theme themes[] = {
-    {L"鸢尾紫",0x6055DA,0x5046C8,0xEFEEFF,0xF0F1FC,0xF8F8FD,0xFFFFFF,0x21223B,0x6E728C,0xDBDDEC,0xF5F5FA},
-    {L"湖水蓝",0x216EC2,0x125999,0xE4F1FF,0xE6F3FF,0xF5FAFF,0xFFFFFF,0x172D46,0x5A718A,0xCCDFF2,0xF1F7FF},
-    {L"松石绿",0x087F72,0x05675B,0xDFF5EF,0xE2F5EE,0xF4FBF8,0xFFFFFF,0x193833,0x58736E,0xCAE1DB,0xEFF8F4},
-    {L"落日橙",0xC3532B,0xA04325,0xFCEBE3,0xFDEEE6,0xFFFAF6,0xFFFEFC,0x42291E,0x826859,0xECDACD,0xFCF4EE},
-    {L"深夜蓝",0x9790FF,0xADA7FF,0x333352,0x202338,0x191C2D,0x151827,0xF2F3FF,0xACB1C9,0x404660,0x24283C},
-    {L"樱花粉",0xBD4772,0xA93760,0xFCE5EE,0xFDEBF2,0xFFF9FC,0xFFFDFE,0x432231,0x895E73,0xEDD1DE,0xFBF1F6},
-    {L"青瓷",0x33764A,0x266338,0xE3F2DE,0xEAF4E1,0xFAFCF5,0xFFFFFC,0x203A24,0x61775F,0xD8E7CD,0xF1F6EC},
-    {L"琥珀",0x9B660A,0x885606,0xF9EDCE,0xFFF2D9,0xFFFCF4,0xFFFEFA,0x392E1E,0x806F53,0xECDFC0,0xFAF5E9},
-    {L"薄雾灰",0x495C73,0x2D4157,0xE1E8F0,0xE9EFF4,0xFAFBFC,0xFFFFFF,0x222E38,0x667686,0xD1DDE6,0xF0F3F6},
-    {L"夜森林",0x65D5B0,0x87E4C5,0x23443B,0x1A302C,0x142723,0x10201F,0xE7FAF4,0x9ABBB1,0x38564E,0x1D3431},
-    {L"暮色莓",0xF6A2C6,0xFFBFDC,0x492F43,0x332336,0x281C2A,0x201622,0xFFF1FA,0xC9A6BE,0x583B51,0x382636},
-    {L"石墨黑",0xF0C37D,0xFCD59D,0x433829,0x252529,0x1D1D20,0x151517,0xF8F7F3,0xB1B1B6,0x49494F,0x28282C}
+    {L"鸢尾紫",0x6055DA,0x5046C8,0xEFEEFF,0xF0F1FC,0xF8F8FD,0xFFFFFF,0x21223B,0x6E728C,0xDBDDEC,0xF5F5FA,
+     {0x6567D6,0xFCB8BE,0xFFD1A9,0xFFF6D0,0xD494B6,0x685EAC,0x273277,0x111649}},
+    {L"湖水蓝",0x216EC2,0x125999,0xE4F1FF,0xE6F3FF,0xF5FAFF,0xFFFFFF,0x172D46,0x5A718A,0xCCDFF2,0xF1F7FF,
+     {0x3C83CC,0xA7DDFC,0xFFE6BB,0xFFFBE5,0x82B8DC,0x4380B9,0x17497C,0x0C2754}},
+    {L"松石绿",0x087F72,0x05675B,0xDFF5EF,0xE2F5EE,0xF4FBF8,0xFFFFFF,0x193833,0x58736E,0xCAE1DB,0xEFF8F4,
+     {0x298D9B,0xBAE6D5,0xFFE1A4,0xFFFADD,0x85C8B8,0x35958E,0x115464,0x07353E}},
+    {L"落日橙",0xC3532B,0xA04325,0xFCEBE3,0xFDEEE6,0xFFFAF6,0xFFFEFC,0x42291E,0x826859,0xECDACD,0xFCF4EE,
+     {0xBF554D,0xFFAB72,0xFFD394,0xFFF3D0,0xE39164,0xB05038,0x752E2D,0x3E1724}},
+    {L"深夜蓝",0x9790FF,0xADA7FF,0x333352,0x202338,0x191C2D,0x151827,0xF2F3FF,0xACB1C9,0x404660,0x24283C,
+     {0x181B4B,0x807AD3,0xF8AED9,0xECE8FF,0x756CB0,0x434489,0x232858,0x0A112F}},
+    {L"樱花粉",0xBD4772,0xA93760,0xFCE5EE,0xFDEBF2,0xFFF9FC,0xFFFDFE,0x432231,0x895E73,0xEDD1DE,0xFBF1F6,
+     {0xB45594,0xFFBAD0,0xFFD8B9,0xFFF2DC,0xE299B5,0xAC547E,0x693361,0x321735}},
+    {L"青瓷",0x33764A,0x266338,0xE3F2DE,0xEAF4E1,0xFAFCF5,0xFFFFFC,0x203A24,0x61775F,0xD8E7CD,0xF1F6EC,
+     {0x78A885,0xD7E9C5,0xFFE2A2,0xFFFAD6,0xA7BF90,0x598C64,0x265647,0x102F31}},
+    {L"琥珀",0x9B660A,0x885606,0xF9EDCE,0xFFF2D9,0xFFFCF4,0xFFFEFA,0x392E1E,0x806F53,0xECDFC0,0xFAF5E9,
+     {0xBA7525,0xF5C66C,0xFFE6A8,0xFFFBE4,0xD6A357,0x9E662D,0x633E24,0x392324}},
+    {L"薄雾灰",0x495C73,0x2D4157,0xE1E8F0,0xE9EFF4,0xFAFBFC,0xFFFFFF,0x222E38,0x667686,0xD1DDE6,0xF0F3F6,
+     {0x637D99,0xC5CED8,0xF1D8C2,0xFFF8E8,0x9AABB9,0x637D97,0x374D69,0x182537}},
+    {L"夜森林",0x65D5B0,0x87E4C5,0x23443B,0x1A302C,0x142723,0x10201F,0xE7FAF4,0x9ABBB1,0x38564E,0x1D3431,
+     {0x0D3840,0x4EA69A,0xB3E4BD,0xFFFBD0,0x529D89,0x257164,0x0F4446,0x071F2D}},
+    {L"暮色莓",0xF6A2C6,0xFFBFDC,0x492F43,0x332336,0x281C2A,0x201622,0xFFF1FA,0xC9A6BE,0x583B51,0x382636,
+     {0x421C48,0xBA6091,0xFFA7BA,0xFFE8DB,0xA65584,0x6C345F,0x421F4D,0x1B112B}},
+    {L"石墨黑",0xF0C37D,0xFCD59D,0x433829,0x252529,0x1D1D20,0x151517,0xF8F7F3,0xB1B1B6,0x49494F,0x28282C,
+     {0x353647,0xD9844D,0xF8C37F,0xFFF1C9,0xBC7B53,0x80513D,0x442E2D,0x1D1921}},
+    {L"冰川蓝",0x70D6FF,0x9FE5FF,0x1B435D,0x192F45,0x112337,0x0C1A2B,0xE8F7FF,0xA1BDCF,0x314E65,0x183147,
+     {0x0D224D,0x398EC1,0xA8E7F9,0xECFDFF,0x5EA8CE,0x276C9A,0x123D65,0x081C39}},
+    {L"余烬红",0xFF937B,0xFFB09E,0x562F2A,0x382321,0x2A1B1C,0x211618,0xFFF1EA,0xD3ADA4,0x5E3D38,0x3D2626,
+     {0x401E37,0xC55345,0xFEAE68,0xFFF0B9,0xC9694D,0x883D3E,0x522435,0x261425}},
+    {L"星云紫",0xCCA3FF,0xDEBFFF,0x43305F,0x2B2240,0x211A31,0x191427,0xF6EEFF,0xBCAED1,0x4B3B63,0x302542,
+     {0x29194F,0x8852C4,0xED9EDD,0xFFF0FA,0xA16ABC,0x643D99,0x392261,0x1B1139}},
+    {L"苔原绿",0xBCDB82,0xD1EB9F,0x394928,0x293322,0x1E291C,0x161F16,0xF1F8E7,0xB1C3A4,0x425538,0x293725,
+     {0x203C38,0x829F55,0xE4CF7F,0xFFF7CA,0x96AD67,0x597E45,0x2C5135,0x132E25}}
 };
 inline constexpr std::array speedChoices{minRate, .5, .75, 1., 1.25, 1.5, 1.75, 2., maxRate};
 std::wstring timeLabel(double seconds,bool hours=false);
 std::wstring rateLabel(double value);
-enum class InfoLevel { row, player };
+enum class InfoLevel { compact, row, player, encoding };
 std::wstring formatInfo(const Track& item, InfoLevel level = InfoLevel::player);
 
 struct Layout {
-    static constexpr float rowHeight = 54;
+    static constexpr float rowHeight = 48;
     static constexpr int miniWidth=414,miniHeight=132;
-    static constexpr int minWidth=728, minHeight=510, minPlayerWidth=300;
+    static constexpr int minPlayerWidth=224, minListWidth=208;
+    static constexpr int minWidth=minPlayerWidth+minListWidth, minHeight=400;
+    static float clampSplit(float width,float x);
     bool hasList() const { return list.width()>0; }
+    bool stackedRows() const { return list.width()<260; }
+    float trackMarkX() const { return list.left+(stackedRows()?18.f:34.f); }
+    bool singleLyric{};
     float width{}, height{}, split{}, artY{}, headerY{}, emptyY{};
+    float lyricFont{},lyricContextFont{};
     Rect art, title, artist, list, panel, panelClose, rateBar;
     std::array<Rect,2> aboutLinks{};
     Rect updateBtn;
     Rect acceptBtn,cancelBtn,editBox,browser,places,upBtn,currentBtn,checkBox;
     std::array<Rect, speedChoices.size()> speeds{};
-    Rect spectrumBar, spectrumHeightBar;
+    Rect spectrumBar, spectrumHeightBar, spectrumWidthBar;
+    float miniPlotHeight{},plotScale=1;
     std::array<Rect,spectrum::styleNames.size()> spectrumStyles{};
     std::array<Rect,spectrum::choices.size()> spectrumChoices{};
     std::vector<Rect> sliders;
@@ -116,6 +168,7 @@ struct Layout {
     std::array<Rect,5> eqTags{};
     Rect eqSaveBtn,eqSaveAsBtn,eqRenameBtn,eqDeleteBtn,eqPrevBtn,eqNextBtn;
     std::array<Rect, std::size(themes)> colors{};
+    std::array<float,2> themeHeadings{};
     std::array<Rect, static_cast<size_t>(Control::row)> bounds{};
     Rect& operator[](Control c) { return bounds[static_cast<size_t>(c)]; }
     const Rect& operator[](Control c) const { return bounds[static_cast<size_t>(c)]; }
@@ -123,26 +176,29 @@ struct Layout {
     Rect groupButton(Control control,int index,float offset) const;
     Rect spectrumPlot(int bands,bool compact) const;
     void arrange(float width, float height, int count, bool mini, Panel open, const Session& session,
-                 int eqBands=Bands::initial,int presetCount=0,int lyricRows=0);
+                 int eqBands=Bands::initial,int presetCount=0,int lyricRows=0,bool searching=false);
 };
 
 class App {
 public:
-    explicit App(HWND window);
+    explicit App(HWND window,std::array<HICON,2> classIcons={});
     ~App();
     int initialShow(int show) const;
     void start(Paths files);
     bool isMini() const { return mini_; }
     bool playlistHidden() const { return lib_.session.playlistHidden(); }
-    LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam, HWND source=nullptr);
 
 private:
     friend class ViewTest;
     friend class SessionTest;
     friend class MatchTest;
     HWND window_;
+    std::array<HICON,2> classIcons_{}; // Borrowed from the dedicated main window class.
     std::array<HICON,2> icons_{};
     void updateWindowIcons(UINT dpi);
+    void publishWindowIcons();
+    void releaseWindowIcons();
     Graphics g_;
     Player player_;
     Imports imports_;
@@ -150,14 +206,19 @@ private:
     Meter meter_;
     Library lib_;
     Popup popup_;
+    InfoText info_;
     std::shared_ptr<updates::Check> update_;
     bool linkFailed_{};
     Picker picker_;
     HWND edit_{};
-    HBRUSH editBrush_{};
     HFONT editFont_{};
+    HWND searchEdit_{};
+    HFONT searchFont_{};
+    int searchFontHeight_{};
+    float unfilteredScroll_{};
+    PlaylistFilter filter_;
+    bool searchDirty_{};
     int browseId_{}, pendingTags_{}, eqPage_{};
-    std::optional<Bands> eqSource_;
     bool closing_{},restoreMax_{};
     size_t warmGroup_{}, warmTrack_{};
     bool warming_{};
@@ -165,23 +226,30 @@ private:
     std::filesystem::path statePath_;
     Player::State playback_;
     spectrum::Display spectrum_;
+    spectrum::Marker playingBars_{};
+    bool spectrumRunning_{};
     ULONGLONG spectrumTick_{};
     void syncPlaybackTimers(bool minimized);
+    void syncSpectrumTimer(bool minimized);
     void syncSpectrum();
     void toggleSpectrum();
     void setSpectrumHeight(int height);
+    void setSpectrumWidth(int percent);
     void setSpectrum(int bands);
     void selectSpectrumStyle(int index);
     void updateSpectrum();
     RECT pixelBounds(Rect r) const;
     Rect progressBounds() const;
     void drawProgress();
+    Rect playingMarkBounds();
     void drawPlayingMark(Rect r);
     void drawTick(bool progress,bool visualizer);
     void drawSpectrum();
     void drawSpectrumPanel();
     bool opening_{}, playOnOpen_{}, error_{};
     double pendingSeek_{}, lastVolume_{0.65};
+    int volumeWheelRemainder_{};
+    bool showWheelVolume_{};
     enum class ImportPlay { ifEmpty, always, paused };
     std::map<int,ImportPlay> adding_;
     std::filesystem::path anchor_;
@@ -194,6 +262,7 @@ private:
     void updateCaption();
     void selectPaused(int id,int index);
     std::set<int> refreshing_;
+    std::set<int> pendingSorts_;
     float scale_ = 1, scroll_{}, scrollGrab_{};
     Layout ui_;
     Hit hover_, pressed_, focus_;
@@ -203,10 +272,38 @@ private:
     bool showTip_{}, pinned_{}, mini_{};
     WINDOWPLACEMENT big_{sizeof(WINDOWPLACEMENT)};
     Panel panel_ = Panel::none;
+    struct FloatingPanel {
+        HWND window{},dragSource{},editWindow{};
+        POINT start{};
+        Point grip{};
+        float scale=1;
+        bool adjusting{},cursorInside{};
+    } floating_;
+    static LRESULT CALLBACK floatingProc(HWND,UINT,WPARAM,LPARAM);
+    bool movablePanel() const;
+    bool panelTitle(Point point,Hit target) const;
+    Point inputPoint(HWND source,POINT pixel) const;
+    HWND panelHost() const { return floating_.window?floating_.window:window_; }
+    HWND editorParent();
+    void beginPanelDrag(HWND source,POINT pixel,Point point);
+    void movePanel(HWND source,POINT pixel);
+    void endPanelDrag();
+    bool detachPanel(POINT screen);
+    bool drawFloatingPanel();
+    void placePanel(const POINT* pointer=nullptr);
+    void closeFloating();
+    void positionEditor(bool moveOnly=false);
     static constexpr UINT_PTR clockTimer = 1, tipTimer = 2, noticeTimer = 3, cacheTimer=4, dragTimer=5, spectrumTimer=6,
-                              lyricTimer=7;
+                              lyricTimer=7,sortTimer=8,volumeTimer=9;
 
-    void refresh() { InvalidateRect(window_, nullptr, FALSE); }
+    void refresh() {
+        InvalidateRect(window_,nullptr,FALSE);
+        if (floating_.window) InvalidateRect(floating_.window,nullptr,FALSE);
+    }
+    void refreshSurface(bool detached) {
+        InvalidateRect(detached?panelHost():window_,nullptr,FALSE);
+    }
+    void refreshList();
     const Theme& palette() const { return themes[lib_.theme]; }
     Color onAccent() const { return palette().dark() ? palette().paper : 0xFFFFFF; }
     void selectTheme(int index);
@@ -216,8 +313,15 @@ private:
     double seekTarget(float x);
     void layout();
     void rebuild(bool watch=true);
+    void updateRows();
+    void openSearch();
+    void closeSearch();
+    void updateSearch();
+    void positionSearch();
+    static LRESULT CALLBACK searchProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
     void draw(const RECT& dirty);
-    void compose();
+    void compose(bool listOnly=false);
+    Rect listBounds() const { return {ui_.split+4,0,ui_.width,ui_.height}; }
     void drawPlayer();
     void drawList();
     void drawDrag();
@@ -225,23 +329,28 @@ private:
     bool moveDrag(Point p);
     void scrollDrag();
     void endDrag(bool commit);
-    void drawOverlay();
+    void drawOverlay(bool onFloating=false);
     void drawPanel();
     void drawMini();
     void drawSlider(Rect r, double value, bool large, bool hot);
     void drawFocus();
-    void requestDetails(int id, int index);
+    void requestDetails(int id,int index,bool showInfo=false);
     void warmCache(bool reset=false);
+    void queueMetadataSort(const Playlist& list);
+    void finishMetadataSorts();
     void changed();
     void refreshGroup(int id);
     bool saveSession();
     void restoreSession();
     void drawPopup();
+    void prepareInfo();
+    void drawInfo();
+    void copySelection();
     void drawPicker();
     void drawVertical(Rect r,double value, bool hot, bool bipolar=false);
     void positionPopup();
     Hit popupHit(Point point);
-    void runOption(int index);
+    void runOption(int index,bool descending=false);
     void acceptPopup();
     void cancelPopup();
     void closeEditor();
@@ -258,7 +367,7 @@ private:
     lyrics::Sheet lyrics_;
     std::filesystem::path lyricTrack_;
     int lyricBrowse_=-1,lyricDelay_{};
-    bool lyricLoading_{},lyricScrolling_{};
+    bool lyricLoading_{};
     int64_t lyricPaintTime_{};
     int lyricRows();
     void toggleLyrics();
@@ -268,10 +377,12 @@ private:
     bool lyricsChanged();
     void adjustLyrics(int delay);
     int64_t lyricTime();
+    lyrics::Highlight lyricHighlight(int index,int64_t time);
     int lyricCenter(int64_t time) const;
     void scrollLyrics(int steps);
     void clickLyrics();
     void lyricOptions();
+    void setLyricSize(int size);
     void lyricAction(Action action);
     void add(Paths paths, bool startPlaying, bool askFolders = true, int destination = 0, bool startup = false);
     void choose(bool folder, int destination = 0);
@@ -280,6 +391,9 @@ private:
     void clearGroup(int id, bool erase);
     void clearAll();
     void showDetails(Row row);
+    double rememberPosition();
+    void activatePlaylist(int id);
+    void playlistSoundChanged();
     void openCurrent(bool autoplay, double position = 0);
     void playGroup(int id, int index = -1);
     void stop(bool switching=false);
@@ -303,8 +417,9 @@ private:
     void reveal(int index);
     float maxScroll() const;
     Rect scrollThumb() const;
-    Hit hit(Point point);
-    void mouseMove(Point point);
+    Hit hit(Point point,bool onFloating=false);
+    Hit cursorHit() { return hit(cursor_,floating_.cursorInside); }
+    void mouseMove(Point point,bool onFloating=false);
     void click(Hit button);
     void menu(Hit button, Point position);
     void windowMenu(Point position);

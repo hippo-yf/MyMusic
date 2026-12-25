@@ -60,6 +60,7 @@ Sheet synchronizedText(Bytes b,int enc) {
                     auto& line=grouped.back();
                     if (line.text.size()+token.size()>maxLine || grouped.size()>maxLines) return {};
                     line.text+=token;
+                    if (!line.words.empty() && part.ms<line.words.back().ms) return {};
                     line.words.push_back({part.ms,line.text.size()});
                 }
                 newLine=at!=rest.npos;
@@ -90,7 +91,8 @@ struct Reader {
     size_t budget=4*maxBytes;
     int reads=8192;
     Sheet result;
-    bool done() const {return result.timed || reads<=0 || !budget || stop.stop_requested();}
+    bool wordTimed{};
+    bool done() const {return wordTimed || reads<=0 || !budget || stop.stop_requested();}
     std::string read(Offset at,size_t size) {
         if (done() || !size || size>budget || size>maxBytes) return {};
         budget-=size;
@@ -101,7 +103,12 @@ struct Reader {
         return s;
     }
     void offer(Sheet s) {
-        if (!s.lines.empty() && (result.lines.empty() || (s.timed && !result.timed))) result=std::move(s);
+        if (s.lines.empty()) return;
+        const bool words=s.hasWordTiming();
+        if (result.lines.empty() || (s.timed && !result.timed) || (words && !wordTimed)) {
+            result=std::move(s);
+            wordTimed=words;
+        }
     }
     void id3(Offset pos,Offset end) {
         if (end-pos<10) return;
@@ -324,7 +331,7 @@ Sheet embedded(const std::filesystem::path& audio,std::stop_token stop) {
     else if (head.starts_with("\x30\x26\xb2\x75\x8e\x66\xcf\x11")) r.asf(end);
     else if (head.size()==12 && Bytes(head).substr(4,4)=="ftyp") r.mp4(0,end);
     r.in.handle.close();
-    if (!r.done() && !head.starts_with("RIFF")) r.shell(audio);
+    if (!r.result.timed && !r.done() && !head.starts_with("RIFF")) r.shell(audio);
     return std::move(r.result);
 }
 }

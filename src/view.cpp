@@ -22,6 +22,12 @@ std::wstring fileType(const Track& track) {
 }
 }
 
+std::wstring sortLabel(TrackSort order) {
+    std::wstring name=sortNames[static_cast<size_t>(order.field)];
+    if (order.field!=SortField::random) name+=order.descending?L" · 倒序":L" · 顺序";
+    return name;
+}
+
 std::wstring rateLabel(double value) {
     if (value <= minRate+.00001) return L"1/3×";
     auto label = std::format(L"{:.2f}",value);
@@ -32,10 +38,13 @@ std::wstring rateLabel(double value) {
 std::wstring formatInfo(const Track& item, InfoLevel level) {
     const auto& data = item.info;
     std::wstring out = fileType(item);
-    if (data.bytes >= 1024*1024)
-        out += std::format(L"  ·  {:.2f} MB", data.bytes/1048576.);
-    else if (data.bytes)
-        out += std::format(L"  ·  {:.1f} KB", data.bytes/1024.);
+    if (level!=InfoLevel::encoding) {
+        if (data.bytes >= 1024*1024)
+            out += std::format(L"  ·  {:.2f} MB", data.bytes/1048576.);
+        else if (data.bytes)
+            out += std::format(L"  ·  {:.1f} KB", data.bytes/1024.);
+    }
+    if (level==InfoLevel::compact) return out;
     if (data.bitrate) out += std::format(L"  ·  {} kbps",(data.bitrate+500)/1000);
     else if (data.bytes && item.duration>0)
         out += std::format(L"  ·  ≈{:.0f} kbps",data.bytes*.008/item.duration);
@@ -56,7 +65,7 @@ void App::drawSlider(Rect bar, double value, bool large, bool hot) {
 void App::drawMini() {
     using enum Control;
     auto& t = palette();
-    g_.cover(ui_.art);
+    g_.cover(ui_.art,t.landscape);
     auto item = lib_.current();
     float top=ui_[lyric].width()>0?5.f:9.f;
     g_.text(item ? item->displayName() : L"MyMusic",{102,top,ui_.width-125,top+30},15,t.ink,600);
@@ -80,29 +89,49 @@ void App::drawProgress() {
         g_.text(timeLabel(position)+L" / "+timeLabel(duration()),
                 {bar.right+7,bar.cy()-13,ui_.width-14,bar.cy()+12},11,t.secondary,500,Align::right);
     } else {
-        const auto wave=ui_[spectrumToggle],words=ui_[lyricToggle];
-        const float size=bar.width()<184 && duration()>=3600?11.f:12.f;
+        const auto wave=ui_[spectrumToggle],eq=ui_[equalizer];
+        const float size=bar.width()<160 && duration()>=36000?10.f:
+                         bar.width()<184 && duration()>=3600?11.f:12.f;
         g_.text(timeLabel(position),{bar.left,wave.top,wave.left-4,wave.bottom},size,t.secondary,500);
-        g_.text(timeLabel(duration()),{words.right+4,words.top,bar.right,words.bottom},size,t.secondary,500,Align::right);
+        g_.text(timeLabel(duration()),{eq.right+4,eq.top,bar.right,eq.bottom},size,t.secondary,500,Align::right);
     }
-    for (auto id:{spectrumToggle,lyricToggle}) {
-        const auto toggle=ui_[id];
-        const bool shown=id==spectrumToggle?lib_.session.showSpectrum:lib_.session.showLyrics;
-        g_.fill(toggle,shown?(hot(id)?t.hot:t.accent):(hot(id)?t.light:t.paper),8);
-        if (!shown) g_.outline(toggle.inset(.5f),hot(id)?t.accent:t.rail,8);
+    for (auto id:{spectrumToggle,lyricToggle,equalizer}) {
+        const auto area=ui_[id];
+        const auto toggle=box(area.cx(),area.cy(),area.width()-2,20);
+        const bool shown=id==spectrumToggle?lib_.session.showSpectrum:
+                         id==lyricToggle?lib_.session.showLyrics:panel_==Panel::eq || !lib_.gains.neutral();
+        g_.fill(toggle,shown?(hot(id)?t.hot:t.accent):(hot(id)?t.light:t.paper),6);
+        if (!shown) g_.outline(toggle.inset(.5f),hot(id)?t.accent:t.rail,6);
         const auto ink=shown?onAccent():hot(id)?t.accent:t.secondary;
-        if (id==spectrumToggle) g_.icon(Icon::wave,toggle.cx(),toggle.cy(),16,ink);
-        else g_.text(L"词",toggle,14,ink,600,center);
+        if (id==lyricToggle) g_.text(L"词",toggle,12,ink,600,center);
+        else g_.icon(id==equalizer?Icon::equalizer:Icon::wave,toggle.cx(),toggle.cy(),14,ink);
     }
     drawSlider(bar,duration() > 0 ? position/duration() : 0,!mini_,hot(seek));
 }
 
+Rect App::playingMarkBounds() {
+    if (!ui_.hasList() || !playing()) return {};
+    const auto* group=lib_.active();
+    if (!group || group->current<0) return {};
+    // Search only on-screen rows, even when the playlist has many tracks.
+    for (int i=static_cast<int>(scroll_/ui_.rowHeight);i<static_cast<int>(rows_.size());++i) {
+        const auto r=ui_.row(i,scroll_);
+        if (r.top>=ui_.list.bottom) break;
+        if (rows_[i]!=Row{group->id,group->current}) continue;
+        auto mark=box(ui_.trackMarkX(),r.cy(),20,22);
+        if (mark.bottom>ui_.list.top && mark.top<ui_.list.bottom) return mark;
+        break;
+    }
+    return {};
+}
+
 void App::drawPlayingMark(Rect r) {
-    const auto& t=palette();
-    auto tick = GetTickCount64()/150;
-    constexpr float heights[]{7,12,17,9,5,15,11};
-    for (int k=0;k<4;++k)
-        g_.fill(box(r.left+28+4.f*k,r.cy(),2.4f,heights[(tick+2*k)%7]),t.accent,1.2f);
+    const auto ink=palette().accent;
+    for (size_t i=0;i<playingBars_.size();++i) {
+        const float level=playingBars_[i];
+        const float height=3+17*level*level;
+        g_.fill(box(ui_.trackMarkX()+(i-1.5f)*4.4f,r.cy(),2.6f,height),ink,1.3f);
+    }
 }
 
 void App::drawSwatch(Point point,const Theme& theme,Color background,float radius,bool checked) {
@@ -131,33 +160,40 @@ void App::drawPlayer() {
         if (ui_.hasList()) g_.fill({ui_.split-1,0,ui_.split,ui_.height},t.rail,0,.52f);
         if (hot(about)) g_.fill(ui_[about],t.paper,10);
         const auto brand=ui_[about];
-        g_.logo(box(brand.left+17,brand.cy()-1,26,26),t.accent,onAccent());
-        g_.text(L"MyMusic",{brand.left+39,brand.top,brand.right,brand.bottom-2},17,hot(about)?t.accent:t.ink,700);
-        for (auto id : {theme,appearance,equalizer}) {
+        const bool smallBrand=brand.width()<110;
+        const float logo=smallBrand?22.f:26.f;
+        g_.logo(box(brand.left+(smallBrand?14:17),brand.cy()-1,logo,logo),t.accent,onAccent());
+        g_.text(L"MyMusic",{brand.left+(smallBrand?30:39),brand.top,brand.right,brand.bottom-2},
+                smallBrand?14.f:17.f,hot(about)?t.accent:t.ink,700);
+        for (auto id : {theme,appearance}) {
             auto r=ui_[id];
-            bool selected=(id==theme && panel_==Panel::colors) ||
-                          (id==equalizer && (panel_==Panel::eq || !lib_.gains.neutral()));
-            bool on=hot(id) || selected;
+            bool on=hot(id) || (id==theme && panel_==Panel::colors);
             if (on) g_.fill(r,t.paper,10);
-            if (id==theme) drawSwatch({r.cx(),r.cy()},t,on?t.paper:t.top,8.3f);
-            else g_.icon(id==equalizer?Icon::equalizer:t.dark()?Icon::moon:Icon::sun,
-                         r.cx(),r.cy(),id==equalizer?20.f:18.f,on?t.accent:t.secondary);
+            if (id==theme) drawSwatch({r.cx(),r.cy()},t,on?t.paper:t.top,smallBrand?7.f:8.3f);
+            else g_.icon(t.dark()?Icon::moon:Icon::sun,r.cx(),r.cy(),18,on?t.accent:t.secondary);
         }
-        g_.cover(ui_.art);
+        g_.cover(ui_.art,t.landscape);
         const float scale=std::min(1.f,ui_.title.height()/32);
         if (auto track = lib_.current()) {
             g_.text(track->displayName(),ui_.title,std::round(21*scale),t.ink,600,center);
-            std::wstring subtitle = error_ ? L"无法播放" : waitingLevel_ ? L"正在分析音量…" : opening_ ? L"正在打开…" :
-                track->artist.empty() ? lib_.active()->name : track->artist;
-            g_.text(subtitle,ui_.artist,std::max(12.f,std::round(13*scale)),error_ ? 0xDB5664 : t.secondary,400,center);
-            g_.text(formatInfo(*track),ui_[details],12,hot(details) ? t.accent : t.secondary,500,center);
+            const float tagSize=std::max(12.f,std::round(13*scale));
+            if (error_ || waitingLevel_ || opening_) {
+                const auto status=error_?L"无法播放":waitingLevel_?L"正在分析音量…":L"正在打开…";
+                g_.text(status,ui_.artist,tagSize,error_?0xDB5664:t.secondary,400,center);
+            } else {
+                g_.trackTags(ui_.artist,track->artist.empty()?L"未知艺术家":track->artist.c_str(),
+                             track->hasAlbum()?track->album->c_str():L"未知专辑",tagSize,t.secondary);
+            }
+            const auto info=ui_.split<280?InfoLevel::row:InfoLevel::player;
+            g_.text(formatInfo(*track,info),ui_[details],12,hot(details) ? t.accent : t.secondary,500,center);
         } else g_.text(L"等待播放",box(x,ui_.artist.cy(),ui_.split-36,45),std::round(20*scale),t.ink,600,center);
 
         constexpr Icon icons[]{Icon::order,Icon::loop,Icon::repeat,Icon::shuffle,Icon::reverse};
         auto m = ui_[mode], s = ui_[speed];
         if (hot(mode)) g_.fill(m,t.light,10);
         g_.icon(icons[static_cast<int>(lib_.mode)],m.cx(),m.cy(),22,hot(mode) || lib_.mode != Mode::order ? t.accent : t.secondary);
-        g_.text(rateLabel(lib_.rate),s,14,hot(speed) || panel_==Panel::rate || lib_.rate != 1 ? t.accent : t.secondary,600,center);
+        g_.text(rateLabel(lib_.rate),s,s.width()<50?13.f:14.f,
+                hot(speed) || panel_==Panel::rate || lib_.rate != 1 ? t.accent : t.secondary,600,center);
     }
     drawLyrics();
     if (lib_.session.showSpectrum) drawSpectrum();
@@ -166,7 +202,9 @@ void App::drawPlayer() {
     bool active=hot(sound) || panel_==Panel::volume;
     if (active) g_.fill(button,t.light,10);
     auto colorV=active || lib_.match.enabled?t.accent:t.secondary;
-    g_.icon(lib_.volume==0?Icon::muted:Icon::speaker,button.cx(),button.cy(),mini_?20.f:22.f,colorV);
+    if (showWheelVolume_ && !mini_ && (panel_==Panel::none || floating_.window))
+        g_.text(std::format(L"{}%",std::lround(lib_.volume*100)),button,12,t.accent,600,center);
+    else g_.icon(lib_.volume==0?Icon::muted:Icon::speaker,button.cx(),button.cy(),mini_?20.f:22.f,colorV);
     for (auto id : {previous,next}) {
         auto r = ui_[id];
         if (hot(id)) g_.fill(r,t.light,10);
@@ -184,35 +222,73 @@ void App::drawList() {
     const auto& list = ui_.list;
     const float y = ui_.headerY;
     g_.fill({ui_.split,0,ui_.width,ui_.height},t.paper);
-    g_.text(L"播放列表",{list.left+8,y-20,list.left+95,y+20},19,t.ink,600);
-    int tracks=lib_.singles.size();
-    for (const auto& collection:lib_.groups) tracks+=collection.size();
-    std::wstring count=std::to_wstring(tracks);
-    const float pillWidth = 17.f+7.f*static_cast<float>(count.size());
-    Rect pill = box(list.left+97+pillWidth/2,y+1,pillWidth,22);
-    if (rows_.empty() || pill.right+8<ui_[add].left) {
-        g_.fill(pill,t.hover,11);
-        g_.text(count,pill,12,t.secondary,600,center);
+    const bool tight=ui_[newGroup].width()<36;
+    const bool stacked=ui_.stackedRows();
+    int tracks=filter_.total;
+    if (!filter_.active()) {
+        tracks=lib_.singles.size();
+        for (const auto& collection:lib_.groups) tracks+=collection.size();
     }
-    const bool empty = rows_.empty(), hot = hover_.control == add;
-    auto a = ui_[add];
-    g_.fill(a,empty ? (hot ? t.hot : t.accent) : (hot ? t.rail : t.light),10);
-    const Color buttonText = empty ? onAccent() : t.accent;
-    g_.icon(Icon::add,a.cx(),a.cy(),empty?25.f:19.f,buttonText);
-    auto create=ui_[newGroup];
-    if (hover_.control==newGroup) g_.fill(create,t.hover,9);
-    auto folderColor=hover_.control==newGroup?t.accent:t.secondary;
-    g_.icon(Icon::folder,create.cx(),create.cy(),21,folderColor);
-    g_.icon(Icon::add,create.cx(),create.cy()+1.5f,10,folderColor);
+    const auto field=ui_[searchBox];
+    const bool inlineField=field.width()>0 && field.cy()==y;
+    const float space=(inlineField?field.left:ui_[search].left)-list.left-6;
+    std::wstring count=std::to_wstring(tracks);
+    const float digits=8.f*static_cast<float>(count.size());
+    const bool unit=digits+28<=space;
+    if (unit) count+=L" 首";
+    const float pillWidth=std::min(space,digits+(unit?34:12));
+    float start=list.left;
+    if (!searchEdit_ && space>=pillWidth+98) {
+        g_.text(L"播放列表",{start+7,y-20,start+89,y+20},19,t.ink,600);
+        start+=96;
+    }
+    auto pill=box(start+pillWidth/2,y,pillWidth,26);
+    g_.fill(pill,filter_.active()?t.light:t.hover,10);
+    g_.text(count,pill,digits>space-4?11.f:13.f,filter_.active()?t.accent:t.ink,600,center);
+    if (field.width()>0) {
+        g_.fill(field,t.hover,10);
+        const bool focused=GetFocus()==searchEdit_;
+        g_.outline(field,focused?t.accent:t.rail,10,focused?1.5f:1.f);
+        const auto clear=ui_[searchClear];
+        if (!IsWindowVisible(searchEdit_)) {
+            g_.text(filter_.active()?filter_.query:L"搜索歌曲或专辑",
+                    {field.left+10,field.top,clear.left,field.bottom},14,filter_.active()?t.ink:t.secondary);
+        }
+        if (filter_.active()) {
+            const bool hot=hover_.control==searchClear;
+            if (hot) g_.circle(clear.cx(),clear.cy(),11,t.light);
+            g_.icon(Icon::close,clear.cx(),clear.cy(),16,hot?t.accent:t.secondary);
+        }
+    }
+    const bool empty=rows_.empty();
+    auto listButton=[&](Control id,Icon icon,float size,Color background,Color ink,float opacity=1.f) {
+        const auto rect=ui_[id];
+        const bool down=pressed_.control==id && hover_.control==id;
+        g_.fill(down?rect.inset(1):rect,background,11,opacity);
+        g_.icon(icon,rect.cx(),rect.cy(),down?size-2:size,ink);
+    };
+    const bool findHot=searchEdit_ || hover_.control==search;
+    listButton(search,Icon::search,tight?18.f:21.f,findHot?t.light:t.hover,findHot?t.accent:t.ink);
+    listButton(add,Icon::add,tight?20.f:23.f,hover_.control==add?t.hot:t.accent,onAccent());
+    const bool createHot=hover_.control==newGroup;
+    listButton(newGroup,Icon::folderPlus,tight?19.f:22.f,createHot?t.accent:t.light,createHot?onAccent():t.accent);
+    if (empty) listButton(clearAll,Icon::trash,tight?19.f:22.f,t.hover,t.rail);
+    else {
+        const Color danger=t.dark()?0xFF92A1:0xBC4054;
+        listButton(clearAll,Icon::trash,tight?19.f:22.f,danger,danger,hover_.control==clearAll?.22f:.11f);
+    }
+    if (empty && filter_.active()) {
+        g_.icon(Icon::search,list.cx(),list.cy()-31,31,t.secondary);
+        g_.text(L"没有匹配的歌曲",box(list.cx(),list.cy()+6,list.width(),26),16,t.ink,600,center);
+        g_.text(L"试试其他关键词",box(list.cx(),list.cy()+33,list.width(),24),13,t.secondary,400,center);
+        return;
+    }
     if (empty) {
         g_.emptyArt(list.cx(),ui_.emptyY-18,t.accent,t.light);
         g_.text(!adding_.empty() ? L"正在查找音频…" : L"拖入音乐或文件夹",
                 box(list.cx(),ui_.emptyY+58,list.width(),32),16,t.secondary,500,center);
         return;
     }
-    auto c = ui_[clearAll];
-    if (hover_.control == clearAll) g_.fill(c,t.hover,10);
-    g_.icon(Icon::trash,c.cx(),c.cy(),20,hover_.control==clearAll?0xD9485A:t.secondary);
     g_.clip(list);
     for (int i=static_cast<int>(scroll_/ui_.rowHeight);i<static_cast<int>(rows_.size());++i) {
         auto r=ui_.row(i,scroll_);
@@ -229,55 +305,97 @@ void App::drawList() {
         };
         if (entry.track < 0) {
             g_.fill(r,t.hover,10);
+            const Color albumInk=active?t.accent:t.secondary;
             if (group->id == lib_.targetId) g_.fill({r.left,r.cy()-9,r.left+3,r.cy()+9},t.accent,1.5f);
-            g_.icon(group->expanded && !(drag_.active() && drag_.source.track<0) ? Icon::down : Icon::chevron,r.left+19,r.cy(),15,t.secondary);
+            const float labelBottom=stacked?r.top+Layout::rowHeight*.5f:r.bottom;
+            const float labelY=(r.top+labelBottom)/2;
+            g_.icon(filter_.expanded(*group) && !(drag_.active() && drag_.source.track<0) ? Icon::down : Icon::chevron,
+                    r.left+(stacked?16:19),labelY+1,13,albumInk);
             bool compact=r.width()<355;
             const bool busy=refreshing_.contains(group->id) || adding_.contains(group->id);
             if (!compact) {
                 if (hover_==Hit{Control::group,i}) grip(r.left+44);
-                else g_.icon(Icon::folder,r.left+44,r.cy(),19,active?t.accent:t.secondary);
+                else g_.icon(Icon::folder,r.left+44,r.cy(),19,albumInk);
             }
             auto playButton=ui_.groupButton(groupPlay,i,scroll_);
-            auto countBox=box(playButton.left-20,r.cy(),39,28);
-            g_.text(group->name,{r.left+(compact?36.f:62.f),r.top,countBox.left-3,r.bottom},
+            auto countBox=box(stacked?r.right-22:playButton.left-20,labelY,39,labelBottom-r.top);
+            g_.text(group->name,{r.left+(stacked?30:compact?36:62),r.top,countBox.left-3,labelBottom},
                     14,active?t.accent:t.ink,600);
-            g_.text(std::to_wstring(group->size()),countBox,12,t.secondary,500,center);
+            const int hits=filter_.active()?filter_.counts.at(group->id):group->size();
+            g_.text(std::to_wstring(hits),countBox,hits>=100000?10.f:12.f,filter_.active()?t.accent:t.secondary,500,center);
             if (drag_.active() && drag_.target.header==i) {
                 const bool same=drag_.source.group==group->id;
-                g_.text(same?L"移到专辑开头":L"移入专辑",{playButton.left,r.top,r.right-16,r.bottom},
+                g_.text(same?L"移到专辑开头":L"移入专辑",{playButton.left,playButton.top,r.right-16,playButton.bottom},
                         13,t.accent,600,Align::right);
                 continue;
             }
+            const float hoverHeight=stacked?20.f:31.f;
             auto action=[&](Control control,Icon icon,Color ink) {
                 auto button=ui_.groupButton(control,i,scroll_);
                 bool hovered=hover_==Hit{control,i};
-                if (hovered) g_.fill(box(button.cx(),r.cy(),30,31),t.light,8);
-                g_.icon(icon,button.cx(),r.cy(),18,hovered?t.accent:ink);
+                if (hovered) g_.fill(box(button.cx(),button.cy(),30,hoverHeight),t.light,8);
+                g_.icon(icon,button.cx(),button.cy(),18,hovered?t.accent:ink);
             };
-            if (group->size()) action(groupPlay,active && playing()?Icon::pause:Icon::play,t.accent);
-            action(groupAdd,Icon::add,t.accent);
-            action(groupRefresh,Icon::refresh,busy?t.accent:t.secondary);
-            action(groupMore,Icon::more,t.secondary);
+            if (group->size()) action(groupPlay,active && playing()?Icon::pause:Icon::play,albumInk);
+            action(groupAdd,Icon::add,albumInk);
+            const auto sort=ui_.groupButton(groupSort,i,scroll_);
+            const bool sortHot=hover_==Hit{groupSort,i};
+            const auto ink=sortHot?t.accent:albumInk;
+            if (sortHot) g_.fill(box(sort.cx(),sort.cy(),30,hoverHeight),t.light,8);
+            if (group->sorting.field==SortField::random)
+                g_.icon(Icon::shuffle,sort.cx(),sort.cy(),18,ink);
+            else {
+                g_.icon(sortIcons[static_cast<size_t>(group->sorting.field)],sort.cx()-4,sort.cy(),16,ink);
+                g_.icon(group->sorting.descending?Icon::descending:Icon::ascending,sort.cx()+6.5f,sort.cy()+2.5f,11,ink);
+            }
+            if (group->manualOrder) {
+                g_.circle(sort.cx()+10,sort.cy()-9,4,sortHot?t.light:t.hover);
+                g_.circle(sort.cx()+10,sort.cy()-9,2.7f,ink);
+            }
+            action(groupMore,Icon::more,busy?t.accent:albumInk);
             continue;
         }
         requestDetails(entry.group,entry.track);
         const auto& track = group->items[entry.track];
         const bool selected = active && entry.track == group->current;
         if (selected || over) g_.fill(r,selected ? t.light : t.hover,10);
-        if (hover_==Hit{Control::row,i}) grip(r.left+11);
-        if (selected && playing()) {
-            drawPlayingMark(r);
-        } else if (selected) g_.icon(Icon::play,r.left+34,r.cy(),17,t.accent);
-        else g_.text(std::format(L"{:02}",entry.track+1),box(r.left+34,r.cy(),46,26),12,t.secondary,500,center);
-        g_.text(track.displayName(),{r.left+59,r.cy()-21,r.right-77,r.cy()+3},14,selected?t.accent:t.ink,600);
-        auto line = formatInfo(track,InfoLevel::row);
-        if (track.unavailable) line=L"文件不可用  ·  "+line;
-        if (!track.artist.empty() && r.width()>=402 && track.artist.size()<=9)
+        const bool dragging=hover_==Hit{Control::row,i};
+        if (dragging && !stacked) grip(r.left+11);
+        const float mark=ui_.trackMarkX();
+        if (selected && playing()) drawPlayingMark(r);
+        else if (selected) g_.icon(Icon::play,mark,r.cy(),17,t.accent);
+        else if (stacked && dragging) grip(mark);
+        else g_.text(std::format(L"{:02}",entry.track+1),box(mark,r.cy(),stacked?34.f:46.f,26),
+                     stacked?11.f:12.f,t.secondary,500,center);
+        const float left=r.left+(stacked?36:59);
+        const auto name=track.displayName();
+        g_.text(name,{left,r.cy()-20,r.right-(stacked?(over?35:9):77),r.cy()+4},
+                stacked?13.f:14.f,selected?t.accent:t.ink,600);
+        std::wstring line;
+        if (filter_.active()) {
+            // Surface matching metadata even when the file has an unrelated name.
+            auto append=[&](const std::wstring& tag) {
+                if (tag.empty() || tag==name) return;
+                if (!line.empty()) line+=L"  ·  ";
+                line+=tag;
+            };
+            append(track.title);
+            append(track.artist);
+            if (track.hasAlbum()) append(*track.album);
+        }
+        if (line.empty()) line=formatInfo(track,stacked?InfoLevel::compact:InfoLevel::row);
+        if (!filter_.active() && !group->manualOrder && group->sorting.field==SortField::album && track.album)
+            line.insert(0,L"  ·  ").insert(0,track.hasAlbum()?track.album->c_str():L"未标注专辑");
+        else if (!filter_.active() && !track.artist.empty() && r.width()>=402 && track.artist.size()<=9)
             line=track.artist+L"  ·  "+line;
-        g_.text(line,{r.left+59,r.cy()+1,r.right-64,r.cy()+22},12,t.secondary);
-        if (over) g_.icon(Icon::close,r.right-24,r.cy(),17,hover_.control==remove?0xDC3650:t.secondary);
-        else g_.text(track.duration>0 ? timeLabel(track.duration) : L"--:--",
-                {r.right-75,r.top,r.right-14,r.bottom},12,selected?t.accent:t.secondary,400,Align::right);
+        if (track.unavailable) line=L"文件不可用  ·  "+line;
+        g_.text(line,{left,r.cy(),r.right-(stacked?(over?35:57):64),r.cy()+20},stacked?11.f:12.f,t.secondary);
+        if (over) g_.icon(Icon::close,r.right-(stacked?17:24),r.cy(),17,hover_.control==remove?0xDC3650:t.secondary);
+        else {
+            const Rect time=stacked?Rect{r.right-56,r.cy(),r.right-8,r.cy()+20}:Rect{r.right-75,r.top,r.right-14,r.bottom};
+            g_.text(track.duration>0 ? timeLabel(track.duration) : L"--:--",time,stacked?11.f:12.f,
+                    selected?t.accent:t.secondary,400,Align::right);
+        }
     }
     g_.unclip();
     if (maxScroll()>0) {
@@ -302,11 +420,16 @@ void App::drawPanel() {
     using enum Control;
     const auto& t = palette();
     const auto r = ui_.panel;
-    if (panel_==Panel::eq || panel_==Panel::colors || panel_>=Panel::confirm)
+    if (!floating_.window && (panel_==Panel::eq || panel_==Panel::colors || panel_>=Panel::confirm))
         g_.fill({0,0,ui_.width,ui_.height},0x0C1020,0,.28f);
-    for (int k=1;k<=9;++k) g_.fill(r.inset(-static_cast<float>(k)),0x151434,16.f+k,.014f);
+    if (!floating_.window)
+        for (int k=1;k<=9;++k) g_.fill(r.inset(-static_cast<float>(k)),0x151434,16.f+k,.014f);
     g_.fill(r,t.paper,15);
-    g_.outline(r,t.rail,15);
+    g_.outline(r.inset(.5f),t.rail,15);
+    if (movablePanel()) {
+        const bool hot=panelTitle(cursor_,hover_) && floating_.cursorInside==bool(floating_.window);
+        g_.fill(box(r.cx(),r.top+7,32,3),hot?t.accent:t.rail,1.5f);
+    }
     if (panel_>=Panel::commands) {drawPopup();return;}
     if (panel_==Panel::spectrum) {drawSpectrumPanel();return;}
     if (panel_==Panel::volume) {
@@ -355,7 +478,7 @@ void App::drawPanel() {
         g_.text(label,b,13,selected ? onAccent() : t.ink,500,center);
     };
     if (panel_ == Panel::rate) {
-        g_.text(rateLabel(lib_.rate),{r.left+120,r.top+7,r.right-57,r.top+48},16,t.accent,600,Align::right);
+        g_.text(rateLabel(lib_.rate),{r.left+94,r.top+7,r.right-48,r.top+48},16,t.accent,600,Align::right);
         const auto bar=ui_.rateBar;
         drawSlider(bar,(lib_.rate-minRate)/(maxRate-minRate),true,hover_.control==rateSlider);
         g_.text(L"1/3×",{bar.left,bar.cy()+8,bar.cx(),bar.cy()+32},12,t.secondary);
@@ -370,21 +493,22 @@ void App::drawPanel() {
             g_.text(title,{r.left+47,y-14,r.left+114,y+14},13,t.secondary,600);
             g_.fill({r.left+118,y-.5f,r.right-22,y+.5f},t.rail);
         };
-        const bool twoColumns=ui_.colors[0].height()<50;
-        heading(r.top+(twoColumns?58:67),Icon::sun,L"浅色主题");
-        heading(r.top+(twoColumns?276:255),Icon::moon,L"深色主题");
+        heading(ui_.themeHeadings[0],Icon::sun,L"浅色主题");
+        heading(ui_.themeHeadings[1],Icon::moon,L"深色主题");
         for (int i=0;i<static_cast<int>(ui_.colors.size());++i) {
             auto b=ui_.colors[i];
             const auto& choice=themes[i];
             const bool selected=lib_.theme==i, hot=hover_==Hit{color,i};
             const auto background=selected || hot ? choice.light : choice.top;
-            g_.fill(b,background,12);
-            g_.outline(b,selected || hot?choice.accent:choice.rail,12,selected?2.f:1.f);
-            const bool narrow=b.width()<143;
-            drawSwatch({b.left+(narrow?23:36),b.cy()},choice,background,narrow?8.f:11.2f,selected);
-            g_.text(choice.name,{b.left+(narrow?47:68),b.top,b.right-(narrow?23:30),b.bottom},
-                    narrow?13.f:14.f,choice.ink,selected?650:500);
-            g_.icon(choice.dark()?Icon::moon:Icon::sun,b.right-(narrow?14:19),b.cy(),narrow?13.f:15.f,choice.secondary);
+            const bool slim=b.width()<100;
+            const float radius=b.height()<30?7.f:9.f;
+            g_.fill(b,background,radius);
+            g_.outline(b,selected || hot?choice.accent:choice.rail,radius,selected?1.8f:1.f);
+            drawSwatch({b.left+(slim?17:23),b.cy()},choice,background,slim?5.5f:7.5f,selected);
+            g_.text(choice.name,{b.left+(slim?32:43),b.top,b.right-(slim?17:20),b.bottom},
+                    slim?11.f:12.f,choice.ink,selected?650:500);
+            g_.icon(choice.dark()?Icon::moon:Icon::sun,b.right-(slim?10:13),b.cy(),
+                    slim?11.f:13.f,choice.secondary);
         }
     }
 }
@@ -399,25 +523,30 @@ void App::drawFocus() {
     if (r.width()>0) g_.outline(r.inset(-2),palette().accent,focus_.control==Control::play?31.f:9.f,1.3f);
 }
 
-void App::drawOverlay() {
+void App::drawOverlay(bool onFloating) {
     using enum Control;
-    if (drag_.active()) {drawDrag();return;}
-    if (!notice_.empty() || (!adding_.empty() && !rows_.empty())) {
+    if (!onFloating && drag_.active()) {drawDrag();return;}
+    if (!onFloating && (!notice_.empty() || (!adding_.empty() && !rows_.empty()))) {
         std::wstring msg=notice_.empty()?L"正在查找音频…":notice_;
         float w=std::min(ui_.hasList()?ui_.list.width():ui_.width-20,40.f+static_cast<float>(msg.size())*13.f);
         Rect r=box(ui_.hasList()?ui_.list.cx():ui_.width/2,ui_.height-37,w,37);
         g_.fill(r,palette().ink,10,.96f);
         g_.text(msg,r.inset(5),13,palette().paper,400,center);
     }
-    if (!showTip_ && pressed_.control!=seek && pressed_.control!=volume) return;
+    if (onFloating!=floating_.cursorInside || (!showTip_ && pressed_.control!=seek && pressed_.control!=volume)) return;
     auto c=pressed_.control!=none?pressed_.control:hover_.control;
     std::wstring tip;
     switch (c) {
+    case panelBody:
+        if (!onFloating && panelTitle(cursor_,hover_)) tip=L"拖动标题可移到主窗口外";
+        break;
     case mute: tip=lib_.volume==0?L"取消静音":L"静音"; break;
     case matchVolume: tip=lib_.match.enabled?L"关闭音量均衡":L"后续曲目匹配当前曲目的平均音量";break;
     case sound:
         if (panel_!=Panel::volume) tip=mini_?L"音量":std::format(L"音量 {}%",std::lround(lib_.volume*100));
         break;
+    case search: tip=searchEdit_?L"关闭搜索  Esc":L"搜索歌曲或专辑  Ctrl + F"; break;
+    case searchClear: if (filter_.active()) tip=L"清空搜索"; break;
     case add: tip=L"添加单曲或按文件夹新建专辑"; break;
     case clearAll: tip=L"清空全部"; break;
     case splitter: tip=L"拖动分栏，双击复位"; break;
@@ -426,10 +555,13 @@ void App::drawOverlay() {
     case previous: tip=L"上一曲"; break;
     case next: tip=L"下一曲"; break;
     case play: tip=playing()?L"暂停":L"播放"; break;
-    case speed: tip=L"播放速度"; break;
+    case speed: tip=L"播放速度 · Shift + 滚轮微调"; break;
     case spectrumToggle: tip=lib_.session.showSpectrum?L"关闭频谱":L"打开频谱"; break;
     case lyricToggle: tip=lib_.session.showLyrics?L"隐藏歌词  L":L"显示歌词  L"; break;
-    case visualizer: if (panel_!=Panel::spectrum) tip=L"动态频谱 · 点击设置，滚轮调节分段"; break;
+    case lyricSize:
+        if (hover_.index==0) tip=L"恢复默认字号";
+        break;
+    case visualizer: if (panel_!=Panel::spectrum) tip=L"动态频谱 · 点击设置，Shift + 滚轮调节分段"; break;
     case details: tip=L"查看音频信息"; break;
     case lyricMenu:
         tip=L"歌词选项";
@@ -437,8 +569,8 @@ void App::drawOverlay() {
         break;
     case lyric:
         if (lyrics_.lines.empty()) tip=L"选择歌词文件，也可直接拖入";
-        else if (lyrics_.timed) tip=L"点击跳转 · 滚轮浏览 · Ctrl + 滚轮校时";
-        else tip=L"滚轮浏览歌词";
+        else if (lyrics_.timed) tip=L"点击跳转 · Shift + 滚轮浏览 · Ctrl + 滚轮校时";
+        else tip=L"Shift + 滚轮浏览歌词";
         break;
     case about: tip=L"关于 MyMusic"; break;
     case equalizer: tip=std::format(L"均衡器 · {} 段",lib_.gains.size()); break;
@@ -459,15 +591,28 @@ void App::drawOverlay() {
     case group: tip=L"点击展开或收起，拖动调整专辑顺序"; break;
     case groupMore: tip=L"专辑操作"; break;
     case groupAdd: tip=L"添加到此专辑"; break;
-    case groupRefresh:
+    case groupSort:
         if (hover_.index>=0 && hover_.index<static_cast<int>(rows_.size())) {
             auto group=lib_.find(rows_[hover_.index].group);
-            if (group && !group->folders.empty())
-                tip=std::format(L"刷新 {} 个文件夹及单曲",group->folders.size());
-            else tip=L"刷新专辑";
+            if (group) {
+                tip=group->manualOrder?L"手动排序 · 上次为":L"专辑排序 · ";
+                tip+=sortLabel(group->sorting);
+            }
         }
         break;
-    case groupPlay: tip=L"播放 / 暂停专辑"; break;
+    case groupPlay:
+        tip=L"播放专辑";
+        if (hover_.index>=0 && hover_.index<static_cast<int>(rows_.size())) {
+            auto list=lib_.find(rows_[hover_.index].group);
+            if (!list || !list->valid(list->current)) break;
+            const bool active=list->id==lib_.activeId;
+            if (active && playing()) tip=L"暂停专辑";
+            else if (list->resumeSeconds || (active && (player_.active() || playback_.seconds>0))) {
+                const auto seconds=active?(opening_?pendingSeek_:playback_.seconds):*list->resumeSeconds;
+                tip=std::format(L"续播第 {} 首 · {}",list->current+1,timeLabel(seconds));
+            }
+        }
+        break;
     case remove: tip=L"从列表移除"; break;
     case seek: if (duration()>0) tip=timeLabel(seekTarget(cursor_.x)); break;
     case row:
@@ -480,9 +625,10 @@ void App::drawOverlay() {
     default: break;
     }
     if (tip.empty()) return;
-    float w=std::min(ui_.width-24,24.f+static_cast<float>(tip.size())*12.f);
-    float x=std::clamp(cursor_.x,w/2+10,ui_.width-w/2-10);
-    float y=cursor_.y>60?cursor_.y-36:cursor_.y+36;
+    const auto bounds=onFloating?ui_.panel:Rect{0,0,ui_.width,ui_.height};
+    float w=std::min(bounds.width()-24,24.f+static_cast<float>(tip.size())*12.f);
+    float x=std::clamp(cursor_.x,bounds.left+w/2+10,bounds.right-w/2-10);
+    float y=cursor_.y>bounds.top+60?cursor_.y-36:cursor_.y+36;
     if (c==lyric || c==lyricMenu) y=ui_[lyric].top-20;
     Rect r=box(x,y,w,28);
     g_.fill(r,palette().ink,7,.96f);
@@ -495,10 +641,19 @@ void App::drawTick(bool progress,bool visualizer) {
         g_.clip(area);
         g_.gradient({0,0,ui_.split,ui_.height},t.top,t.bottom);
     };
-    if (visualizer) {
+    if (visualizer && lib_.session.showSpectrum) {
         background(ui_[Control::visualizer]);
         drawSpectrum();
         g_.unclip();
+    }
+    if (visualizer) {
+        auto mark=playingMarkBounds();
+        if (mark.width()>0) {
+            g_.clip(ui_.list);
+            g_.fill(mark,t.light);
+            drawPlayingMark(mark);
+            g_.unclip();
+        }
     }
     if (!progress) return;
     if (lyricsChanged() && ui_[Control::lyric].width()>0) {
@@ -509,44 +664,43 @@ void App::drawTick(bool progress,bool visualizer) {
     background(progressBounds());
     drawProgress();
     g_.unclip();
-    if (!ui_.hasList() || !playing()) return;
-    const auto* group=lib_.active();
-    if (!group || group->current<0) return;
-    // The active row may have been collapsed or scrolled out of view.
-    for (int i=static_cast<int>(scroll_/ui_.rowHeight);i<static_cast<int>(rows_.size());++i) {
-        const auto r=ui_.row(i,scroll_);
-        if (r.top>=ui_.list.bottom) break;
-        if (rows_[i]!=Row{group->id,group->current}) continue;
-        g_.clip(ui_.list);
-        g_.fill(box(r.left+34,r.cy(),20,22),t.light);
-        drawPlayingMark(r);
-        g_.unclip();
-        break;
+}
+
+void App::refreshList() {
+    if (!ui_.hasList() || (panel_!=Panel::none && !floating_.window) || showTip_) {
+        refreshSurface(false);
+        return;
     }
+    const auto area=pixelBounds(listBounds());
+    InvalidateRect(window_,&area,FALSE);
 }
 
 void App::draw(const RECT& dirty) {
-    // Retained contents are valid for isolated timer repaints. A changed
+    // Retained contents are valid for isolated list and timer repaints. A changed
     // render target, resize, overlay or other invalidation needs a full draw.
-    const auto graph=pixelBounds(ui_[Control::visualizer]);
+    const auto graph=pixelBounds(lib_.session.showSpectrum?ui_[Control::visualizer]:playingMarkBounds());
     const auto progress=pixelBounds(progressBounds());
     RECT combined{};
     UnionRect(&combined,&graph,&progress);
-    const bool both=lib_.session.showSpectrum && EqualRect(&dirty,&combined);
+    const bool both=!IsRectEmpty(&graph) && EqualRect(&dirty,&combined);
     const bool tick=both || EqualRect(&dirty,&progress);
-    const bool spectrum=both || (lib_.session.showSpectrum && EqualRect(&dirty,&graph));
-    bool partial=(tick || spectrum) &&
-                 panel_==Panel::none && !showTip_ && notice_.empty() && adding_.empty() &&
-                 !drag_.active() && pressed_.control==Control::none && focus_.control==Control::none;
+    const bool spectrum=both || (!IsRectEmpty(&graph) && EqualRect(&dirty,&graph));
+    const auto list=pixelBounds(listBounds());
+    const bool listOnly=ui_.hasList() && EqualRect(&dirty,&list);
+    const bool clear=(panel_==Panel::none || floating_.window) && (!showTip_ || floating_.cursorInside) &&
+                     notice_.empty() && adding_.empty();
+    bool partial=clear && (listOnly || ((tick || spectrum) && !drag_.active() &&
+                 pressed_.control==Control::none && focus_.control==Control::none));
     if (!g_.begin(window_,scale_,partial)) return;
-    if (partial) drawTick(tick,spectrum);
-    else compose();
+    if (partial && !listOnly) drawTick(tick,spectrum);
+    else compose(partial);
     g_.end();
 }
 
-void App::compose() {
+void App::compose(bool listOnly) {
     auto& t=palette();
-    drawPlayer();
+    if (listOnly) g_.clip(listBounds());
+    else drawPlayer();
     if (ui_.hasList()) {
         drawList();
         bool drag=hover_.control==Control::splitter || pressed_.control==Control::splitter;
@@ -571,6 +725,7 @@ void App::compose() {
                 hot&&c==Control::close?0xFFFFFF:on?t.accent:t.ink);
     }
     drawFocus();
-    drawPanel();
+    if (!floating_.window) drawPanel();
     drawOverlay();
+    if (listOnly) g_.unclip();
 }

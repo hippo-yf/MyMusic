@@ -41,7 +41,7 @@ public:
     HRESULT setBands(const Bands& db) noexcept;
     HRESULT setVolume(double volume) noexcept;
     State state() const noexcept;
-    spectrum::Levels spectrumAtPlayback(int bands) const noexcept;
+    spectrum::Levels spectrumAtPlayback(int bands,spectrum::Marker* marker=nullptr) const noexcept;
 
 private:
     struct Media;

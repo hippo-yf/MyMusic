@@ -6,14 +6,15 @@
 #include <vector>
 
 namespace spectrum {
-inline constexpr int minimum=4,maximum=32,initial=8;
-struct HeightRange { int low, high, initial; };
-inline constexpr HeightRange mainHeight{16,80,36}, miniHeight{12,38,24};
+inline constexpr int minimum=4,maximum=32,initial=16;
+struct Range { int low, high, initial; };
+inline constexpr Range mainHeight{16,80,50}, miniHeight{12,38,24}, widthPercent{40,100,100};
 inline constexpr std::array choices{4,8,16,24,32};
 enum class Style { prism, fall, classic, mirror, wave, dots };
 inline constexpr std::array styleNames{L"流光溢彩",L"坠落",L"经典",L"镜像",L"声浪",L"点阵"};
 static_assert(styleNames.size()==static_cast<size_t>(Style::dots)+1);
 using Levels=std::array<float,maximum>;
+using Marker=std::array<float,4>;
 
 // Keep enough frequency detail to regroup the already buffered sound
 // immediately, without asking the decoder to seek or restart.
@@ -47,7 +48,7 @@ class Timeline {
 public:
     void clear() {count_=next_=0;}
     void add(std::span<const Slice> samples);
-    Levels at(uint64_t frame,int bands) const;
+    Levels at(uint64_t frame,int bands,Marker* marker=nullptr) const;
 private:
     std::array<Slice,84> slices_{};
     size_t count_{},next_{};

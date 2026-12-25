@@ -175,6 +175,182 @@ public:
         app.playback_.seconds=2.5;
         app.saveSession();
     }
+    void albumPositions(const fs::path& dir,bool restore) {
+        app.statePath_=dir/L"albums.playlist";
+        auto& lib=app.lib_;
+        const Bands spoken{2,-4,6,1,-2};
+        const auto music=presets[4].gains.resample(12);
+        auto settings=[&](double rate,const Bands& gains,int preset) {
+            require(lib.rate==rate && lib.gains==gains && lib.selectedPreset==preset,
+                    "album restores speed, band count, live curve and selected preset together");
+        };
+        if (restore) {
+            app.start({});
+            require(!app.playing() && !app.player_.active() && lib.groups.size()==2,
+                    "restoring multiple positions does not start playback");
+            settings(.5,spoken.resample(3),0);
+            app.changeEqCount(spoken.size());
+            settings(.5,spoken,0);
+            require(lib.currentPreset() && lib.currentPreset()->gains!=lib.gains,
+                    "restoring a draft does not overwrite its named preset");
+        } else {
+            lib.volume=0;
+            lib.rate=.5;
+            lib.userPresets.push_back({L"朗读",Bands{2,-4,1,1,-2}});
+            const Paths songs{dir/L"唱片"/L"01.wav",dir/L"唱片"/L"02.mp3"};
+            lib.create(L"甲").append(songs);
+            lib.create(L"乙").append(songs);
+            app.rebuild();
+        }
+        const int a=lib.groups[0].id,b=lib.groups[1].id;
+        auto press=[&](int id) { app.click({Control::groupPlay,app.rowIndex({id})}); };
+        auto playingAt=[&](int id,int track,double seconds) {
+            require(lib.activeId==id && lib.active()->current==track && app.opening_ &&
+                    std::abs(app.pendingSeek_-seconds)<.002,"album opens the expected song at the saved time");
+            wait([&]{return !app.opening_ && app.playing();},"album decoder ready");
+            require(std::abs(app.player_.state().seconds-seconds)<.4,"album decoder seeks to bookmark");
+            wait([&]{return std::abs(app.player_.state().rate-lib.rate)<.001;},
+                 "Windows graph uses the restored speed");
+        };
+        if (!restore) {
+            app.click({Control::row,app.rowIndex({a,1})});
+            playingAt(a,1,0);
+            app.click({Control::eqUser,0});
+            app.setBands(spoken);
+            settings(.5,spoken,0);
+            press(a);
+            require(!app.playing(),"active header still pauses");
+            app.seek(2.625);
+            app.click({Control::group,app.rowIndex({a})});
+            settings(.5,spoken,0);
+            press(b);
+            settings(1.,Bands{},-1);
+            playingAt(b,0,0);
+            press(b);
+            app.setRate(1.75);
+            app.changeEqCount(12);
+            app.click({Control::eqPreset,4});
+            settings(1.75,music,-1);
+            app.seek(4.25);
+            press(a);
+            playingAt(a,1,2.625);
+            settings(.5,spoken,0);
+            require(!lib.active()->expanded,"resuming keeps the album collapsed");
+            // Leave a playing track after a seek, and switch again before
+            // Windows finishes opening the second decoder.
+            app.seek(3.5);
+            press(b);
+            require(app.opening_ && std::abs(app.pendingSeek_-4.25)<.002,"independent second position");
+            settings(1.75,music,-1);
+            app.setBands({-5,3,1,-6,6,-2,4,-6,7,0,2,3});
+            app.changeEqCount(3);
+            app.setRate(1.37);
+            app.seek(5.125);
+            press(a);
+            const auto position=app.pendingSeek_;
+            require(std::abs(position-3.5)<.25,"use live playback time, not the last UI tick");
+            playingAt(a,1,position);
+            settings(.5,spoken,0);
+            press(a);
+            app.seek(3.5);
+            app.changeEqCount(3);
+            require(app.saveSession(),"save two albums");
+        } else {
+            require(lib.activeId==a && lib.active()->current==1 && std::abs(app.playback_.seconds-3.5)<.002,
+                    "restore last active album paused");
+            press(a);
+            playingAt(a,1,3.5);
+            press(b);
+            playingAt(b,0,5.125);
+            const Bands custom{-5,3,1,-6,6,-2,4,-6,7,0,2,3};
+            settings(1.37,custom.resample(3),-1);
+            app.changeEqCount(12);
+            settings(1.37,custom,-1);
+            app.click({Control::groupMore,app.rowIndex({a})});
+            app.runOption(0);
+            playingAt(a,0,0);
+            settings(.5,spoken,0);
+            app.click({Control::row,app.rowIndex({b,0})});
+            playingAt(b,0,0);
+            settings(1.37,custom,-1);
+        }
+        app.stop();
+    }
+    void albumTags(const fs::path& dir,bool restore) {
+        app.statePath_=dir/L"album-tags.playlist";
+        auto& lib=app.lib_;
+        const auto folder=dir/L"文件夹与专辑标签不同";
+        const auto a=folder/L"01.mp3",b=folder/L"02.mp3",blank=folder/L"03.wav",extra=folder/L"04.mp3";
+        if (restore) {
+            app.start({});
+            const auto& list=lib.groups.at(0);
+            require(!app.pendingTags_,"restore tags without re-reading");
+            require(list.sorting==TrackSort{SortField::album,true} && list.items.at(0).path==extra &&
+                    list.items[1].path==b && list.items[2].path==a && list.items[3].path==blank,
+                    "restore descending order by album name");
+            require(list.items[3].album && !list.items[3].hasAlbum() && list.items[2].hasAlbum() &&
+                    *list.items[2].album==L"Acoustic","restore known missing and present album names");
+            require(lib.singles.items.at(0).hasAlbum() && *lib.singles.items[0].album==L"Acoustic" &&
+                    !lib.singles.items.at(1).album,"only a changed file refreshes its copy among the singles");
+            app.showDetails({Library::singlesId,1});
+            wait([&]{return !app.pendingTags_;},"read one missing tag from the details panel");
+            require(lib.singles.items[1].hasAlbum() && *lib.singles.items[1].album==L"Morning",
+                    "details can fill an old cache without sorting");
+            return;
+        }
+        fs::create_directories(folder);
+        auto tag=[&](const fs::path& path,const wchar_t* name) {
+            if (!fs::exists(path)) fs::copy_file(dir/L"唱片"/L"02.mp3",path);
+            auto file=StorageFile::GetFileFromPathAsync(path.native()).get();
+            auto props=file.Properties().GetMusicPropertiesAsync().get();
+            props.Album(name);
+            props.SavePropertiesAsync().get();
+        };
+        tag(a,L"蓝色时光");
+        tag(b,L"Morning");
+        fs::copy_file(dir/L"唱片"/L"01.wav",blank);
+        auto& list=lib.create(L"我的混合歌单");
+        list.append({a,b,blank});
+        // Simulate an older cache. Only the requested collection should
+        // fetch the missing tag, even for a file also listed as a single.
+        lib.singles.append({a,b});
+        for (auto group:{&list,&lib.singles}) for (auto& t:group->items) {
+            t.updateStamp(fileStamp(t.path));
+            t.cached=true;
+            t.artist=L"已缓存";
+            t.duration=8.125;
+        }
+        app.rebuild();
+        require(!app.pendingTags_,"opening an old library does not rescan cached tracks");
+        auto sort=[&](bool reverse) {
+            app.click({Control::groupSort,app.rowIndex({list.id})});
+            app.click({reverse?Control::sortDesc:Control::sortAsc,static_cast<int>(SortField::album)});
+        };
+        auto done=[&] {return !app.pendingTags_ && app.pendingSorts_.empty() && app.refreshing_.empty();};
+        sort(false);
+        wait(done,"read embedded album tags");
+        require(list.items[0].path==b && list.items[1].path==a && list.items[2].path==blank &&
+                list.items[1].hasAlbum() && *list.items[1].album==L"蓝色时光" &&
+                list.items[0].artist==L"已缓存" && list.items[0].duration==8.125 &&
+                list.items[2].album && !list.items[2].hasAlbum() && !lib.singles.items[0].album,
+                "sort by embedded album, keeping old metadata and missing tags last");
+        sort(true);
+        require(done() && list.items[0].path==a && list.items[2].path==blank,"reverse from cache");
+        tag(extra,L"远方");
+        list.append({extra});
+        app.rebuild();
+        wait(done,"read album from a new import");
+        require(list.items.front().path==extra && list.items.front().hasAlbum() &&
+                *list.items.front().album==L"远方","new tracks join the saved album order");
+        tag(a,L"Acoustic");
+        fs::last_write_time(a,fs::last_write_time(a)+std::chrono::seconds(2));
+        app.refreshGroup(list.id);
+        app.refreshGroup(Library::singlesId);
+        wait(done,"refresh after changing just the album tag");
+        require(list.items[1].path==b && list.items[2].path==a &&
+                list.items[2].hasAlbum() && *list.items[2].album==L"Acoustic" &&
+                list.items.back().path==blank && app.saveSession(),"re-sort after tag change and save");
+    }
     void mixedPicker(const fs::path& dir) {
         app.statePath_=dir/L"picker-state";
         auto& lib=app.lib_;
@@ -228,7 +404,11 @@ public:
                 !copy.active()->folders[0].recursive,"persist multiple folders");
 
         auto refresh=[&] {
-            app.click({Control::groupRefresh,0});
+            app.click({Control::groupMore,0});
+            const auto& options=app.popup_.options;
+            auto refresh=std::find_if(options.begin(),options.end(),[](const auto& o){return o.action==Action::refreshAlbum;});
+            require(refresh!=options.end(),"refresh in album menu");
+            app.runOption(static_cast<int>(refresh-options.begin()));
             require(app.refreshing_.contains(id),"refresh submitted");
             wait([&]{return app.refreshing_.empty() && !app.pendingTags_;},"manual refresh completion");
         };
@@ -292,6 +472,9 @@ public:
 
         const auto groupIndex=app.rowIndex({existing});
         require(groupIndex==2 && app.rows_.front()==Row{Library::singlesId,0},"top-level rows");
+        app.click({Control::groupSort,groupIndex});
+        app.click({Control::sortDesc,static_cast<int>(SortField::bytes)});
+        require(lib.active()->sorting==TrackSort{SortField::bytes,true},"choose size before importing");
         lib.targetId=lib.groups.back().id;
         app.click({Control::groupAdd,groupIndex});
         wait([&]{return !app.picker_.loading;},"collection picker");
@@ -301,6 +484,11 @@ public:
         wait([&]{return app.adding_.empty() && !app.pendingTags_;},"collection mixed import");
         require(lib.groups.size()==3 && lib.find(existing)->size()==5 && lib.find(existing)->folders.size()==2 &&
                 lib.singles.size()==2 && lib.current()->path==original,"collection + keeps all inputs in one collection");
+        const auto& tracks=lib.find(existing)->items;
+        require(app.pendingSorts_.empty() && app.playing() &&
+                std::is_sorted(tracks.begin(),tracks.end(),[](const auto& a,const auto& b){
+                    return a.info.bytes>b.info.bytes;
+                }),"async metadata completes the clicked album's size sort without interrupting playback");
         app.click({Control::group,groupIndex});
         require(!lib.find(existing)->expanded && app.rows_[1]==Row{Library::singlesId,1},"collapse independent of singles");
         app.click({Control::row,0});
@@ -378,6 +566,15 @@ public:
         mouse(WM_LBUTTONUP,point);
         wait([&]{return !app.opening_ && app.playing() && lib.current() && lib.current()->cached;},
              "play loose track by ordinary click");
+        app.toggleSpectrum();
+        require(!lib.session.showSpectrum && app.spectrumRunning_ && app.playingMarkBounds().width()>0,
+                "visible track keeps its own meter when the large graph is hidden");
+        app.syncPlaybackTimers(true);
+        require(!app.spectrumRunning_,"minimizing stops the playlist spectrum");
+        app.syncPlaybackTimers(false);
+        app.setRate(1.25);
+        app.setBands({1,-3,5});
+        require(lib.rate==1.25 && lib.gains==Bands{1,-3,5},"adjust the playing single");
         app.seek(2.);
         wait([&]{return app.player_.state().seconds>=1.95;},"position before dragging");
         auto uninterrupted=[&]{
@@ -385,8 +582,22 @@ public:
                     lib.current() && lib.current()->path==song && lib.current()->cached,
                     "playing track remains open and keeps position and cache");
         };
+        auto graphRate=[&](double expected){
+            // AudioGraph exposes the new speed on the next audio quantum.
+            wait([&]{return std::abs(app.player_.state().rate-expected)<.001;},
+                 "moving switches the actual playback speed");
+        };
+        graphRate(1.25);
         drag({loose,1},at({x}));
+        require(lib.singles.savedPlayback==PlaybackSettings{1.25,Bands{1,-3,5},-1},
+                "moving out of singles retains their settings");
         require(lib.activeId==x && lib.active()->current==1 && lib.singles.size()==1,"drop on header");
+        require(lib.gains==Bands{} && lib.rate==1.,
+                "moving the playing single applies the destination album's settings in place");
+        graphRate(1.);
+        app.setRate(.75);
+        app.setBands({-6,2,4,-1});
+        graphRate(.75);
         uninterrupted();
         drag({x,1},at({x,0}));
         require(lib.active()->current==0,"drag playing song before its neighbour");
@@ -395,17 +606,31 @@ public:
         app.runOption(2);
         require(!lib.find(x)->manualOrder,"menu re-enables automatic sorting");
         uninterrupted();
+        for (bool desc:{true,false}) {
+            app.click({Control::groupSort,app.rowIndex({x})});
+            app.click({desc?Control::sortDesc:Control::sortAsc,static_cast<int>(SortField::chapter)});
+            require(lib.active()->current==(desc?1:0),"current track moves with chapter direction");
+            uninterrupted();
+        }
         lib.find(y)->expanded=false;
         app.rebuild(false);
         drag({x,0},at({y}));
         require(lib.activeId==y && !lib.active()->expanded && lib.find(x)->size()==1,"drop into folded collection");
+        require(!app.spectrumRunning_ && !app.playingMarkBounds().width(),
+                "no FFT refresh when neither graph nor playing row is visible");
+        graphRate(1.);
         uninterrupted();
         auto header=at({y});
         mouse(WM_LBUTTONDOWN,header);
         mouse(WM_LBUTTONUP,header);
         require(lib.active()->expanded,"click on header unfolds");
+        app.reveal(app.rowIndex({y,0}));
+        require(app.spectrumRunning_,"revealing the playing track restarts the four bars");
+        app.toggleSpectrum();
         drag({y,0},{app.ui_.list.cx(),app.ui_.headerY});
         require(lib.activeId==loose && lib.singles.current==0 && !lib.find(y)->size(),"move to outer area");
+        require(lib.gains==Bands{1,-3,5} && lib.rate==1.25,"ungrouped tracks keep a separate speed and EQ");
+        graphRate(1.25);
         uninterrupted();
         drag({loose,0},at({loose,1}));
         require(lib.singles.current==1,"reorder outer tracks");
@@ -424,6 +649,8 @@ public:
         restored.load(app.statePath_);
         require(restored.groups[0].name==L"珍藏" && restored.current() && restored.current()->path==song &&
                 restored.session.playing && restored.session.position>=1.9,"save playback after moves");
+        restored.activate(restored.groups[1].id);
+        require(restored.rate==.75 && restored.gains==Bands{-6,2,4,-1},"settings follow a reordered album");
         for (int i=0;i<14;++i) lib.create(std::to_wstring(i));
         app.rebuild(false);
         mouse(WM_LBUTTONDOWN,at({loose,0}));
@@ -473,6 +700,10 @@ int main() {
         SessionTest(hwnd).run(dir,durations);
         SessionTest(hwnd).resume(dir,false);
         SessionTest(hwnd).resume(dir,true);
+        SessionTest(hwnd).albumPositions(dir,false);
+        SessionTest(hwnd).albumPositions(dir,true);
+        SessionTest(hwnd).albumTags(dir,false);
+        SessionTest(hwnd).albumTags(dir,true);
         SessionTest(hwnd).mixedPicker(dir);
         SessionTest(hwnd).addRoutes(dir);
         SessionTest(hwnd).restoreRoutes(dir);

@@ -198,7 +198,80 @@ static void testList(const fs::path& dir) {
     expect(q.current == -1 && !q.advance(1), "empty playlist");
 }
 
+static void testSortRules(const fs::path& dir) {
+    const auto one=dir/L"Z"/L"A10.flac",two=dir/L"A"/L"a2.wav",three=dir/L"C3.mp3",unknown=dir/L"D.mp3";
+    Playlist list;
+    list.items={{one,L"tag 2",L"Charlie",2.5},{two,L"tag 9",L"alpha",1.3},
+                {three,L"tag 1",L"Beta",2.6},{unknown}};
+    list.items[0].setAlbum(L"Acoustic");
+    list.items[1].setAlbum(L"现场版");
+    list.items[2].setAlbum(L"acoustic");
+    list.items[3].setAlbum(L"");
+    for (int i=0;i<3;++i) {
+        list.items[i].info.bytes=uint64_t(3-i)<<33;
+        list.items[i].modified=uint64_t((i+1)%3+1)<<40;
+    }
+    list.select(1);
+    list.resumeSeconds=.75;
+    list.items[1].lyricSettings=std::make_shared<LyricSettings>(dir/L"other.lrc",-300);
+    auto paths=[&] {
+        Paths result;
+        for (const auto& track:list.items) result.push_back(track.path);
+        return result;
+    };
+    auto checkOrder=[&](SortField field,Paths forward,Paths backward) {
+        for (bool desc:{false,true}) {
+            const auto target=list.items[0].path;
+            const int index=list.sortBy({field,desc},0);
+            expect(paths()==(desc?backward:forward) && list.items[index].path==target,
+                   "sort order, missing data and import cursor");
+            const auto& selected=list.items[list.current];
+            expect(selected.path==two && list.resumeSeconds==.75 && selected.lyricSettings->delay==-300,
+                   "sort preserves current track, resume position and lyrics");
+        }
+    };
+    checkOrder(SortField::filename,{one,two,three,unknown},{unknown,three,two,one});
+    checkOrder(SortField::chapter,{two,three,one,unknown},{one,three,two,unknown});
+    checkOrder(SortField::bytes,{three,two,one,unknown},{one,two,three,unknown});
+    checkOrder(SortField::modified,{three,one,two,unknown},{two,one,three,unknown});
+    checkOrder(SortField::artist,{two,three,one,unknown},{one,three,two,unknown});
+    checkOrder(SortField::album,{one,three,two,unknown},{two,one,three,unknown});
+    checkOrder(SortField::duration,{two,one,three,unknown},{three,one,two,unknown});
+    for (int i=0;i<64;++i) {
+        const auto last=paths();
+        list.sortBy({SortField::random,i%2!=0});
+        expect(!list.sorting.descending,"legacy shuffle direction is ignored");
+        expect(paths()!=last && list.items[list.current].path==two && list.resumeSeconds==.75,
+               "another shuffle never repeats the previous order");
+    }
+    auto previous=paths();
+    previous.push_back(dir/L"01.wav");
+    list.append({previous.back()});
+    expect(paths()==previous,"adding does not reshuffle");
+    list.sortBy({SortField::chapter,true});
+    const auto next=dir/L"99.wav";
+    expect(list.append({next})==0 && list.items.front().path==next && list.items[list.current].path==two,
+           "subsequent imports honor album sort and track selection");
+    Playlist pair;
+    pair.append({one,two});
+    for (int i=0;i<12;++i) {
+        const auto first=pair.items[0].path;
+        pair.sortBy({SortField::random,i%2==0});
+        expect(pair.items[1].path==first,"two-song shuffle changes on every click");
+    }
+    pair.sortBy({SortField::bytes,true});
+    Snapshot scan;
+    scan.files[one]={1,100};
+    scan.files[two]={2,200};
+    pair.reconcile(scan);
+    expect(pair.items.front().path==two,"scan applies file sizes to the selected order");
+    scan.files[one]={3,300};
+    pair.reconcile(scan);
+    expect(pair.items.front().path==one,"size-only change reorders existing files");
+}
+
 static void testFilenameOrder(const fs::path& dir) {
+    testSortRules(dir);
     auto ordered=[](const Paths& input, const Paths& expected) {
         Playlist list;
         list.append(input);

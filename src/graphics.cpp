@@ -1,7 +1,9 @@
 #include "graphics.h"
+#include "lyrics.h"
 #include <wincodec.h>
 #include <winrt/base.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <random>
 
@@ -35,8 +37,12 @@ bool Graphics::begin(HWND window, float scale, bool& partial) {
     auto pixels = SizeU(r.right, r.bottom);
     if (!target_) {
         partial=false;
+        // Leave presentation pacing to the desktop compositor. Waiting for
+        // the next refresh in EndDraw also blocks pointer input on this thread.
+        constexpr auto present=static_cast<D2D1_PRESENT_OPTIONS>(
+            D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS | D2D1_PRESENT_OPTIONS_IMMEDIATELY);
         check_hresult(factory_->CreateHwndRenderTarget(RenderTargetProperties(),
-            HwndRenderTargetProperties(window, pixels, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS), &windowTarget_));
+            HwndRenderTargetProperties(window,pixels,present),&windowTarget_));
         target_ = windowTarget_;
         check_hresult(target_->CreateSolidColorBrush(ColorF(0), &brush_));
     }
@@ -59,6 +65,63 @@ void Graphics::end() {
         target_.Reset();
         windowTarget_.Reset();
     }
+}
+
+Graphics::~Graphics() { releasePanel(); }
+
+void Graphics::releasePanel() {
+    panelBrush_.Reset();
+    panelTarget_.Reset();
+    if (panelDC_) DeleteDC(panelDC_);
+    if (panelBitmap_) DeleteObject(panelBitmap_);
+    panelDC_=nullptr;
+    panelBitmap_=nullptr;
+    panelSize_={};
+}
+
+Graphics::PanelFrame::PanelFrame(Graphics& g,HWND window,float scale,Rect panel)
+    :parent_(g) {
+    RECT r{};
+    GetClientRect(window,&r);
+    auto& target=g.panelTarget_;
+    if (!target || g.panelSize_.cx!=r.right || g.panelSize_.cy!=r.bottom) {
+        g.releasePanel();
+        BITMAPINFO info{};
+        info.bmiHeader={sizeof(BITMAPINFOHEADER),r.right,-r.bottom,1,32,BI_RGB};
+        g.panelDC_=CreateCompatibleDC(nullptr);
+        void* bits{};
+        g.panelBitmap_=CreateDIBSection(g.panelDC_,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+        if (!g.panelDC_ || !g.panelBitmap_ || !SelectObject(g.panelDC_,g.panelBitmap_))
+            winrt::throw_hresult(E_OUTOFMEMORY);
+        const auto props=RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
+        check_hresult(g.factory_->CreateDCRenderTarget(&props,&target));
+        check_hresult(target->BindDC(g.panelDC_,&r));
+        g.panelSize_={r.right,r.bottom};
+        check_hresult(target->CreateSolidColorBrush(ColorF(0),&g.panelBrush_));
+    }
+    target_.Swap(g.target_);
+    brush_.Swap(g.brush_);
+    g.target_=target;
+    g.brush_=g.panelBrush_;
+    target->SetDpi(96*scale,96*scale);
+    target->BeginDraw();
+    target->Clear(ColorF(0u,0.f));
+    target->SetTransform(Matrix3x2F::Translation(-panel.left,-panel.top));
+}
+
+Graphics::PanelFrame::~PanelFrame() {
+    const auto result=parent_.panelTarget_->EndDraw();
+    parent_.target_.Swap(target_);
+    parent_.brush_.Swap(brush_);
+    if (FAILED(result)) parent_.releasePanel();
+}
+
+bool Graphics::presentPanel(HWND window) {
+    if (!panelDC_) return false;
+    POINT origin{};
+    BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+    return UpdateLayeredWindow(window,nullptr,nullptr,&panelSize_,panelDC_,&origin,0,&blend,ULW_ALPHA)!=FALSE;
 }
 
 void Graphics::clip(Rect r) { target_->PushAxisAlignedClip(r.native(), D2D1_ANTIALIAS_MODE_ALIASED); }
@@ -159,31 +222,96 @@ void Graphics::text(std::wstring_view value, Rect r, float size, Color color, in
                       brush(color), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                         size_t highlighted,float progress) {
-    if (value.empty() || r.width()<1) return false;
+Graphics::Ptr<IDWriteTextLayout> Graphics::infoLayout(std::wstring_view value,float width,float size,bool heading) {
     Ptr<IDWriteTextLayout> layout;
-    check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),
-        textFormat(value,size,600,Align::left),100000.f,r.height(),&layout));
-    DWRITE_TEXT_METRICS metrics{};
-    layout->GetMetrics(&metrics);
-    const float overflow=metrics.width-r.width();
-    float x=overflow>0?r.left-overflow*progress:r.cx()-metrics.width*.5f;
-    if (highlighted && highlighted<value.size()) {
-        Ptr<ID2D1SolidColorBrush> active;
-        check_hresult(target_->CreateSolidColorBrush(ColorF(accent),&active));
-        layout->SetDrawingEffect(active.Get(),{0,static_cast<UINT32>(highlighted)});
-        if (overflow>0) {
-            float caret{},top{};
-            DWRITE_HIT_TEST_METRICS hit{};
-            layout->HitTestTextPosition(static_cast<UINT32>(highlighted),FALSE,&caret,&top,&hit);
-            x=r.left-std::clamp(caret-r.width()*.66f,0.f,overflow);
+    const auto format=textFormat(value,size,heading?600:400,Align::left);
+    check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),format,
+                                          width,1e6f,&layout));
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    return layout;
+}
+
+void Graphics::drawInfoLine(IDWriteTextLayout* layout,Rect r,Color color,Color highlight,
+                            UINT32 start,UINT32 count) {
+    if (count) {
+        std::array<DWRITE_HIT_TEST_METRICS,8> boxes{};
+        UINT32 n{};
+        layout->HitTestTextRange(start,count,r.left,r.top,boxes.data(),static_cast<UINT32>(boxes.size()),&n);
+        for (size_t i=0;i<std::min<size_t>(n,boxes.size());++i) {
+            const auto& b=boxes[i];
+            fill({b.left,b.top,b.left+b.width,b.top+b.height},highlight,1,.28f);
         }
     }
-    clip(r);
-    target_->DrawTextLayout({x,r.top},layout.Get(),brush(highlighted==value.size()?accent:base));
-    unclip();
-    return overflow>0;
+    target_->DrawTextLayout({r.left,r.top},layout,brush(color),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void Graphics::trackTags(Rect bounds,std::wstring_view artist,std::wstring_view album,float size,Color color) {
+    // Keep the pair centered and let the longer field use space left by a
+    // short one. Measure only when a tag or the font changes.
+    auto measure=[&](Label& label,std::wstring_view value) {
+        value=value.substr(0,256);
+        if (label.layout && label.fontSize==size && label.value==value) return;
+        label.value=value;
+        label.fontSize=size;
+        check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),
+            textFormat(value,size,400,Align::left),4096,64,&label.layout));
+        DWRITE_TEXT_METRICS metrics{};
+        check_hresult(label.layout->GetMetrics(&metrics));
+        label.width=std::ceil(metrics.width)+1;
+    };
+    measure(artistLabel_,artist);
+    measure(albumLabel_,album);
+    const float iconSize=size+1, lead=iconSize+4, gap=bounds.width()<240?10.f:16.f;
+    const float room=bounds.width()-lead*2-gap;
+    const float left=std::min(artistLabel_.width,std::max(room*.5f,room-albumLabel_.width));
+    const float right=std::min(albumLabel_.width,room-left);
+    float x=bounds.cx()-(left+right+lead*2+gap)*.5f;
+    auto draw=[&](Label& label,Icon id,float width) {
+        icon(id,x+iconSize*.5f,bounds.cy(),iconSize,color);
+        auto& layout=label.layout;
+        if (layout->GetMaxWidth()!=width) check_hresult(layout->SetMaxWidth(width));
+        if (layout->GetMaxHeight()!=bounds.height()) check_hresult(layout->SetMaxHeight(bounds.height()));
+        target_->DrawTextLayout({x+lead,bounds.top},layout.Get(),brush(color),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        x+=lead+width+gap;
+    };
+    draw(artistLabel_,Icon::artist,left);
+    draw(albumLabel_,Icon::album,right);
+}
+
+void Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
+                         const lyrics::Highlight& progress) {
+    if (value.empty() || r.width()<1) return;
+    // Keep the shaped glyphs intact as the playback position moves through a word.
+    if (!lyricLayout_ || value!=lyricValue_ || size!=lyricSize_ || r.height()!=lyricHeight_) {
+        check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),
+            textFormat(value,size,600,Align::left),100000.f,r.height(),lyricLayout_.ReleaseAndGetAddressOf()));
+        lyricValue_=value;
+        lyricSize_=size;
+        lyricHeight_=r.height();
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    check_hresult(lyricLayout_->GetMetrics(&metrics));
+    const auto width=metrics.widthIncludingTrailingWhitespace;
+    auto position=[&](size_t offset) {
+        if (!offset) return 0.f;
+        if (offset>=value.size()) return width;
+        float x{},y{};
+        DWRITE_HIT_TEST_METRICS hit{};
+        check_hresult(lyricLayout_->HitTestTextPosition(static_cast<UINT32>(offset),FALSE,&x,&y,&hit));
+        return x;
+    };
+    const auto fill=std::lerp(position(progress.begin),position(progress.end),progress.fraction);
+    const float x=width>r.width()?r.left-std::clamp(fill-r.width()*.6f,0.f,width-r.width()):r.cx()-width*.5f;
+    const float cut=fill<=0?r.left:fill>=width?r.right:std::clamp(x+fill,r.left,r.right);
+    auto part=[&](float left,float right,Color color) {
+        if (right<=left) return;
+        clip({left,r.top,right,r.bottom});
+        target_->DrawTextLayout({x,r.top},lyricLayout_.Get(),brush(color),D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        unclip();
+    };
+    part(r.left,cut,accent);
+    part(cut,r.right,base);
 }
 
 namespace {
@@ -236,8 +364,10 @@ HICON Graphics::windowIcon(int size,Color background,Color ink) const {
 }
 
 void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
+    Matrix3x2F base;
+    target_->GetTransform(&base);
     const auto s = size / 24;
-    target_->SetTransform(Matrix3x2F::Scale(s, s) * Matrix3x2F::Translation(x - 12*s, y - 12*s));
+    target_->SetTransform(Matrix3x2F::Scale(s, s) * Matrix3x2F::Translation(x - 12*s, y - 12*s) * base);
     auto stroke = [&](std::initializer_list<Point> points, float w = 1.9f) { path(points, c, w); };
     switch (icon) {
     case Icon::wave:
@@ -246,6 +376,10 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
             line({2.f + 5*i, 12-h[i]}, {2.f + 5*i, 12+h[i]}, c, 2.8f);
         }
         break;
+    case Icon::search:
+        target_->DrawEllipse(Ellipse({10.2f,10.2f},7.1f,7.1f),brush(c),2.1f);
+        line({15.4f,15.4f},{21,21},c,2.4f);
+        break;
     case Icon::add:
         line({4,12}, {20,12}, c, 2.2f);
         line({12,4}, {12,20}, c, 2.2f);
@@ -253,12 +387,20 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
     case Icon::folder:
         stroke({{4,20},{2,18},{2,5},{3,4},{9,4},{12,7},{20,7},{22,9},{22,18},{20,20},{4,20}});
         break;
+    case Icon::folderPlus:
+        stroke({{5,20.5f},{3.5f,20.1f},{2.4f,19},{2,17.5f},{2,6.5f},{2.4f,5},{3.5f,3.9f},
+                {5,3.5f},{9,3.5f},{12,6.5f},{19,6.5f},{20.5f,6.9f},{21.6f,8},{22,9.5f},
+                {22,17.5f},{21.6f,19},{20.5f,20.1f},{19,20.5f},{5,20.5f}},2.1f);
+        line({8.5f,13.5f},{15.5f,13.5f},c,2.1f);
+        line({12,10},{12,17},c,2.1f);
+        break;
     case Icon::trash:
-        line({3,6},{21,6},c,1.8f);
-        stroke({{9,6},{9,3},{15,3},{15,6}},1.8f);
-        stroke({{5,6},{6,20},{7.2f,21},{16.8f,21},{18,20},{19,6}},1.8f);
-        line({10,10},{10.25f,17},c,1.7f);
-        line({14,10},{13.75f,17},c,1.7f);
+        stroke({{8,6},{8.8f,3.6f},{9.7f,2.8f},{14.3f,2.8f},{15.2f,3.6f},{16,6}},2.1f);
+        line({3,6},{21,6},c,2.2f);
+        stroke({{5,6},{5.8f,18.5f},{6.3f,20},{7.4f,21},{9,21.3f},{15,21.3f},
+                {16.6f,21},{17.7f,20},{18.2f,18.5f},{19,6}},2.1f);
+        line({9.7f,10},{10,17.2f},c,1.9f);
+        line({14.3f,10},{14,17.2f},c,1.9f);
         break;
     case Icon::more:
         for (auto a : {4.f, 12.f, 20.f}) circle(a, 12, 1.9f, c);
@@ -284,7 +426,7 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
     case Icon::previous:
     case Icon::next:
         if (icon == Icon::previous)
-            target_->SetTransform(Matrix3x2F::Scale(-s, s) * Matrix3x2F::Translation(x+12*s,y-12*s));
+            target_->SetTransform(Matrix3x2F::Scale(-s, s) * Matrix3x2F::Translation(x+12*s,y-12*s) * base);
         path({{4,5},{5,4.5f},{6,4.7f},{16,11},{16.5f,12},{16,13},{6,19.3f},{5,19.5f},{4,19}}, c);
         fill({17,4.5f,20,19.5f}, c, 1);
         break;
@@ -294,7 +436,7 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
         break;
     case Icon::pin:
         target_->SetTransform(Matrix3x2F::Rotation(38,{12,12}) *
-            Matrix3x2F::Scale(s,s) * Matrix3x2F::Translation(x-12*s,y-12*s));
+            Matrix3x2F::Scale(s,s) * Matrix3x2F::Translation(x-12*s,y-12*s) * base);
         stroke({{8,3},{16,3},{16,8},{20,13},{20,14},{4,14},{4,13},{8,8},{8,3}});
         line({6,3},{18,3},c,1.9f);
         line({12,14},{12,22},c,1.9f);
@@ -302,9 +444,9 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
     case Icon::hideList:
     case Icon::showList:
         outline({2,3.5f,22,20.5f},c,3,1.7f);
-        line({15,4},{15,20},c,1.7f);
-        if (icon==Icon::hideList) stroke({{7,8.5f},{10.5f,12},{7,15.5f}});
-        else stroke({{10.5f,8.5f},{7,12},{10.5f,15.5f}});
+        line({9,4},{9,20},c,1.7f);
+        if (icon==Icon::hideList) stroke({{17,8.5f},{13.5f,12},{17,15.5f}});
+        else stroke({{13.5f,8.5f},{17,12},{13.5f,15.5f}});
         break;
     case Icon::mini:
         outline({2,4,22,20},c,2,1.8f);
@@ -328,6 +470,49 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
                 {14,20.8f},{18,19},{20.8f,15},{17,15.5f},{13.6f,14.3f},{10.7f,11.4f},
                 {9.5f,7.5f},{10,3}});
         break;
+    case Icon::letter:
+        stroke({{4,21},{11,3},{13,3},{20,21}},2.4f);
+        line({7,14},{17,14},c,2.4f);
+        break;
+    case Icon::number:
+        for (float offset:{0.f,7.f}) {
+            line({10+offset,3},{7+offset,21},c,2.2f);
+            line({3,8.5f+offset},{21,8.5f+offset},c,2.2f);
+        }
+        break;
+    case Icon::fileSize:
+        fill({2,14,7,21},c,1.3f);
+        fill({9.5f,9,14.5f,21},c,1.3f);
+        fill({17,3,22,21},c,1.3f);
+        break;
+    case Icon::calendar:
+        outline({2.5f,5,21.5f,21},c,3,2);
+        line({3,10},{21,10},c,2);
+        for (float pin:{7.f,17.f}) line({pin,2},{pin,7},c,2);
+        fill({6,13,10,17},c,1);
+        break;
+    case Icon::artist:
+        target_->DrawEllipse(Ellipse({12,7},4.5f,4.5f),brush(c),2);
+        stroke({{3,21},{3.8f,17.5f},{6,15},{9,14},{15,14},{18,15},{20.2f,17.5f},{21,21}},2.1f);
+        break;
+    case Icon::album:
+        target_->DrawEllipse(Ellipse({12,12},9.6f,9.6f),brush(c),2);
+        target_->DrawEllipse(Ellipse({12,12},3.1f,3.1f),brush(c),2);
+        stroke({{5.6f,11},{6.3f,9},{7.6f,7.3f},{9.5f,6.1f}},1.6f);
+        stroke({{18.4f,13},{17.7f,15},{16.4f,16.7f},{14.5f,17.9f}},1.6f);
+        break;
+    case Icon::clock:
+        target_->DrawEllipse(Ellipse({12,12},9.6f,9.6f),brush(c),2);
+        stroke({{12,6},{12,12},{16,14.5f}},2);
+        break;
+    case Icon::ascending:
+    case Icon::descending: {
+        const float tip=icon==Icon::ascending?3.f:21.f;
+        const float tail=icon==Icon::ascending?9.f:15.f;
+        line({12,3},{12,21},c,2.4f);
+        stroke({{6,tail},{12,tip},{18,tail}},2.4f);
+        break;
+    }
     case Icon::refresh:
         stroke({{3.2f,10.3f},{4.7f,7},{7.5f,4.5f},{11,3.5f},{14.8f,3.8f},{17.8f,5.6f},{21,9}});
         stroke({{21,4},{21,9},{16,9}});
@@ -389,7 +574,7 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
         target_->FillEllipse(Ellipse({16.4f,16.2f}, 3.6f, 3), brush(c));
         break;
     }
-    target_->SetTransform(Matrix3x2F::Identity());
+    target_->SetTransform(base);
 }
 
 namespace {
@@ -407,7 +592,7 @@ RGB mix(RGB a, RGB b, float t) {
     return {a.r + t * (b.r - a.r), a.g + t * (b.g - a.g), a.b + t * (b.b - a.b)};
 }
 
-std::vector<Color> landscape(int n) {
+std::vector<Color> landscape(int n,const CoverPalette& palette) {
     std::vector<Color> pixels(n * n);
     std::mt19937 rng(72);
     auto noise = [&] { return float(rng() % 10001) * 0.0002f - 1; };
@@ -423,8 +608,15 @@ std::vector<Color> landscape(int n) {
         {.52f,.58f,.62f,.65f,.68f,.69f,.72f,.75f,.74f,.74f,.74f},
         {.79f,.78f,.76f,.74f,.72f,.695f,.665f,.64f,.615f,.56f,.54f}
     };
-    constexpr RGB ridges[] = {{212,148,182},{173,130,189},{145,112,182},{104,94,172},
-                              {81,76,161},{58,64,149},{39,50,119}};
+    auto rgb=[](Color c) { return RGB{float(c>>16),float((c>>8)&255),float(c&255)}; };
+    const RGB sky=rgb(palette.sky), dusk=rgb(palette.dusk), glow=rgb(palette.horizon), sun=rgb(palette.sun);
+    const RGB distant=rgb(palette.distant), middle=rgb(palette.middle), bank=rgb(palette.nearShore);
+    const RGB dark=rgb(palette.foreground);
+    const RGB ridges[]={distant,mix(distant,middle,.34f),mix(distant,middle,.64f),middle,
+                        mix(middle,bank,.34f),mix(middle,bank,.67f),bank};
+    const RGB haze=mix(middle,dusk,.59f), lake=mix(middle,dusk,.42f), deep=mix(middle,bank,.36f);
+    const RGB halo=mix(glow,sun,.46f), reflection=mix(glow,dusk,.3f), glitter=mix(glow,sun,.76f);
+    const RGB pines=mix(bank,dark,.52f);
     std::vector<float> ripple(n);
     for (auto& v : ripple) v = noise();
     for (int i = 0; i < n; ++i) {
@@ -443,27 +635,27 @@ std::vector<Color> landscape(int n) {
         for (int l = 0; l < n; ++l) {
             float y = float(l) / n, dx = x-sunX, dy = y-sunY;
             float dist = std::sqrt(dx*dx + dy*dy);
-            RGB color = mix({101,103,214}, {252,184,190}, y*2.15f);
-            color = mix(color, {255,209,169}, (y - .23f)*3.5f);
-            color = mix(color, {255,231,179}, .76f*std::exp(-dist*5.5f));
-            if (dist < .076f) color = {255,246,208};
+            RGB color = mix(sky,dusk,y*2.15f);
+            color = mix(color,glow,(y - .23f)*3.5f);
+            color = mix(color,halo,.76f*std::exp(-dist*5.5f));
+            if (dist < .076f) color = sun;
             if (y < horizon) {
                 for (int j = 0; j < 7; ++j) {
                     if (y > top[j])
-                        color = mix(ridges[j], {197,159,213}, .26f*(y-top[j])/.14f);
+                        color = mix(ridges[j],haze,.26f*(y-top[j])/.14f);
                 }
             } else {
                 float depth = (y-horizon)*3;
                 float sunlight = std::exp(-std::abs(dx + .033f*ripple[l])*9);
-                color = mix({159,143,217}, {72,76,171}, depth);
-                color = mix(color, {255,201,179}, (1-depth)*sunlight);
+                color = mix(lake,deep,depth);
+                color = mix(color,reflection,(1-depth)*sunlight);
                 float wave = std::sin(x * (130 + 60*ripple[l]) + 700*ripple[l]);
-                color = mix(color, {255,230,209}, std::max(0.f, wave-.4f) *
+                color = mix(color,glitter,std::max(0.f, wave-.4f) *
                     (sunlight + .12f) * std::max(0.f, ripple[l]+.3f));
             }
-            if (y > trees && x > .69f) color = {26,33,94};
+            if (y > trees && x > .69f) color = pines;
             if (y > shore || y > .79f + .43f*x + .012f*std::sin(31*x) + .012f*noise())
-                color = mix({37,42,111}, {17,22,73}, (y-.78f)*4);
+                color = mix(bank,dark,(y-.78f)*4);
             pixels[l*n+i] = color.pixel(noise() * 4.f);
         }
     }
@@ -472,15 +664,6 @@ std::vector<Color> landscape(int n) {
 }
 
 Graphics::Ptr<ID2D1Bitmap> Graphics::artwork() {
-    if (encoded_.empty()) {
-        if (!fallback_) {
-            constexpr int n = 640;
-            auto pixels = landscape(n);
-            auto props = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-            check_hresult(target_->CreateBitmap(SizeU(n, n), pixels.data(), n * 4, props, &fallback_));
-        }
-        return fallback_;
-    }
     Ptr<IWICImagingFactory> wic;
     Ptr<IWICStream> stream;
     Ptr<IWICBitmapDecoder> decoder;
@@ -518,36 +701,43 @@ void Graphics::changeCover(std::vector<unsigned char> bytes) {
     cover_.Reset();
 }
 
-void Graphics::cover(Rect r) {
-    if (!cover_) {
+void Graphics::cover(Rect r,const CoverPalette& palette) {
+    if (!cover_ && !encoded_.empty()) {
         try { cover_ = artwork(); }
-        catch (const winrt::hresult_error&) {
-            encoded_.clear();
-            cover_ = artwork();
-        }
+        catch (const winrt::hresult_error&) { encoded_.clear(); }
     }
+    // Retain only the current landscape. Theme changes never recolor or
+    // decode an embedded cover, and hidden presets cost no bitmap memory.
+    if (!cover_ && (!fallback_ || fallbackPalette_!=palette)) {
+        constexpr int n=640;
+        auto pixels=landscape(n,palette);
+        auto props=BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE));
+        check_hresult(target_->CreateBitmap(SizeU(n,n),pixels.data(),n*4,props,&fallback_));
+        fallbackPalette_=palette;
+    }
+    const auto bitmap=cover_?cover_.Get():fallback_.Get();
     Rect shadow = r;
     // The spectrum repaints independently, eight units below the cover.
     // Keep the shadow inside the gap to avoid flashing along its top edge.
     shadow.top += 4;
     shadow.bottom += 4;
     for (int j = 0; j < 10; ++j)
-        fill(shadow.inset(6.f-j), 0x373270, 16 + float(j)/2, (10-j)*.004f);
+        fill(shadow.inset(6.f-j),palette.foreground,16 + float(j)/2,(10-j)*.004f);
     Ptr<ID2D1RoundedRectangleGeometry> mask;
     check_hresult(factory_->CreateRoundedRectangleGeometry(RoundedRect(r.native(), 16, 16), &mask));
     Ptr<ID2D1Layer> layer;
     check_hresult(target_->CreateLayer(&layer));
     target_->PushLayer(LayerParameters(r.native(), mask.Get()), layer.Get());
-    auto size = cover_->GetSize();
+    auto size = bitmap->GetSize();
     auto edge = std::min(size.width, size.height);
     auto crop = box(size.width/2, size.height/2, edge, edge);
-    target_->DrawBitmap(cover_.Get(), r.native(), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, crop.native());
-    if (encoded_.empty()) {
+    target_->DrawBitmap(bitmap,r.native(),1,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,crop.native());
+    if (!cover_) {
         for (auto p : {Point{.21f,.24f}, Point{.275f,.204f}, Point{.32f,.25f}}) {
             float x = r.left + r.width()*p.x, y = r.top + r.height()*p.y;
             float s = r.width() * (p.x > .3f ? .011f : .016f);
             path({{x-s,y-s*.4f},{x-s*.4f,y-s*.35f},{x,y},{x+s*.4f,y-s*.43f},{x+s,y-s*.6f}},
-                 0x4C448D, s*.31f);
+                 palette.nearShore,s*.31f);
         }
     }
     target_->PopLayer();

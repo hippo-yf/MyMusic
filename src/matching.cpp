@@ -102,7 +102,10 @@ void App::finishOpen() {
     applyVolume();
     setBands(lib_.gains);
     playback_=player_.state();
-    if (playback_.duration>0) item->duration=playback_.duration;
+    if (playback_.duration>0 && playback_.duration!=item->duration) {
+        item->duration=playback_.duration;
+        if (lib_.active()->sorting.field==SortField::duration) queueMetadataSort(*lib_.active());
+    }
     if (pendingSeek_>0) seek(pendingSeek_);
     if (playOnOpen_) {
         auto hr=player_.play(true);
@@ -139,6 +142,8 @@ void App::levelReady() {
             if (!track.modified && result->stamp.modified) {
                 track.modified=result->stamp.modified;
                 track.info.bytes=result->stamp.bytes;
+                if (list.sorting.field==SortField::bytes || list.sorting.field==SortField::modified)
+                    queueMetadataSort(list);
             }
         }
     };

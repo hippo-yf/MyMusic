@@ -8,10 +8,41 @@ namespace fs=std::filesystem;
 using Text=std::wstring_view;
 using namespace detail;
 
-size_t Line::highlighted(int64_t time) const {
-    if (words.empty()) return text.size();
-    auto it=std::upper_bound(words.begin(),words.end(),time,[](auto t,const Word& w){return t<w.ms;});
-    return it==words.begin()?0:std::prev(it)->end;
+Highlight Line::highlight(int64_t time,int64_t next) const {
+    if (time<ms || time>=until || text.empty()) return {};
+    auto start=ms,stop=std::min(next,until);
+    size_t first=0,last=originalLength?originalLength:text.size();
+    if (!words.empty()) {
+        auto it=std::upper_bound(words.begin(),words.end(),time,[](auto t,const Word& w){return t<w.ms;});
+        if (it==words.begin()) return {};
+        const auto& word=*--it;
+        start=word.ms;
+        last=word.end;
+        if (it!=words.begin()) first=std::prev(it)->end;
+        stop=std::min(stop,word.until);
+        if (std::next(it)!=words.end()) stop=std::min(stop,std::next(it)->ms);
+        // Respect the next line for short transitions. Avoid drawing one
+        // unbounded final syllable across an entire instrumental break.
+        else if (word.until==INT64_MAX && until==INT64_MAX) {
+            const auto estimate=std::max<int64_t>(600,400*int64_t(last-first));
+            if (stop>start+2*estimate) stop=start+estimate;
+        }
+    } else if (stop==INT64_MAX) stop=start+6000;
+    const float fraction=time>=stop?1.f:float(time-start)/float(stop-start);
+    return {first,last,fraction};
+}
+
+void Line::shift(int64_t delta) {
+    ms+=delta;
+    if (until!=INT64_MAX) until+=delta;
+    for (auto& w:words) {
+        w.ms+=delta;
+        if (w.until!=INT64_MAX) w.until+=delta;
+    }
+}
+
+bool Sheet::hasWordTiming() const {
+    return std::any_of(lines.begin(),lines.end(),[](const Line& line){return !line.words.empty();});
 }
 
 int Sheet::current(int64_t time) const {
@@ -22,7 +53,7 @@ int Sheet::current(int64_t time) const {
 
 bool supported(const fs::path& file) {
     auto ext=file.extension().wstring();
-    for (auto suffix:{L".lrc",L".elrc",L".srt",L".txt"})
+    for (auto suffix:{L".lrc",L".elrc",L".yrc",L".srt",L".txt"})
         if (!_wcsicmp(ext.c_str(),suffix)) return true;
     return false;
 }
@@ -89,7 +120,9 @@ int64_t timestamp(Text s) {
     if (b<0 || b>=60) return -1;
     int64_t seconds=a*60LL+b;
     if (take(s,L':')) {
+        const auto digits=s.size();
         auto c=number(s);
+        if (c>=0 && digits==3 && s.empty()) return seconds*1000+c;
         if (c<0 || c>=60) return -1;
         seconds=seconds*60+c;
     }
@@ -103,22 +136,75 @@ int64_t timestamp(Text s) {
     }
     return s.empty()?seconds*1000+fraction:-1;
 }
+int64_t wordStamp(Text& raw) {
+    if (raw.empty() || (raw.front()!=L'<' && raw.front()!=L'[')) return -1;
+    auto close=raw.substr(0,32).find(raw.front()==L'<'?L'>':L']');
+    if (close==Text::npos) return -1;
+    auto t=timestamp(trim(raw.substr(1,close-1)));
+    if (t>=0) raw.remove_prefix(close+1);
+    return t;
+}
+
 void enhanced(Line& line,Text raw) {
-    int64_t start=line.ms;
+    auto start=line.ms;
+    size_t first=0;
+    bool tagged=false;
     while (!raw.empty()) {
-        const auto i=raw.find(L'<');
-        line.text+=raw.substr(0,i);
-        if (i==Text::npos) break;
-        raw.remove_prefix(i+1);
-        const auto end=raw.substr(0,24).find(L'>');
-        auto t=end==Text::npos?-1:timestamp(raw.substr(0,end));
-        if (t<0) {line.text+=L'<';continue;}
-        if (line.words.empty()? !line.text.empty():line.words.back().end<line.text.size())
-            line.words.push_back({start,line.text.size()});
-        start=std::max(start,t);
-        raw.remove_prefix(end+1);
+        auto t=wordStamp(raw);
+        if (t<0) {
+            line.text+=raw.front();
+            raw.remove_prefix(1);
+            continue;
+        }
+        tagged=true;
+        t=std::max(t,start);
+        if (line.text.size()>first) {
+            line.words.push_back({start,line.text.size(),t});
+            first=line.text.size();
+        }
+        start=t;
     }
-    if (start!=line.ms || !line.words.empty()) line.words.push_back({start,line.text.size()});
+    // A closing time after the last glyph ends the word, not a new empty word.
+    if (tagged && line.text.size()>first && (first || start!=line.ms))
+        line.words.push_back({start,line.text.size()});
+}
+
+// Plain millisecond lyrics: [line start,duration] followed by timed tokens.
+// Parentheses carry absolute starts, angle brackets carry offsets from the line.
+bool millisecondLine(Text row,Line& line) {
+    if (!take(row,L'[')) return false;
+    int ms=number(row);
+    if (ms<0 || !take(row,L',')) return false;
+    int length=number(row);
+    if (length<=0 || !take(row,L']')) return false;
+    line.ms=ms;
+    line.until=line.ms+length;
+    row=trim(row);
+    if (row.empty() || (row.front()!=L'(' && row.front()!=L'<')) return false;
+    const wchar_t open=row.front(),close=open==L'('?L')':L'>';
+    while (take(row,open)) {
+        int pos=number(row);
+        if (pos<0 || !take(row,L',')) return false;
+        int span=number(row);
+        if (span<0 || (take(row,L',') && number(row)<0) || !take(row,close)) return false;
+        auto start=pos+(open==L'<'?line.ms:0);
+        if (start<line.ms || start>line.until || (!line.words.empty() && start<line.words.back().ms)) return false;
+        auto p=row.find(open);
+        // Parentheses in the actual text are not token boundaries.
+        while (p!=Text::npos) {
+            auto candidate=row.substr(p+1);
+            if (number(candidate)>=0 && candidate.starts_with(L',')) break;
+            p=row.find(open,p+1);
+        }
+        auto token=row.substr(0,p);
+        if (!token.empty()) {
+            line.text+=token;
+            line.words.push_back({start,line.text.size(),start+span});
+        }
+        if (p==row.npos) break;
+        row.remove_prefix(p);
+    }
+    return !line.words.empty();
 }
 bool subtitle(Text s,int64_t& start,int64_t& end) {
     auto arrow=s.find(L"-->");
@@ -150,10 +236,10 @@ void detail::normalize(Sheet& sheet) {
         auto& line=lines[i];
         if (out && lines[out-1].ms==line.ms) {
             auto& last=lines[out-1];
-            if (last.text.empty()) last=std::move(line);
-            else if (!line.text.empty() && last.text!=line.text && last.text.size()+line.text.size()+5<=maxLine) {
+            if (last.text.empty() || (last.words.empty() && !line.words.empty())) std::swap(last,line);
+            if (!line.text.empty() && last.text!=line.text && last.text.size()+line.text.size()+5<=maxLine) {
+                if (!last.originalLength) last.originalLength=last.text.size();
                 last.text+=L"  /  "+line.text;
-                last.words.clear();
             }
         } else {
             if (out!=i) lines[out]=std::move(line);
@@ -195,6 +281,11 @@ Sheet parse(Text text) {
             line.text+=row;
             continue;
         }
+        Line precise;
+        if (millisecondLine(row,precise)) {
+            timed.lines.push_back(std::move(precise));
+            continue;
+        }
         std::vector<int64_t> stamps;
         bool metadata=false;
         while (row.starts_with(L'[')) {
@@ -214,6 +305,11 @@ Sheet parse(Text text) {
             else break;
             row=trim(row.substr(close+1));
         }
+        if (stamps.empty() && row.starts_with(L'<')) {
+            auto head=row;
+            auto ms=wordStamp(head);
+            if (ms>=0) stamps.push_back(ms);
+        }
         if (stamps.empty()) {
             if (!metadata && timed.lines.empty()) plain.lines.push_back({0,std::wstring(row)});
             continue;
@@ -222,18 +318,10 @@ Sheet parse(Text text) {
         budget-=row.size()*stamps.size();
         Line line{stamps.front()};
         enhanced(line,row);
-        for (auto ms:stamps) {
-            auto& copy=timed.lines.emplace_back(line);
-            copy.ms=ms;
-            for (auto& w:copy.words) w.ms+=ms-line.ms;
-        }
+        for (auto ms:stamps) timed.lines.emplace_back(line).shift(ms-line.ms);
     }
     if (timed.lines.empty()) return plain;
-    for (auto& line:timed.lines) {
-        line.ms-=offset;
-        if (line.until!=INT64_MAX) line.until-=offset;
-        for (auto& w:line.words) w.ms-=offset;
-    }
+    if (offset) for (auto& line:timed.lines) line.shift(-offset);
     normalize(timed);
     return timed;
 }
@@ -244,13 +332,17 @@ Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop) {
         auto sheet=readFile(manual);
         if (!sheet.lines.empty()) return sheet;
     }
-    Sheet plain;
-    for (auto ext:{L".lrc",L".elrc",L".srt",L".txt"}) {
+    Sheet plain,timed;
+    for (Text ext:{L".lrc",L".elrc",L".yrc",L".srt",L".txt"}) {
+        if (!timed.lines.empty() && ext==L".srt") break;
         if (stop.stop_requested()) return {};
         auto sheet=readFile(fs::path(audio).replace_extension(ext));
-        if (sheet.timed) return sheet;
-        if (plain.lines.empty()) plain=std::move(sheet);
+        if (sheet.hasWordTiming()) return sheet;
+        if (sheet.timed) {
+            if (timed.lines.empty()) timed=std::move(sheet);
+        } else if (plain.lines.empty()) plain=std::move(sheet);
     }
+    if (timed.timed) return timed;
     if (stop.stop_requested()) return {};
     auto tagged=embedded(audio,stop);
     if (tagged.timed || plain.lines.empty()) return tagged;

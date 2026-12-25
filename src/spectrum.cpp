@@ -99,8 +99,9 @@ void Timeline::add(std::span<const Slice> samples) {
     }
 }
 
-Levels Timeline::at(uint64_t frame,int bands) const {
+Levels Timeline::at(uint64_t frame,int bands,Marker* marker) const {
     Levels levels{};
+    if (marker) *marker={};
     if (bands<minimum || bands>maximum) return levels;
     const Slice* later=nullptr;
     for (size_t i=0;i<count_;++i) {
@@ -109,12 +110,18 @@ Levels Timeline::at(uint64_t frame,int bands) const {
         const auto blend=later?static_cast<float>(frame-s.frame)/(later->frame-s.frame):0.f;
         for (size_t j=0;j<s.power.size();++j) {
             float power=later?std::lerp(s.power[j],later->power[j],blend):s.power[j];
-            if (std::isfinite(power)) levels[j*bands/s.power.size()]+=power;
+            if (!std::isfinite(power)) continue;
+            levels[j*bands/s.power.size()]+=power;
+            // Group the same FFT snapshot before converting to dB. The
+            // four playlist bars are independent of the main band count.
+            if (marker) (*marker)[j*marker->size()/s.power.size()]+=power;
         }
-        for (int j=0;j<bands;++j) {
-            const float db=10*std::log10(std::max(levels[j],1.e-8f));
-            levels[j]=std::clamp((db+72)/66,0.f,1.f);
-        }
+        auto normalize=[](float power) {
+            const float db=10*std::log10(std::max(power,1.e-8f));
+            return std::clamp((db+72)/66,0.f,1.f);
+        };
+        for (int j=0;j<bands;++j) levels[j]=normalize(levels[j]);
+        if (marker) for (auto& value:*marker) value=normalize(value);
         break;
     }
     return levels;

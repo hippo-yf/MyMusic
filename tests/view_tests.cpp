@@ -2,8 +2,10 @@
 #include "wave.h"
 #include <wincodec.h>
 #include <winrt/base.h>
+#include <algorithm>
 #include <iostream>
 #include <fstream>
+#include <format>
 #include <cmath>
 
 using winrt::check_hresult;
@@ -22,7 +24,7 @@ class ViewTest {
         app.panel_=panel;
         app.ui_.arrange(static_cast<float>(w),static_cast<float>(h),static_cast<int>(app.rows_.size()),
                         app.mini_,panel,app.lib_.session,app.lib_.gains.size(),static_cast<int>(app.lib_.userPresets.size()),
-                        app.lyricRows());
+                        app.lyricRows(),app.searchEdit_!=nullptr);
         if (panel>=Panel::commands) app.positionPopup();
         auto& g=app.g_;
         g.brush_.Reset();
@@ -52,12 +54,56 @@ class ViewTest {
         return bitmap;
     }
 
+    void checkThemedCovers(ComPtr<IWICBitmap> bitmap) {
+        auto& g=app.g_;
+        const auto original=app.lib_.theme;
+        const auto art=app.ui_.art;
+        // Switch on the same render target, including when returning from
+        // an embedded picture. Each preset keeps the sun in the same place.
+        auto draw=[&](int theme) {
+            app.lib_.theme=theme;
+            g.target_->BeginDraw();
+            app.compose();
+            check_hresult(g.target_->EndDraw());
+            WICRect area{int(art.left+.655f*art.width()),int(art.top+.356f*art.height()),1,1};
+            Color pixel{};
+            check_hresult(bitmap->CopyPixels(&area,4,4,reinterpret_cast<BYTE*>(&pixel)));
+            return pixel&0xffffff;
+        };
+        std::set<Color> colors;
+        for (int i=0;i<static_cast<int>(std::size(themes));++i) {
+            const auto sample=draw(i);
+            const auto expected=themes[i].landscape.sun;
+            for (auto shift:{0,8,16})
+                require(std::abs(int((sample>>shift)&255)-int((expected>>shift)&255))<=5,
+                        "theme-colored sun at the original position");
+            require(colors.insert(sample).second,"every theme has a distinct cover preset");
+            auto cached=g.fallback_;
+            require(draw(i)==sample && cached.Get()==g.fallback_.Get(),"reuse the current landscape");
+        }
+        std::ifstream artwork("empty.png",std::ios::binary);
+        g.changeCover(ImageBytes(std::istreambuf_iterator<char>(artwork),{}));
+        const auto pixel=draw(0);
+        auto picture=g.cover_;
+        require(picture && draw(3)==pixel && g.cover_.Get()==picture.Get(),"theme preserves the embedded artwork");
+        g.changeCover({});
+        draw(3);
+        require(!g.cover_ && g.fallbackPalette_==themes[3].landscape,"return to the current theme after a real picture");
+        draw(original);
+    }
+
     void checkWindowIcons() {
         for (int slot:{ICON_SMALL,ICON_BIG}) {
             const auto hwnd=app.window_;
             const auto icon=reinterpret_cast<HICON>(SendMessageW(hwnd,WM_GETICON,slot,0));
             ICONINFO data{};
             require(icon && icon==app.icons_[slot] && GetIconInfo(icon,&data),"window uses the generated theme icon");
+            const auto field=slot==ICON_SMALL?GCLP_HICONSM:GCLP_HICON;
+            require(GetClassLongPtrW(hwnd,field)==reinterpret_cast<ULONG_PTR>(icon),
+                    "taskbar fallback uses the same themed icon as the window");
+            if (slot==ICON_SMALL)
+                require(SendMessageW(hwnd,WM_GETICON,ICON_SMALL2,0)==reinterpret_cast<LRESULT>(icon),
+                        "alternate small icon query matches theme");
             BITMAP image{};
             GetObjectW(data.hbmColor,sizeof(image),&image);
             const int side=GetSystemMetricsForDpi(slot==ICON_SMALL?SM_CXSMICON:SM_CXICON,GetDpiForWindow(hwnd));
@@ -92,6 +138,83 @@ class ViewTest {
         const auto outside=pixel(static_cast<int>(area.left)-2);
         require(pixel(static_cast<int>(area.left)+2)==outside &&
                 pixel(static_cast<int>(area.right)-3)==outside,"spectrum blends into player background");
+    }
+
+    void checkLyricFill(ComPtr<IWICBitmap> bitmap) {
+        const auto area=app.ui_[Control::lyric];
+        const int height=int(area.height()/(app.ui_.singleLyric?1:3));
+        const WICRect row{int(area.left),int(area.cy()-height*.5f),int(area.width()),height};
+        std::vector<DWORD> pixels(row.Width*row.Height);
+        const auto accent=app.palette().accent;
+        const auto before=app.playback_;
+        auto count=[&](int ms) {
+            app.playback_.seconds=(ms+app.lyricDelay_)/1000.;
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            app.drawTick(true,false);
+            check_hresult(g.target_->EndDraw());
+            check_hresult(bitmap->CopyPixels(&row,4*row.Width,UINT(4*pixels.size()),reinterpret_cast<BYTE*>(pixels.data())));
+            return std::count_if(pixels.begin(),pixels.end(),[&](DWORD pixel) {
+                return (pixel&0xffffff)==accent;
+            });
+        };
+        const auto start=count(45000),middle=count(48000),end=count(50900);
+        require(start==0 && middle>start && end>middle,"line-synced lyrics progressively fill");
+        const auto first=count(51120),more=count(51200),later=count(52800);
+        require(first>0 && more>first && later>more,"progress within a glyph and across word timestamps");
+        require(count(51120)==first && count(51000)==0,"seek backwards removes stale highlighting");
+        require(!app.lyricsChanged(),"unchanged playback clock needs no lyric repaint");
+        app.playback_.duration=57.+app.lyricDelay_/1000.;
+        require(app.lyricHighlight(2,56000).fraction==.5f,"last line ends with a short track");
+        auto sample=std::move(app.lyrics_);
+        app.lyrics_=lyrics::parse(L"[00:10]<00:10>"+std::wstring(56,L'全')+L"<00:19>");
+        const auto left=count(11000),center=count(15000),right=count(19500);
+        require(left>0 && left<center && center<right && count(11000)==left,
+                "long lyric follows the highlighted position in both directions");
+        app.lyrics_=std::move(sample);
+        app.playback_=before;
+    }
+
+    void checkListRepaint(const ComPtr<IWICBitmap>& bitmap) {
+        auto& g=app.g_;
+        const auto before=app.playback_.playing;
+        app.playback_.playing=false;
+        UINT width{},height{};
+        check_hresult(bitmap->GetSize(&width,&height));
+        auto draw=[&](bool listOnly) {
+            g.target_->BeginDraw();
+            app.compose(listOnly);
+            check_hresult(g.target_->EndDraw());
+            std::vector<BYTE> pixels(width*height*4);
+            check_hresult(bitmap->CopyPixels(nullptr,width*4,static_cast<UINT>(pixels.size()),pixels.data()));
+            return pixels;
+        };
+        draw(false);
+        for (int i:{2,7,0,7,2,1}) {
+            auto r=app.ui_.row(i,0);
+            app.mouseMove({r.left+90,r.top+2});
+            // Four expanded tracks between the two albums don't take top-level slots.
+            require(app.drag_.target.slot.group==0 && app.drag_.target.slot.index==(i==7?3:i),
+                    "top-level drop position after reversing direction");
+            const auto partial=draw(true);
+            require(partial==draw(false),"dragging a track only repaints the playlist");
+        }
+        const auto list=app.ui_.list;
+        app.ui_.list.bottom-=160;
+        app.mouseMove({list.cx(),app.ui_.list.bottom-2});
+        app.drag_.lastScroll-=std::chrono::milliseconds(15);
+        app.scrollDrag();
+        const float first=app.scroll_;
+        require(first>0 && first<45,"elapsed time controls edge scrolling and limits jumps");
+        app.mouseMove({list.cx(),list.cy()});
+        app.scrollDrag();
+        require(app.scroll_==first && !app.drag_.scrollSpeed,"stop scrolling away from edges");
+        app.mouseMove({list.cx(),list.top+2});
+        app.drag_.lastScroll-=std::chrono::milliseconds(100);
+        app.scrollDrag();
+        require(app.scroll_==0 && !app.drag_.scrollSpeed,"stop edge scrolling at the top");
+        app.ui_.list=list;
+        app.playback_.playing=before;
     }
 
     void checkClockRepaint(ComPtr<IWICBitmap> bitmap) {
@@ -133,6 +256,43 @@ class ViewTest {
         app.playback_=before;
     }
 
+    void checkPlayingMark(ComPtr<IWICBitmap> bitmap) {
+        const auto mark=app.playingMarkBounds();
+        require(mark.width()==20 && mark.height()==22,"visible playing indicator");
+        const WICRect area{int(mark.left),int(mark.top),20,22};
+        auto draw=[&](bool partial) {
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            if (partial) app.drawTick(false,true);
+            else app.compose();
+            check_hresult(g.target_->EndDraw());
+            std::array<DWORD,20*22> pixels{};
+            check_hresult(bitmap->CopyPixels(&area,80,sizeof(pixels),reinterpret_cast<BYTE*>(pixels.data())));
+            return pixels;
+        };
+        const auto saved=app.playingBars_;
+        app.playingBars_={1.f,.3f,.7f,.5f};
+        const auto first=draw(true);
+        require(first==draw(false),"spectrum ticks update the playing row independently of the clock");
+        int runs=0;
+        bool previous=false;
+        for (int x=0;x<20;++x) {
+            bool bar=false;
+            for (int y=0;y<11;++y) {
+                const auto colored=[&](int row){return (first[20*row+x]&0xffffff)==app.palette().accent;};
+                require(colored(y)==colored(21-y),"every bar expands symmetrically from the center");
+                bar|=colored(y);
+            }
+            if (bar && !previous) ++runs;
+            previous=bar;
+        }
+        require(runs==4,"four distinct bars");
+        app.playingBars_={};
+        const auto quiet=draw(true);
+        require(quiet!=first && quiet==draw(false),"quiet bars leave no old peaks");
+        app.playingBars_=saved;
+    }
+
     void spectrumPreview() {
         // Generate a chord and overtones for screenshots through the real
         // analyzer. The test does not need a running audio device.
@@ -146,7 +306,49 @@ class ViewTest {
         spectrum::Timeline timeline;
         timeline.add(analyzer.push(audio,true));
         app.spectrum_={};
-        app.spectrum_.update(timeline.at(3400,app.lib_.session.spectrumBands),.12f);
+        app.spectrum_.update(timeline.at(3400,app.lib_.session.spectrumBands,&app.playingBars_),.12f);
+    }
+
+    void wheel(Rect target,int ticks,int keys=0) {
+        POINT p{std::lround(target.cx()*app.scale_),std::lround(target.cy()*app.scale_)};
+        ClientToScreen(app.window_,&p);
+        app.handle(WM_MOUSEWHEEL,MAKEWPARAM(keys,ticks),MAKELPARAM(p.x,p.y));
+    }
+
+    void volumeWheel() {
+        using enum Control;
+        auto& ui=app.ui_;
+        auto& lib=app.lib_;
+        const double before=lib.volume,rate=lib.rate;
+        const int bands=lib.session.spectrumBands;
+        app.setVolume(.50);
+        for (const auto r:{ui.art,ui[visualizer],ui[speed],ui[seek],ui[equalizer]}) {
+            wheel(r,WHEEL_DELTA);
+            require(lib.volume==.51 && lib.rate==rate && lib.session.spectrumBands==bands,
+                    "left pane always changes volume by one percent");
+            wheel(r,-WHEEL_DELTA);
+        }
+        wheel(ui.list,-3*WHEEL_DELTA);
+        require(lib.volume==.50,"scrolling the list leaves volume alone");
+        wheel(ui.art,30);
+        wheel(ui.art,30);
+        require(lib.volume==.50,"fractional wheel ticks wait for a full step");
+        wheel(ui.art,60);
+        wheel(ui.art,-3*WHEEL_DELTA);
+        require(lib.volume==.48 && app.showWheelVolume_,"accumulated precision wheel and multiple notches");
+        wheel(ui.art,100*WHEEL_DELTA);
+        require(lib.volume==1,"wheel respects maximum volume");
+        wheel(ui.art,-110*WHEEL_DELTA);
+        require(!lib.volume,"wheel respects mute");
+        wheel(ui[speed],WHEEL_DELTA,MK_SHIFT);
+        require(lib.rate==rate+.01 && !lib.volume,"modified wheel retains speed adjustment");
+        wheel(ui[visualizer],WHEEL_DELTA,MK_SHIFT);
+        require(lib.session.spectrumBands==bands+1 && !lib.volume,"shift wheel adjusts spectrum only");
+        app.setSpectrum(bands);
+        app.setRate(rate);
+        app.setVolume(before);
+        app.handle(WM_TIMER,App::volumeTimer,0);
+        require(!app.showWheelVolume_,"temporary volume hint expires");
     }
 
     void spectrumWindowControls() {
@@ -167,9 +369,14 @@ class ViewTest {
             return rc;
         };
         const auto original=ui[spectrumToggle];
+        volumeWheel();
         const float art=ui.art.height();
-        require((original.cx()+ui[lyricToggle].cx())/2==ui[seek].cx() && original.right<ui[lyricToggle].left &&
-                original.top>=ui[seek].bottom && original.bottom<ui[play].top,"switches centered below the progress bar");
+        require((original.cx()+ui[equalizer].cx())/2==ui[seek].cx() && ui[lyricToggle].cx()==ui[seek].cx() &&
+                original.right<ui[lyricToggle].left && ui[lyricToggle].right<ui[equalizer].left &&
+                original.top>=ui[seek].bottom && original.bottom<ui[play].top,"three controls centered below the progress bar");
+        tap(ui[equalizer]);
+        require(app.panel_==Panel::eq && ui.sliders.size()==Bands::initial,"open equalizer on the right");
+        tap(ui.panelClose);
         tap(ui[lyricToggle]);
         require(!s.showLyrics && s.showSpectrum && ui[lyricToggle].width()>0,"toggle lyrics even without a track");
         tap(ui[lyricToggle]);
@@ -180,6 +387,23 @@ class ViewTest {
         tap(original);
         tap(ui[visualizer]);
         require(app.panel_==Panel::spectrum && s.showSpectrum,"chart opens settings without hiding");
+        auto adjustWidth=[&](bool mini) {
+            const auto bar=ui.spectrumWidthBar;
+            const auto original=ui.spectrumPlot(s.spectrumBands,mini);
+            const auto buttons=ui[visualizer];
+            mouse(WM_LBUTTONDOWN,bar.left,bar.cy());
+            auto plot=ui.spectrumPlot(s.spectrumBands,mini);
+            require((mini?s.miniSpectrumWidth:s.spectrumWidth)==40 &&
+                    (mini?s.spectrumWidth:s.miniSpectrumWidth)==100 &&
+                    std::abs(plot.width()-.4f*original.width())<.01f && plot.height()==original.height() &&
+                    std::abs(plot.cx()-original.cx())<.01f && buttons.width()==ui[visualizer].width(),
+                    "width control scales the plot about its center and preserves the hit area");
+            mouse(WM_MOUSEMOVE,bar.cx(),bar.cy());
+            require(std::abs(ui.plotScale-.7f)<.02f,"drag changes spectrum width continuously");
+            mouse(WM_LBUTTONUP,bar.right,bar.cy());
+            require(ui.spectrumPlot(s.spectrumBands,mini).width()==original.width(),"full width restored");
+        };
+        adjustWidth(false);
         const auto bar=ui.spectrumHeightBar;
         mouse(WM_LBUTTONDOWN,bar.left,bar.cy());
         require(s.spectrumHeight==spectrum::mainHeight.low && ui[visualizer].height()==s.spectrumHeight+8,
@@ -190,8 +414,8 @@ class ViewTest {
                 ui[visualizer].height()==s.spectrumHeight+8,"height updates without moving slider");
         require(ui[visualizer].cy()==low[visualizer].cy() && ui.art.height()<low.art.height() &&
                 ui.title.height()<low.title.height() && ui[play].width()<low[play].width() &&
-                ui[play].cy()==low[play].cy() && ui[seek].cy()-ui.title.cy()<low[seek].cy()-low.title.cy(),
-                "spectrum grows equally into the cover and track controls");
+                ui[play].cy()>low[play].cy() && ui[seek].cy()-ui.title.cy()<low[seek].cy()-low.title.cy(),
+                "spectrum uses the bottom margin before compressing the track controls");
         tap(ui[spectrumToggle]);
         require(!s.showSpectrum && app.panel_==Panel::none,"switch closes spectrum and open settings");
         tap(original);
@@ -221,6 +445,7 @@ class ViewTest {
             span=plot.width();
             step=span/n;
         }
+        adjustWidth(true);
         const auto miniBar=ui.spectrumHeightBar;
         mouse(WM_LBUTTONDOWN,miniBar.left,miniBar.cy());
         mouse(WM_LBUTTONUP,miniBar.left,miniBar.cy());
@@ -237,8 +462,187 @@ class ViewTest {
         require(s.showLyrics && sameWindow(),"restore lyrics in mini");
         app.setSpectrum(spectrum::initial);
         app.setSpectrumHeight(spectrum::miniHeight.initial);
-        app.toggleMini();
+        tap(ui[equalizer]);
+        require(!app.isMini() && app.panel_==Panel::eq && ui.panel.height()>300,
+                "mini equalizer button opens the full editor");
+        tap(ui.panelClose);
         app.setSpectrumHeight(spectrum::mainHeight.initial);
+        app.mouseMove({-1,-1});
+    }
+
+    void floatingPanels() {
+        using enum Control;
+        const auto owner=app.window_;
+        const auto& ui=app.ui_;
+        const auto& floating=app.floating_;
+        RECT player{};
+        GetWindowRect(owner,&player);
+        auto pixels=[&](HWND hwnd,Point p) {
+            const bool outside=hwnd!=owner;
+            const float scale=outside?floating.scale:app.scale_;
+            return POINT{std::lround((p.x-(outside?ui.panel.left:0))*scale),
+                         std::lround((p.y-(outside?ui.panel.top:0))*scale)};
+        };
+        auto mouse=[](HWND hwnd,UINT message,POINT p) {
+            SendMessageW(hwnd,message,message==WM_LBUTTONUP?0:MK_LBUTTON,MAKELPARAM(p.x,p.y));
+        };
+        auto tap=[&](HWND hwnd,Rect r) {
+            const auto p=pixels(hwnd,{r.cx(),r.cy()});
+            mouse(hwnd,WM_LBUTTONDOWN,p);
+            mouse(hwnd,WM_LBUTTONUP,p);
+        };
+        auto drag=[&](int x,int y) {
+            auto source=app.panelHost();
+            auto previous=app.g_.target_;
+            const auto start=pixels(source,{ui.panel.left+48,ui.panel.top+21});
+            mouse(source,WM_LBUTTONDOWN,start);
+            require(floating.dragSource==source,"panel title captures the drag");
+            POINT finish{x,y};
+            ScreenToClient(source,&finish);
+            mouse(source,WM_MOUSEMOVE,finish);
+            const auto host=floating.window;
+            require(app.g_.panelTarget_ && app.g_.panelBitmap_ && app.g_.target_.Get()==previous.Get(),
+                    "the first layered frame is ready before mouse-up or any paint message");
+            RECT moved{};
+            require(host && GetWindow(host,GW_OWNER)==owner && GetWindowRect(host,&moved) &&
+                    std::abs(moved.left+std::lround(48*floating.scale)-x)<3 &&
+                    std::abs(moved.top+std::lround(21*floating.scale)-y)<3,
+                    "owned tool window follows the pointer beyond the player");
+            finish={x,y};
+            ScreenToClient(source,&finish);
+            mouse(source,WM_LBUTTONUP,finish);
+            require(!floating.dragSource && GetCapture()!=source,"release drag capture");
+            MONITORINFO monitor{sizeof(monitor)};
+            require(GetMonitorInfoW(MonitorFromWindow(host,MONITOR_DEFAULTTONEAREST),&monitor) &&
+                    GetWindowRect(host,&moved) && moved.left>=monitor.rcWork.left && moved.top>=monitor.rcWork.top &&
+                    moved.right<=monitor.rcWork.right && moved.bottom<=monitor.rcWork.bottom,
+                    "the entire panel remains reachable after releasing near a screen edge");
+            RECT after{};
+            GetWindowRect(owner,&after);
+            require(EqualRect(&player,&after),"moving the panel leaves player geometry alone");
+            BITMAP bitmap{};
+            require((GetWindowLongPtrW(host,GWL_EXSTYLE)&WS_EX_LAYERED) &&
+                    GetObjectW(app.g_.panelBitmap_,sizeof(bitmap),&bitmap) && bitmap.bmBits,
+                    "detached panel has a per-pixel alpha surface");
+            GdiFlush();
+            const auto* bits=static_cast<const unsigned*>(bitmap.bmBits);
+            const int corner=std::lround(16*floating.scale);
+            int antialiased=0;
+            for (int i=0;i<corner;++i) for (int j=0;j<corner;++j) {
+                const auto a=bits[i*bitmap.bmWidth+j]>>24;
+                antialiased+=a>0 && a<255;
+            }
+            require(!bits[0] && (bits[corner*bitmap.bmWidth+corner]>>24)==255 && antialiased>4,
+                    "transparent corner, solid fill and smooth transition pixels");
+            return host;
+        };
+        const int x=player.right+160, y=player.top+160;
+        const auto initial=app.lib_.theme;
+        app.click({theme});
+        tap(owner,box(ui.panel.cx(),ui.panel.top+22,10,10));
+        require(!floating.window && app.panel_==Panel::colors,"simple title click keeps panel inline");
+        const auto host=drag(x,y);
+        require(drag(x-350,y+110)==host,"reposition the same floating window");
+        tap(host,ui.colors[3]);
+        require(app.lib_.theme==3 && floating.window==host,"change theme on the detached surface");
+        require(app.hit({ui.colors[3].cx(),ui.colors[3].cy()}).control<panelBody,"no stale hit area behind a detached panel");
+        const auto volumeBefore=app.lib_.volume;
+        const int direction=volumeBefore>=.5?-1:1;
+        auto at=pixels(owner,{ui.art.cx(),ui.art.cy()});
+        ClientToScreen(owner,&at);
+        SendMessageW(owner,WM_MOUSEWHEEL,MAKEWPARAM(0,direction*WHEEL_DELTA),MAKELPARAM(at.x,at.y));
+        require(std::abs(app.lib_.volume-volumeBefore-.01*direction)<.0001 && floating.window==host,
+                "wheel still controls player volume underneath the former panel");
+        SendMessageW(owner,WM_TIMER,App::volumeTimer,0);
+        app.setVolume(volumeBefore);
+        tap(owner,ui[equalizer]);
+        require(app.panel_==Panel::eq && floating.window==host,"switch to equalizer without moving back onto the player");
+        tap(host,ui.eqCounts.front());
+        require(app.lib_.gains.size()==3 && floating.window==host,"resize floating EQ by changing the band count");
+        const auto bar=ui.sliders.at(0);
+        mouse(host,WM_LBUTTONDOWN,pixels(host,{bar.cx(),bar.cy()}));
+        mouse(host,WM_MOUSEMOVE,pixels(host,{bar.cx(),bar.top-12}));
+        mouse(host,WM_LBUTTONUP,pixels(host,{bar.cx(),bar.top-12}));
+        require(app.lib_.gains[0]==12,"drag EQ in floating coordinates");
+        tap(host,ui.eqSaveAsBtn);
+        require(app.panel_==Panel::edit && app.edit_ && GetWindow(GetParent(app.edit_),GW_OWNER)==host,
+                "preset editor belongs to the floating EQ");
+        SendMessageW(GetParent(app.edit_),App::editEsc,0,0);
+        require(app.panel_==Panel::eq && host==floating.window,"cancel preset dialog back to floating EQ");
+        tap(host,ui.panelClose);
+        require(!IsWindow(host) && !floating.window && !app.g_.panelTarget_ && app.panel_==Panel::none,
+                "closing floating EQ releases its target without closing the player");
+        app.setBands(Bands{});
+        app.selectTheme(initial);
+        app.click({about});
+        auto aboutHost=drag(-24,-32);
+        SendMessageW(aboutHost,WM_KEYDOWN,VK_ESCAPE,0);
+        require(!floating.window && app.panel_==Panel::none,"escape closes detached about");
+        app.click({visualizer});
+        auto graphHost=drag(x,y);
+        const auto beforeHeight=app.lib_.session.spectrumHeight;
+        const auto heightBar=ui.spectrumHeightBar;
+        tap(graphHost,box(heightBar.right,heightBar.cy(),4,4));
+        require(app.lib_.session.spectrumHeight==spectrum::mainHeight.high && graphHost==floating.window,
+                "floating spectrum slider adjusts the player layout");
+        app.setSpectrumHeight(beforeHeight);
+        tap(owner,ui[speed]);
+        const auto speedBefore=app.lib_.rate;
+        tap(graphHost,ui.speeds.back());
+        require(app.lib_.rate==speedChoices.back() && floating.window==graphHost,"choose speed in the detached panel");
+        app.setRate(speedBefore);
+        tap(owner,ui[sound]);
+        require(app.panel_==Panel::volume && !floating.window && !app.movablePanel(),"volume popup remains anchored");
+        app.openPanel(Panel::none);
+        app.openPanel(Panel::picker);
+        app.startEditor(L"C:\\Music");
+        auto pickerHost=drag(x,y);
+        require(app.edit_ && GetWindow(GetParent(app.edit_),GW_OWNER)==pickerHost && app.editorText()==L"C:\\Music",
+                "detach an existing path editor without losing text");
+        require(drag(x-250,y+50)==pickerHost,"the native edit follows its floating owner");
+        RECT edit{},client{};
+        GetWindowRect(app.edit_,&edit);
+        GetWindowRect(pickerHost,&client);
+        require(edit.left>client.left && edit.right<client.right && edit.top>client.top && edit.bottom<client.bottom,
+                "path editor stays over the picker");
+        const auto wasRecursive=app.picker_.recursive;
+        tap(pickerHost,ui.checkBox);
+        require(app.picker_.recursive!=wasRecursive,"picker input goes to floating panel");
+        app.picker_.recursive=wasRecursive;
+        SendMessageW(pickerHost,WM_CLOSE,0,0);
+        require(!app.edit_ && !floating.window && !floating.editWindow && IsWindow(owner),"closing picker keeps player alive");
+        app.popup_={};
+        app.popup_.trackPath=L"C:\\音乐\\"+std::wstring(160,L'长')+L"\\曲目 03.flac";
+        app.openPanel(Panel::info);
+        auto infoHost=drag(x,y);
+        const auto& pathRow=app.info_.lines.back();
+        require(app.info_.text==app.popup_.trackPath.native() &&
+                app.hit({pathRow.bounds.cx(),pathRow.bounds.cy()},true).control==infoLine,
+                "floating path is a single copyable field even if clipped");
+        tap(infoHost,pathRow.bounds);
+        require(app.info_.selection().empty() && app.popup_.message.empty(),
+                "simple click does not select or copy a row");
+        const auto start=pixels(infoHost,{pathRow.bounds.left+1,pathRow.bounds.top+2});
+        const auto finish=pixels(infoHost,{pathRow.bounds.right-1,pathRow.bounds.bottom+1});
+        mouse(infoHost,WM_LBUTTONDOWN,start);
+        mouse(infoHost,WM_MOUSEMOVE,finish);
+        require(app.info_.selection()==app.popup_.trackPath.native(),"drag selects the complete original path");
+        mouse(infoHost,WM_LBUTTONUP,finish);
+        require(app.info_.selection()==app.popup_.trackPath.native(),"release leaves selection ready for Ctrl+C");
+        auto& text=app.info_;
+        app.popup_.trackPath=L"C:\\音乐\\"+std::wstring(200,L'长')+L"\\"+std::wstring(200,L'长')+
+                             L"\\"+std::wstring(200,L'长')+L"\\尾声.flac";
+        app.prepareInfo();
+        require(text.limit>0 && text.selection().empty() && text.text==app.popup_.trackPath.native(),
+                "long text wraps below the viewport without losing original characters");
+        auto point=pixels(infoHost,{text.viewport.cx(),text.viewport.cy()});
+        ClientToScreen(infoHost,&point);
+        SendMessageW(infoHost,WM_MOUSEWHEEL,MAKEWPARAM(0,-30*WHEEL_DELTA),MAKELPARAM(point.x,point.y));
+        require(text.scroll==text.limit &&
+                text.position({text.viewport.right-1,text.viewport.bottom-1})==text.text.size(),
+                "the final character can be reached and selected after scrolling");
+        tap(infoHost,ui.panelClose);
+        require(app.info_.lines.empty() && app.info_.text.empty(),"release info layouts on close");
         app.mouseMove({-1,-1});
     }
 
@@ -258,6 +662,10 @@ class ViewTest {
         auto toggle=[&] {
             const auto p=ui[playlist];
             require(p.width()>0 && app.hit({p.cx(),p.cy()})==Hit{playlist},"playlist toggle reachable");
+            if (ui.hasList())
+                require(p.left>=ui[splitter].right && p.cx()<=ui.split+30 && p.right<ui[pin].left,
+                        "collapse control stays beside the splitter");
+            else require(ui[mini].right<p.left && p.cx()>=ui.width-32,"expand is the rightmost toolbar control");
             auto point=MAKELPARAM(std::lround(p.cx()*app.scale_),std::lround(p.cy()*app.scale_));
             SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
             SendMessageW(hwnd,WM_LBUTTONUP,0,point);
@@ -306,9 +714,175 @@ class ViewTest {
         app.click({maximize});
         auto normal=bounds();
         require(EqualRect(&normal,&restored),"preserve normal bounds through maximized playlist toggle");
+        const auto pixels=[&](int units){return MulDiv(units,GetDpiForWindow(hwnd),96);};
+        auto checkMinimum=[&](int width) {
+            MINMAXINFO limits{};
+            SendMessageW(hwnd,WM_GETMINMAXINFO,0,reinterpret_cast<LPARAM>(&limits));
+            require(limits.ptMinTrackSize.x==pixels(width) && limits.ptMinTrackSize.y==pixels(Layout::minHeight),
+                    "DPI-scaled resize limits");
+        };
+        checkMinimum(Layout::minWidth);
+        app.pressed_=app.hit({ui.split,150});
+        app.mouseMove({-50,150});
+        require(ui.split==Layout::minPlayerWidth,"drag to minimum player width");
+        app.mouseMove({ui.width+50,150});
+        require(std::abs(ui.width-ui.split-Layout::minListWidth)<.01f,"drag to minimum list width");
+        app.pressed_={};
+        constexpr auto flags=SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE;
+        SetWindowPos(hwnd,nullptr,0,0,pixels(Layout::minWidth),pixels(Layout::minHeight),flags);
+        const auto minimum=bounds();
+        toggle();
+        checkMinimum(Layout::minPlayerWidth);
+        require(std::lround(ui.width*app.scale_)==pixels(Layout::minPlayerWidth) && app.saveSession(),
+                "save minimum collapsed window");
+        toggle();
+        require(app.lib_.load(state),"load minimum collapsed window");
+        app.restoreSession();
+        require(!ui.hasList() && std::lround(ui.width*app.scale_)==pixels(Layout::minPlayerWidth),
+                "restore the minimum player below the old width");
+        toggle();
+        restored=bounds();
+        require(EqualRect(&minimum,&restored),"restore both minimum panes");
+        SetWindowPos(hwnd,nullptr,0,0,normal.right-normal.left,normal.bottom-normal.top,flags);
         s.split=savedRatio;
         app.layout();
         app.mouseMove({-1,-1});
+    }
+
+    void playlistSearch() {
+        using enum Control;
+        auto& lib=app.lib_;
+        auto saved=std::move(lib);
+        lib=Library{};
+        const auto& ui=app.ui_;
+        auto checkSearchFont=[&](const char* reason) {
+            // Inspect the native edit itself, not the fallback drawn by render().
+            auto font=reinterpret_cast<HFONT>(SendMessageW(app.searchEdit_,WM_GETFONT,0,0));
+            LOGFONTW info{};
+            require(font && GetObjectW(font,sizeof(info),&info) &&
+                    info.lfHeight==-std::lround(14*app.scale_),reason);
+        };
+        auto clickAt=[&](float x,float y) {
+            auto point=MAKELPARAM(std::lround(x*app.scale_),std::lround(y*app.scale_));
+            SendMessageW(app.window_,WM_LBUTTONDOWN,MK_LBUTTON,point);
+            SendMessageW(app.window_,WM_LBUTTONUP,0,point);
+        };
+        app.openSearch();
+        checkSearchFont("first search uses the scaled UI font");
+        clickAt(ui[searchBox].left+4,ui[searchBox].cy());
+        require(app.searchEdit_,"clicking inside the empty search field keeps it open");
+        clickAt(ui.list.cx(),ui.list.cy());
+        require(!app.searchEdit_ && !ui[searchBox].width(),"clicking blank playlist space folds empty search");
+        auto song=[](const wchar_t* path,const wchar_t* artist=L"") {
+            Track item;
+            item.path=path;
+            item.artist=artist;
+            item.duration=183;
+            item.info={8048576,320000,44100,2,16};
+            item.requested=item.cached=true;
+            return item;
+        };
+        lib.singles.items={song(L"夜航\\序曲.flac"),song(L"夏夜来信.mp3"),song(L"Starry Night.m4a")};
+        lib.singles.items[2].title=L"星空";
+        lib.create(L"练习曲").singlesBefore=1;
+        auto& album=lib.create(L"海边日记");
+        album.items={song(L"序章.wav"),song(L"入夜.flac",L"Blue"),song(L"海浪.wav",L"Blue")};
+        album.items[2].setAlbum(L"盛夏夜曲");
+        album.expanded=false;
+        album.singlesBefore=2;
+        album.current=1;
+        lib.activeId=album.id;
+        for (int i=0;i<12;++i) lib.singles.items.push_back(song(L"散步.mp3"));
+        app.rebuild(false);
+        app.scrollTo(108);
+        const auto original=app.rows_;
+        const auto button=ui[search];
+        require(button.right<ui[add].left && app.hit({button.cx(),button.cy()})==Hit{search},"search left of add");
+        clickAt(button.cx(),button.cy());
+        require(app.searchEdit_ && ui[searchBox].width()>0 && app.rows_==original,"open native search field");
+        checkSearchFont("reopening search at the same DPI must restore its font");
+        const auto originalTheme=lib.theme;
+        app.selectTheme(0);
+        checkSearchFont("switching themes preserves the search font");
+        app.selectTheme(originalTheme);
+        const auto originalScale=app.scale_;
+        for (float scale:{1.f,1.25f,1.5f,1.75f,2.f,originalScale}) {
+            app.scale_=scale;
+            app.positionSearch();
+            checkSearchFont("search font tracks display scale changes");
+        }
+        auto type=[&](const wchar_t* text) {SetWindowTextW(app.searchEdit_,text);};
+        SendMessageW(app.searchEdit_,WM_CHAR,L'夜',0);
+        clickAt(ui.list.cx(),ui.list.bottom-8);
+        require(app.searchEdit_ && app.filter_.query==L"夜","blank space preserves a nonempty search");
+        require(app.filter_.total==3 && app.filter_.counts.at(album.id)==2 &&
+                app.rows_==std::vector<Row>{{Library::singlesId,1},{album.id},{album.id,1},{album.id,2}} &&
+                !album.expanded && app.scroll_==0,"live search: ignore directory, expand matches, retain original offsets");
+        render(L"search.png",856,584,Panel::none,Session::defaultTheme);
+        require(ui[searchBox].right<ui[search].left && ui[searchBox].cy()==ui.headerY,"inline search in wide pane");
+        render(L"search-narrow.png",Layout::minWidth,Layout::minHeight);
+        require(ui[searchBox].top>ui[add].bottom && ui[searchBox].bottom<ui.list.top &&
+                app.hit({ui[searchClear].cx(),ui[searchClear].cy()})==Hit{searchClear},"compact search and clear");
+        app.click({group,1});
+        require(app.rows_.size()==2 && app.filter_.total==3 && !album.expanded,"folding results retains count");
+        type(L" 海边　bLuE  ");
+        require(app.filter_.total==2 && app.rows_[1]==Row{album.id,1},"match album and artist together");
+        type(L"盛夏");
+        require(app.filter_.total==1 && app.rows_.back()==Row{album.id,2},"match embedded album name");
+        type(L"STAR");
+        require(app.filter_.total==1 && app.rows_.front()==Row{Library::singlesId,2},"case-insensitive filename");
+        type(L"星空");
+        require(app.filter_.total==1 && app.rows_.front()==Row{Library::singlesId,2},"match title tag");
+        app.drag_.source={album.id,1};
+        require(app.dropTarget({ui.list.cx(),ui.list.top+6}).slot.index==4,"drag accounts for hidden songs and albums");
+        app.drag_={};
+        type(L"未收录");
+        require(app.rows_.empty() && !app.filter_.total && ui[searchBox].width()>0 &&
+                app.hit({ui[clearAll].cx(),ui[clearAll].cy()}).control==none,"no matches keeps editor, disables trash");
+        render(L"search-empty.png",750,510,Panel::none,Session::defaultTheme);
+        lib.singles.items[1].artist=L"未收录";
+        app.searchDirty_=true;
+        app.finishMetadataSorts();
+        require(app.filter_.total==1 && app.rows_.front()==Row{Library::singlesId,1},"metadata refreshes results");
+        app.click({searchClear});
+        require(!app.filter_.active() && app.rows_==original && app.searchEdit_ && app.scroll_==108,
+                "clear restores scroll, original order and folded albums");
+        type(L" 　");
+        clickAt(12,ui.art.cy());
+        require(!app.searchEdit_ && app.rows_==original && app.scroll_==108,
+                "blank player space closes whitespace-only search and preserves scroll");
+        app.openSearch();
+        type(L"海边");
+        require(app.filter_.total==3 && app.rows_.size()==4,"album name matches all its songs");
+        SendMessageW(app.searchEdit_,WM_KEYDOWN,VK_DOWN,0);
+        require(app.focus_==Hit{row,1},"down focuses first matching song");
+        app.openSearch();
+        app.togglePlaylist();
+        require(!ui.hasList() && !(GetWindowLongPtrW(app.searchEdit_,GWL_STYLE)&WS_VISIBLE),"hide search with list");
+        app.openSearch();
+        require(ui.hasList() && app.filter_.total==3,"restore filter when expanding");
+        checkSearchFont("expanding the playlist preserves the search font");
+        SendMessageW(app.searchEdit_,WM_KEYDOWN,VK_ESCAPE,0);
+        require(!app.searchEdit_ && !app.filter_.active() && app.rows_==original && app.scroll_==108 &&
+                !album.expanded && album.current==1 && lib.activeId==album.id,"Escape preserves playback and original view");
+        app.click({search});
+        checkSearchFont("reopening search after Escape restores the scaled font");
+        type(L"盛夏");
+        app.click({remove,1});
+        require(album.size()==2 && album.items[1].path==L"入夜.flac" && album.current==1 &&
+                app.rows_.empty() && app.filter_.total==0,"remove only the matching song at its original index");
+        type(L"夜");
+        app.click({clearAll});
+        require(app.panel_==Panel::confirm && !(GetWindowLongPtrW(app.searchEdit_,GWL_STYLE)&WS_VISIBLE) &&
+                app.popup_.message.find(L"未匹配")!=std::wstring::npos,"confirm full scope of clear under search");
+        app.cancelPopup();
+        require(app.filter_.total==2 && GetWindowLongPtrW(app.searchEdit_,GWL_STYLE)&WS_VISIBLE,
+                "cancelling restores search field and results");
+        app.click({search});
+        require(!app.searchEdit_ && !app.filter_.active() && !album.expanded,"toggle search off via magnifier");
+        lib=std::move(saved);
+        app.scroll_=0;
+        app.rebuild();
     }
 
     void playlistLayout() {
@@ -323,16 +897,18 @@ class ViewTest {
                 !ui.hasList() && !ui[splitter].width() && !ui[add].width() && !ui[clearAll].width(),
                 "hiding the playlist keeps the current playback");
         render(L"solo-min.png",300,510);
-        for (auto c:{play,next,previous,mode,speed,sound,seek,visualizer,spectrumToggle,lyricToggle,theme,
-                     appearance,equalizer,about,playlist,pin,mini,minimize,maximize,close}) {
-            const auto b=ui[c];
-            require(b.width()>0 && b.left>=0 && b.right<=ui.width && b.top>=0 && b.bottom<=ui.height &&
-                    app.hit({b.cx(),b.cy()})==Hit{c},"full player controls at minimum width");
-        }
+        checkPlayerControls();
         const auto gains=lib.gains;
         lib.gains=gains.resample(12);
         lib.gains[0]=-12;
         lib.gains[1]=12;
+        render(L"compact-eq.png",Layout::minPlayerWidth,Layout::minHeight,Panel::eq,Session::defaultTheme);
+        require(ui.panel.top>=0 && ui.panel.bottom<=ui.height && ui.eqRenameBtn.left>=ui.panel.left &&
+                ui.eqChoices.back().bottom<ui.eqSaveBtn.top,"short equalizer actions");
+        for (int i=0;i<12;++i) {
+            auto b=ui.sliders[i];
+            require(b.height()>48 && app.hit({b.cx(),b.cy()})==Hit{band,i},"all narrow EQ sliders reachable");
+        }
         render(L"solo-eq.png",300,510,Panel::eq);
         require(ui.eqCounts.front().left>=ui.panel.left && ui.eqCounts.back().right<=ui.panel.right &&
                 ui.sliders.size()==12,"12-band equalizer fits");
@@ -346,10 +922,110 @@ class ViewTest {
                 ui.currentBtn.bottom<ui.acceptBtn.top,"file picker actions fit");
         render(L"solo-spectrum.png",300,510,Panel::spectrum);
         require(ui.panel.left>=0 && ui.panel.right<=ui.width && ui.panel.top>=0,"spectrum options fit");
+        render(L"compact-theme.png",Layout::minPlayerWidth,Layout::minHeight,Panel::colors);
+        for (int i=0;i<static_cast<int>(ui.colors.size());++i) {
+            auto b=ui.colors[i];
+            require(b.bottom<ui.panel.bottom && app.hit({b.cx(),b.cy()})==Hit{color,i},"narrow theme cards");
+        }
+        render(L"compact-speed.png",Layout::minPlayerWidth,Layout::minHeight,Panel::rate);
+        render(L"compact-solo.png",Layout::minPlayerWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
+        checkPlayerControls();
         app.openPanel(Panel::none);
         app.click({playlist});
         require(!app.playlistHidden() && app.playing() && lib.current()==now && app.playback_.seconds==seconds,
                 "show the playlist without changing playback");
+    }
+
+    void checkPlayerControls() {
+        using enum Control;
+        const auto& ui=app.ui_;
+        for (auto c:{play,next,previous,mode,speed,sound,seek,visualizer,spectrumToggle,lyricToggle,theme,
+                     appearance,equalizer,about,playlist,pin,mini,minimize,maximize,close}) {
+            const auto b=ui[c];
+            require(b.width()>0 && b.left>=0 && b.right<=ui.width && b.top>=0 && b.bottom<=ui.height &&
+                    app.hit({b.cx(),b.cy()})==Hit{c},"minimum window keeps every player control clickable");
+        }
+    }
+
+    static void spectrumSpacing() {
+        using enum Control;
+        Session s;
+        auto arrange=[&](float h,int graph) {
+            s.spectrumHeight=graph;
+            Layout ui;
+            ui.arrange(856,h,1,false,Panel::spectrum,s,Bands::initial,0,3);
+            return ui;
+        };
+        const auto range=spectrum::mainHeight;
+        const auto low=arrange(820,range.low);
+        const auto high=arrange(820,range.high);
+        const auto movement=(range.high-range.low)/2.f;
+        require(high[visualizer].cy()==low[visualizer].cy() &&
+                high.spectrumHeightBar.cy()==low.spectrumHeightBar.cy() &&
+                high[visualizer].width()==low[visualizer].width() &&
+                high[lyric].cy()==low[lyric].cy()-movement && high.art.top==low.art.top-movement &&
+                high.title.top==low.title.top+movement && high[play].cy()==low[play].cy()+movement &&
+                high.art.width()==low.art.width() && high.title.height()==low.title.height() &&
+                high[play].width()==low[play].width(),"tall player moves intact groups around the spectrum");
+        // 54 toolbar + 329 cover + 74 lyrics + 70 graph with gaps + 203 controls.
+        const auto full=arrange(730,50);
+        const auto before=arrange(730,48);
+        const auto after=arrange(730,52);
+        require(before.art.top==full.art.top+1 && before.art.width()==full.art.width() &&
+                before[play].cy()==full[play].cy()-1 && before.title.height()==full.title.height() &&
+                full.art.width()==low.art.width() && full[play].width()==low[play].width(),
+                "last free pixel on both sides is used before resizing");
+        require(after.art.top==full.art.top && after.art.width()==full.art.width()-1 &&
+                after[play].cy()==full[play].cy() && after.title.height()<full.title.height(),
+                "only overflow compresses the cover and track information");
+    }
+
+    static void lyricLayout() {
+        using enum Control;
+        const auto heights=spectrum::mainHeight;
+        for (bool solo:{false,true}) for (float h:{510.f,520.f,640.f,750.f,1080.f}) {
+            Session s;
+            if (solo) s.expanded.width=856;
+            auto arrange=[&](int font,int rows=3) {
+                s.lyricSize=font;
+                Layout ui;
+                ui.arrange(solo?300.f:856.f,h,1,false,Panel::none,s,Bands::initial,0,rows);
+                return ui;
+            };
+            for (int rows:{0,1}) {
+                const auto minFont=arrange(Session::minLyricSize,rows);
+                const auto maxFont=arrange(Session::maxLyricSize,rows);
+                require(minFont.art.bottom==maxFont.art.bottom && minFont[seek].cy()==maxFont[seek].cy(),
+                        "hidden and placeholder lyrics do not resize the player");
+            }
+            for (int graph:{0,heights.low,heights.initial,heights.high}) {
+                s.showSpectrum=graph!=0;
+                s.spectrumHeight=graph;
+                auto prev=arrange(Session::minLyricSize);
+                for (int font=Session::minLyricSize+1;font<=Session::maxLyricSize;++font) {
+                    const auto ui=arrange(font);
+                    require(ui[lyric].cy()==prev[lyric].cy() && ui.art.bottom<prev.art.bottom &&
+                            ui.title.top>prev.title.top && ui[seek].cy()>prev[seek].cy(),
+                            "each font step expands around the current line");
+                    if (h==1080) {
+                        const auto delta=prev.art.top-ui.art.top;
+                        require(delta>0 && ui.art.width()==prev.art.width() && ui.title.height()==prev.title.height() &&
+                                ui[play].width()==prev[play].width() && ui[play].cy()-prev[play].cy()==delta &&
+                                ui[seek].cy()-prev[seek].cy()==delta,
+                                "tall player translates both groups without resizing them");
+                    }
+                    require(ui.art.top>ui[appearance].bottom && ui.art.bottom<ui[lyric].top &&
+                            ui[lyric].bottom<ui.title.top && ui.artist.bottom<ui[details].top &&
+                            ui[details].bottom<ui[seek].top && ui[details].bottom<ui[speed].top &&
+                            ui[lyricToggle].bottom<ui[play].top && ui[play].bottom<h,
+                            "artwork, track information and controls remain clear of each other");
+                    if (graph) require(ui[lyric].bottom<=ui[visualizer].top && ui[visualizer].bottom<ui.title.top &&
+                                       ui.spectrumPlot(s.spectrumBands,false).height()==graph,
+                                       "the selected graph height is preserved");
+                    prev=ui;
+                }
+            }
+        }
     }
 
     void lyricControls(const std::filesystem::path& file) {
@@ -373,10 +1049,34 @@ class ViewTest {
         waitForLyrics();
         require(settings.showLyrics && app.lyrics_.lines.size()==3 && app.lyrics_.timed &&
                 app.lib_.current()->lyricSettings->file==sample,"async manual lyrics");
+        spectrumPreview();
+        auto tiny=render(L"compact-default.png",Layout::minWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
+        require(!ui.singleLyric && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
+                ui[lyricToggle].bottom<ui[play].top,"default font and spectrum keep three lines even at minimum size");
+        checkClockRepaint(tiny);
         auto frame=render(L"lyrics.png",856,640);
         auto hit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         require(app.g_.fallback_ && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
                 hit(ui[lyric])==Hit{lyric} && hit(ui[lyricMenu])==Hit{lyricMenu},"lyrics below fallback cover");
+        checkLyricFill(frame);
+        auto menuPixels=[&] {
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            app.compose();
+            check_hresult(g.target_->EndDraw());
+            WICRect area{int(ui[lyricMenu].cx())-10,int(ui[lyricMenu].cy())-4,20,9};
+            std::array<BYTE,20*9*4> pixels{};
+            check_hresult(frame->CopyPixels(&area,80,sizeof(pixels),pixels.data()));
+            return pixels;
+        };
+        app.mouseMove({-1,-1});
+        const auto idle=menuPixels();
+        app.mouseMove({ui[lyric].cx(),ui[lyric].cy()});
+        require(idle!=menuPixels(),"reveal the menu on lyric hover");
+        app.mouseMove({ui[lyric].right+.2f,ui[lyric].cy()});
+        require(app.hover_.control==lyricMenu && idle!=menuPixels(),"no hover gap before lyric menu");
+        app.mouseMove({-1,-1});
+        require(idle==menuPixels(),"hide the lyric menu after leaving");
         checkClockRepaint(frame);
         const float coverSize=ui.art.height();
         const auto switchBefore=ui[lyricToggle];
@@ -393,14 +1093,56 @@ class ViewTest {
         waitForLyrics();
         require(settings.showLyrics && app.lyrics_.source==sample && app.lyricCenter(app.lyricTime())==1,
                 "shortcut restores the chosen file at the current position");
-        app.scrollLyrics(1);
-        require(app.lyricCenter(app.lyricTime())==2,"preview next line");
+        const double volumeBefore=app.lib_.volume;
+        app.setVolume(.50);
+        wheel(ui[lyric],-WHEEL_DELTA);
+        require(app.lib_.volume==.49 && app.lyricCenter(app.lyricTime())==1,"ordinary wheel on lyrics adjusts volume");
+        wheel(ui[lyric],-WHEEL_DELTA,MK_SHIFT);
+        require(app.lib_.volume==.49 && app.lyricCenter(app.lyricTime())==2,"shift wheel previews the next line");
+        app.handle(WM_TIMER,App::volumeTimer,0);
+        app.setVolume(volumeBefore);
         app.handle(WM_TIMER,App::lyricTimer,0);
         require(app.lyricCenter(app.lyricTime())==1,"return to timed position");
+        app.layout();
         app.click({lyricMenu});
-        require(app.panel_==Panel::commands && app.popup_.options.size()==6,"lyric options");
+        require(app.panel_==Panel::commands && app.popup_.options.size()==7 &&
+                app.popup_.options[3].action==Action::lyricSize,"lyric options include font size");
+        const auto menu=ui.panel;
+        const auto normal=ui;
+        auto sizeTap=[&](int change) {
+            const Point p{menu.right-64+34.f*change,menu.cy()};
+            require(app.hit(p)==Hit{lyricSize,change},"lyric size buttons remain under pointer");
+            const auto pos=MAKELPARAM(std::lround(p.x*app.scale_),std::lround(p.y*app.scale_));
+            app.handle(WM_LBUTTONDOWN,0,pos);
+            app.handle(WM_LBUTTONUP,0,pos);
+        };
+        sizeTap(1);
+        sizeTap(1);
+        require(settings.lyricSize==18 && ui.lyricFont==18,"repeated clicks enlarge live lyrics");
+        require(app.panel_==Panel::commands && ui[lyric].right<ui.panel.left,"menu remains beside lyrics");
+        require(ui[lyric].cy()==normal[lyric].cy() && ui.art.width()<normal.art.width() &&
+                ui[visualizer].top>normal[visualizer].top && ui[visualizer].height()==normal[visualizer].height() &&
+                ui.title.cy()>normal.title.cy() && ui[seek].cy()>normal[seek].cy() &&
+                ui[seek].cy()-ui.title.cy()<normal[seek].cy()-normal.title.cy(),
+                "lyrics grow into both the cover and the controls without resizing the graph");
+        require(app.playing() && app.playback_.seconds==52,"live resize does not affect playback");
+        sizeTap(-1);
+        require(settings.lyricSize==17,"reduce font size");
+        POINT wheel{std::lround((menu.right-64)*app.scale_),std::lround(menu.cy()*app.scale_)};
+        ClientToScreen(app.window_,&wheel);
+        app.handle(WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),MAKELPARAM(wheel.x,wheel.y));
+        require(settings.lyricSize==18,"wheel adjusts font size");
+        sizeTap(0);
+        require(settings.lyricSize==Session::defaultLyricSize,"click value to reset font");
+        for (int i=0;i<4;++i) app.key(VK_DOWN,false);
+        app.key(VK_LEFT,false);
+        require(settings.lyricSize==15 && app.popup_.highlight==3,"keyboard lyric size step");
+        app.key(VK_RETURN,false);
+        require(settings.lyricSize==16 && app.panel_==Panel::commands,"keyboard reset");
+        app.popup_.highlight=-1;
+        app.mouseMove({-1,-1});
         render(L"lyrics-menu.png",856,640,Panel::commands,4);
-        app.runOption(4);
+        app.runOption(5);
         require(app.lyricDelay_==100 && app.lib_.current()->lyricSettings->delay==100,"per-track timing");
         app.opening_=true;
         app.pendingSeek_=52;
@@ -421,25 +1163,65 @@ class ViewTest {
         app.picker_={};
         app.panel_=Panel::none;
         app.notice_.clear();
+        app.setLyricSize(0);
+        auto smallFrame=render(L"lyrics-small.png",856,640);
+        require(app.g_.lyricSize_==Session::minLyricSize,"minimum lyric size");
+        checkClockRepaint(smallFrame);
+        checkClockRepaint(render(L"lyrics-tall-small.png",856,820,Panel::none,Session::defaultTheme));
+        app.setLyricSize(80);
+        checkClockRepaint(render(L"lyrics-tall-large.png",856,820,Panel::none,Session::defaultTheme));
+        auto large=render(L"lyrics-large.png",856,640);
+        require(app.g_.lyricSize_==Session::maxLyricSize && ui.lyricContextFont>13,"maximum and context lyric size");
+        checkLyricFill(large);
+        checkClockRepaint(large);
         settings.expanded.width=856;
         settings.spectrumHeight=spectrum::mainHeight.high;
+        auto smallest=render(L"compact-lyrics.png",Layout::minPlayerWidth,Layout::minHeight,Panel::none,4);
+        require(ui.singleLyric && ui.art.top>ui[appearance].bottom && ui.art.bottom<ui[lyric].top &&
+                ui[lyric].bottom<=ui[visualizer].top && ui[visualizer].bottom<ui.title.top &&
+                ui[lyricToggle].bottom<ui[play].top && ui[play].bottom<ui.height,
+                "maximum lyrics and spectrum fit at minimum window size");
+        checkLyricFill(smallest);
+        checkClockRepaint(smallest);
         auto narrowFrame=render(L"lyrics-solo.png",300,510,Panel::none,4);
         require(ui.art.top>=86 && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
                 ui[visualizer].bottom<ui.title.top && ui[play].bottom<ui.height,"lyrics and tallest graph fit");
+        checkLyricFill(narrowFrame);
         checkClockRepaint(narrowFrame);
-        require(hit(ui[lyricToggle])==Hit{lyricToggle} && hit(ui[spectrumToggle])==Hit{spectrumToggle},
-                "both switches usable in the narrowest player");
+        app.click({lyricMenu});
+        render(L"lyrics-solo-menu.png",300,510,Panel::commands,4);
+        require(ui.panel.bottom<ui[lyric].cy()-16 || ui.panel.top>ui[lyric].cy()+16,
+                "solo menu leaves current line visible");
+        app.cancelPopup();
+        require(hit(ui[lyricToggle])==Hit{lyricToggle} && hit(ui[spectrumToggle])==Hit{spectrumToggle} &&
+                hit(ui[equalizer])==Hit{equalizer},"all three icons remain usable in the narrow player");
         settings.showSpectrum=false;
         checkClockRepaint(render(L"lyrics-no-graph.png",385,584,Panel::none,3));
         settings=before;
         settings.miniSpectrumHeight=spectrum::miniHeight.high;
+        settings.lyricSize=Session::maxLyricSize;
+        auto largeMini=render(L"lyrics-mini-large.png",Layout::miniWidth,Layout::miniHeight,Panel::none,3);
+        const auto enlarged=ui;
+        require(app.g_.lyricSize_>13 && ui[visualizer].bottom<ui[lyric].top &&
+                ui[lyric].bottom<ui[seek].top && ui[play].bottom<ui[lyric].top &&
+                ui.spectrumPlot(settings.spectrumBands,true).height()==settings.miniSpectrumHeight,
+                "larger lyrics fit between mini controls");
+        checkLyricFill(largeMini);
+        checkClockRepaint(largeMini);
+        settings.lyricSize=Session::defaultLyricSize;
         auto compact=render(L"lyrics-mini.png",Layout::miniWidth,Layout::miniHeight,Panel::none,3);
+        require(ui[lyric].cy()==enlarged[lyric].cy() && ui.art.width()==enlarged.art.width() &&
+                ui.art.top>enlarged.art.top && ui[play].width()==enlarged[play].width() &&
+                ui[play].cy()>enlarged[play].cy() && ui[seek].cy()<enlarged[seek].cy(),
+                "mini controls and seek bar move apart around the current line");
         require(ui.art.bottom<ui[lyric].top && ui[visualizer].top>ui[pin].bottom &&
                 ui[visualizer].bottom<ui[lyric].top &&
                 ui[lyric].bottom<ui[seek].top,"mini lyrics fit below the cover");
+        checkLyricFill(compact);
         checkClockRepaint(compact);
-        require(hit(ui[lyricToggle])==Hit{lyricToggle} && ui[spectrumToggle].right<ui[lyricToggle].left &&
-                ui[lyricToggle].right<ui[seek].left,"mini switches leave the slider available");
+        require(hit(ui[lyricToggle])==Hit{lyricToggle} && hit(ui[equalizer])==Hit{equalizer} &&
+                ui[spectrumToggle].right<ui[lyricToggle].left && ui[lyricToggle].right<ui[equalizer].left &&
+                ui[equalizer].right<ui[seek].left,"mini switches leave the slider available");
         const auto miniSwitch=ui[lyricToggle];
         app.click(hit(ui[lyricToggle]));
         checkClockRepaint(render(L"lyrics-mini-off.png",Layout::miniWidth,Layout::miniHeight,Panel::none,3));
@@ -458,13 +1240,88 @@ class ViewTest {
         app.popup_={};
     }
 
+    void albumSorting() {
+        using enum Control;
+        auto& lib=app.lib_;
+        auto& album=*lib.active();
+        const auto original=album;
+        const auto track=lib.current()->path;
+        auto& ui=app.ui_;
+        app.mouseMove({-1,-1});
+        app.click({groupSort,0});
+        render(L"album-sort.png",856,584,Panel::commands,Session::defaultTheme);
+        require(app.popup_.options.size()==8 && app.popup_.action==Action::sortAlbum &&
+                app.popup_.options[1].checked,"album sort menu defaults to chapter order");
+        auto sortChoice=[&](int i,bool desc) {
+            return app.hit({ui.panel.right-(desc?36.f:88.f),ui.panel.top+Popup::sortHeader+24+36.f*i});
+        };
+        require(app.hit({ui.panel.cx(),ui.panel.top+20})==Hit{panelBody},"sort summary is not an action");
+        constexpr int randomIndex=static_cast<int>(SortField::random);
+        for (int i=0;i<randomIndex;++i)
+            require(sortChoice(i,false)==Hit{sortAsc,i} && sortChoice(i,true)==Hit{sortDesc,i},
+                    "ordered fields have both directions");
+        require(sortChoice(randomIndex,false)==Hit{choice,randomIndex} &&
+                sortChoice(randomIndex,true)==Hit{choice,randomIndex},"shuffle has a single action");
+        constexpr int tagIndex=static_cast<int>(SortField::album);
+        require(app.popup_.options[tagIndex].label==L"专辑名" && sortIcons[tagIndex]==Icon::album,
+                "embedded album has a separate label and disc icon");
+        album.items[0].setAlbum(L"夜航");
+        album.items[1].setAlbum(L"Morning");
+        album.items[2].setAlbum(L"");
+        album.items[3].setAlbum(L"夜航");
+        app.click(sortChoice(tagIndex,false));
+        require(album.sorting==TrackSort{SortField::album} && album.items[0].album &&
+                *album.items[0].album==L"Morning" && !album.items.back().hasAlbum() &&
+                lib.current()->path==track && app.playing(),"embedded album sorts rows without changing playback");
+        render(L"album-tag-rows.png",856,584,Panel::none,Session::defaultTheme);
+        app.click({groupSort,0});
+        render(L"album-tag-sort.png",Layout::minWidth,Layout::minHeight,Panel::commands,Session::defaultTheme);
+        require(app.popup_.options[tagIndex].checked && sortLabel(album.sorting)==L"专辑名 · 顺序" &&
+                ui.panel.top>=0 && ui.panel.bottom<=ui.height,"highlight embedded album order on the smallest layout");
+        app.click(sortChoice(2,true));
+        require(album.sorting==TrackSort{SortField::bytes,true} && app.panel_==Panel::none &&
+                lib.current()->path==track && app.playing(),"sort menu preserves playback");
+        app.click({groupSort,0});
+        render(L"album-sort-light.png",728,510,Panel::commands,0);
+        require(ui.panel.left>=ui.split && ui.panel.right<=ui.width && ui.panel.bottom<ui.height,
+                "sort popup fits the narrow player");
+        app.key(VK_DOWN,false);
+        app.key(VK_RIGHT,false);
+        app.key(VK_RETURN,false);
+        require(album.sorting==TrackSort{SortField::filename,true},"keyboard descending filename sort");
+        require(lib.move({album.id,0},{album.id,2}).group==album.id && album.manualOrder &&
+                album.sorting==TrackSort{SortField::filename,true},"manual edit keeps previous sort icon");
+        app.rebuild(false);
+        render(L"album-sort-manual.png",856,584,Panel::none,Session::defaultTheme);
+        app.click({groupSort,0});
+        render(L"album-sort-manual-menu.png",Layout::minWidth,Layout::minHeight,Panel::commands,Session::defaultTheme);
+        app.click(sortChoice(randomIndex,true));
+        require(album.sorting==TrackSort{SortField::random} && !album.manualOrder &&
+                sortLabel(album.sorting)==L"随机" && lib.current()->path==track,"shuffle has no direction");
+        render(L"album-shuffled.png",856,584,Panel::none,Session::defaultTheme);
+        app.click({groupSort,0});
+        render(L"album-sort-random.png",Layout::minWidth,Layout::minHeight,Panel::commands,Session::defaultTheme);
+        require(ui.panel.top>=0 && ui.panel.bottom<=ui.height && app.popup_.options[randomIndex].checked,
+                "current random sort fits the smallest window");
+        app.key(VK_RIGHT,false);
+        require(!app.popup_.descending && app.popup_.highlight==randomIndex,"random ignores direction keys");
+        app.key(VK_RETURN,false);
+        require(!album.sorting.descending && lib.current()->path==track,"shuffle again by keyboard");
+        app.click({groupSort,0});
+        app.click(sortChoice(1,false));
+        require(album.sorting==TrackSort{} && !album.manualOrder,"choosing a rule clears the manual mark");
+        album=original;
+        app.rebuild(false);
+    }
+
     void spectrumControls() {
         using enum Control;
         auto& s=app.lib_.session;
         auto hitCenter=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         auto button=app.ui_[visualizer];
         const auto eq=app.lib_.gains;
-        require(s.spectrumBands==8 && hitCenter(button)==Hit{visualizer} &&
+        require(s.spectrumBands==16 && app.ui_.spectrumPlot(s.spectrumBands,false).height()==50 &&
+                hitCenter(button)==Hit{visualizer} &&
                 button.top>app.ui_.art.bottom && button.bottom<=app.ui_.artY+10,"spectrum below cover");
         app.click(hitCenter(app.ui_[spectrumToggle]));
         checkClockRepaint(render(L"spectrum-off.png"));
@@ -603,6 +1460,15 @@ class ViewTest {
         app.statePath_=state;
         clickAt(ui.eqSaveBtn,Control::eqSave);
         require(lib.userPresets.size()==2 && lib.currentPreset()->gains==lib.gains,"overwrite only selected tag");
+        lib.singles.savedPlayback=PlaybackSettings{1.5,initial,0};
+        lib.groups[1].savedPlayback=PlaybackSettings{.75,lib.gains,1};
+        lib.selectedPreset=0;
+        app.statePath_.clear();
+        app.commitPreset(Action::deletePreset);
+        require(lib.singles.savedPlayback->selectedPreset==0 && lib.groups[1].savedPlayback->selectedPreset==1 &&
+                lib.selectedPreset==0 && lib.userPresets.size()==2,"failed deletion restores album preset selections");
+        app.statePath_=state;
+        lib.selectedPreset=1;
         app.key(VK_F2,false);
         enterName(L"播客 · 清晰");
         require(lib.currentPreset()->name==L"播客 · 清晰","rename custom preset");
@@ -632,12 +1498,17 @@ class ViewTest {
         clickAt(ui.cancelBtn,Control::cancel);
         require(app.panel_==Panel::eq && lib.userPresets.size()==3,"cancel deletion keeps tag");
         auto current=lib.gains;
+        lib.singles.savedPlayback->selectedPreset=2;
+        lib.groups[1].savedPlayback->selectedPreset=2;
         app.key(VK_DELETE,false);
         clickAt(ui.acceptBtn,Control::accept);
         restored.load(state);
         require(app.panel_==Panel::eq && lib.userPresets.size()==2 && !lib.currentPreset() &&
                 lib.gains==current && restored.userPresets==lib.userPresets && !restored.currentPreset() &&
                 lib.groups.size()==3,"deleting a tag keeps sound and albums intact");
+        require(restored.singles.savedPlayback==PlaybackSettings{1.5,initial,-1} &&
+                restored.groups[1].savedPlayback==PlaybackSettings{.75,stored,-1},
+                "deleting a preset detaches it while retaining each album's own draft");
         for (auto name:{L"耳机",L"低频增强",L"音乐厅",L"长名称测试 · 户外蓝牙音箱"}) {
             clickAt(ui.eqSaveAsBtn,Control::eqSaveAs);
             enterName(name);
@@ -715,22 +1586,30 @@ class ViewTest {
         require(lib.gains==presets[4].gains.resample(3),"built-in adapts to selected size");
         chooseCount(8);
         require(lib.gains==presets[4].gains,"restore full built-in curve");
+        lib.groups[1].savedPlayback=PlaybackSettings{1.25,three,6};
+        lib.selectedPreset=1;
+        app.commitPreset(Action::deletePreset);
+        require(restored.load(state) && restored.groups[1].savedPlayback==PlaybackSettings{1.25,three,5} &&
+                restored.userPresets.at(5).name==L"三段","deleting an earlier preset preserves album associations");
         clickAt(ui.eqChoices[0],Control::eqPreset);
         app.statePath_.clear();
         std::filesystem::remove(state);
     }
 
 public:
-    explicit ViewTest(HWND hwnd):app(hwnd) {
+    ViewTest(HWND hwnd,const WNDCLASSEXW& wc):app(hwnd,{wc.hIconSm,wc.hIcon}) {
         check_hresult(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)));
     }
     void run(const std::filesystem::path& file) {
+        require(app.palette().dark() && std::wstring_view(app.palette().name)==L"石墨黑" &&
+                app.lib_.session.spectrumStyle==spectrum::Style::mirror,"graphite and mirrored spectrum on first use");
         // Use an invisible top-level test window so sizing and pinning go through
         // the same non-client handling as the real application.
         app.statePath_.clear();
         HWND hwnd=app.window_;
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&app));
-        SetWindowPos(hwnd,nullptr,0,0,856,584,SWP_FRAMECHANGED|SWP_NOZORDER|SWP_NOACTIVATE);
+        const int dpi=GetDpiForWindow(hwnd);
+        SetWindowPos(hwnd,nullptr,0,0,MulDiv(856,dpi,96),MulDiv(584,dpi,96),SWP_FRAMECHANGED|SWP_NOZORDER|SWP_NOACTIVATE);
         auto dimensions=[hwnd] {
             RECT r{};
             GetClientRect(hwnd,&r);
@@ -741,6 +1620,7 @@ public:
         GetWindowRect(hwnd,&bounds);
         require(normal.second==bounds.bottom-bounds.top,"no duplicate system caption");
         spectrumWindowControls();
+        floatingPanels();
         app.click({Control::pin});
         require((GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0,"pin window");
         app.click({Control::mini});
@@ -794,8 +1674,18 @@ public:
         playlistWindow(state);
         app.statePath_.clear();
         std::filesystem::remove(state);
+        ShowWindow(hwnd,SW_HIDE);
+        playlistSearch();
+        app.selectTheme(9);
+        checkWindowIcons();
+        const auto generated=app.icons_;
+        for (int slot:{ICON_SMALL,ICON_BIG}) SendMessageW(hwnd,WM_SETICON,slot,0);
+        SendMessageW(hwnd,RegisterWindowMessageW(L"TaskbarButtonCreated"),0,0);
+        require(app.icons_==generated,"recreating taskbar reuses current icons");
+        checkWindowIcons();
+        app.selectTheme(Session::defaultTheme);
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
-        render(L"empty.png");
+        checkThemedCovers(render(L"empty.png",856,584,Panel::none,Session::defaultTheme));
         auto idle=app.ui_[Control::visualizer];
         require(app.hit({idle.cx(),idle.cy()})==Hit{Control::visualizer},"idle spectrum can be opened");
         auto& lib=app.lib_;
@@ -814,6 +1704,7 @@ public:
         for (auto& item:music.items) {
             item.cached=true;
             item.artist=L"旅行日记";
+            item.setAlbum(L"夏日漫游");
             item.duration=188;
             item.info={8048576,320000,44100,2,16};
         }
@@ -828,8 +1719,22 @@ public:
         app.playback_={52,188,1.0,true,true};
         spectrumPreview();
         app.rebuild(false);
+        const auto oldArtist=lib.current()->artist;
+        const auto oldAlbum=lib.current()->album;
+        lib.current()->artist=L"旅行日记与蓝色海岸乐队特别合作";
+        lib.current()->setAlbum(L"夏日漫游 · 海边音乐会现场录音");
+        render(L"compact-tags.png",Layout::minWidth,Layout::minHeight,Panel::none,2);
+        require(app.g_.artistLabel_.layout->GetMaxWidth()<app.g_.artistLabel_.width &&
+                app.g_.albumLabel_.layout->GetMaxWidth()<app.g_.albumLabel_.width,
+                "long artist and album share the narrow pane");
+        lib.current()->artist=oldArtist;
+        lib.current()->album=oldAlbum;
         playlistLayout();
+        spectrumSpacing();
+        lyricLayout();
         lyricControls(file);
+        render(L"collections.png");
+        albumSorting();
         render(L"collections.png");
         require(app.rows_.size()==7,"visible tracks");
         spectrumControls();
@@ -837,18 +1742,21 @@ public:
                 "logo and app name open About");
         app.click(app.hit({85,29}));
         require(app.panel_==Panel::about,"about panel");
+        lib.session.expanded.width=856;
+        render(L"compact-about.png",Layout::minPlayerWidth,Layout::minHeight,Panel::about);
+        lib.session.expanded={};
         render(L"about.png",856,584,Panel::about,0);
         auto aboutHit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         require(!app.update_ && aboutHit(app.ui_.aboutLinks[0])==Hit{Control::projectLink,0} &&
                 aboutHit(app.ui_.aboutLinks[1])==Hit{Control::projectLink,1} &&
-                app.ui_.panel.height()<=220 && app.ui_.panel.width()<=340 &&
+                app.ui_.panel.height()<=220 && app.ui_.panel.width()<=270 &&
                 aboutHit(app.ui_.updateBtn)==Hit{Control::checkUpdate},"explicit About actions, no automatic request");
         app.update_=std::make_shared<updates::Check>();
         render(L"about-checking.png",728,510,Panel::about,4);
         auto pending=app.update_;
         app.click({Control::checkUpdate});
         require(app.update_==pending && app.playing(),"do not start two update requests");
-        app.update_->result=updates::Release{updates::Host::github,L"1.2.0",true};
+        app.update_->result=updates::Release{updates::Host::github,L"1.3.1",true};
         app.update_->status=updates::Status::newer;
         render(L"about-dark.png",728,510,Panel::about,4);
         require(aboutHit(app.ui_.updateBtn)==Hit{Control::checkUpdate} &&
@@ -865,13 +1773,48 @@ public:
         require(volume.cy()==play.cy() && volume.left>app.ui_[Control::next].right &&
                 app.hit({volume.cx(),volume.cy()}).control==Control::sound,"rightmost inline volume");
         auto row=app.ui_.row(0,0);
-        require(app.hit({row.right-60,row.cy()})==Hit{Control::groupRefresh,0} &&
+        require(app.hit({row.right-60,row.cy()})==Hit{Control::groupSort,0} &&
                 app.hit({row.right-96,row.cy()})==Hit{Control::groupAdd,0} &&
                 app.hit({row.right-132,row.cy()})==Hit{Control::groupPlay,0} &&
                 app.hit({row.right-24,row.cy()})==Hit{Control::groupMore,0},"collection actions");
-        auto trash=app.ui_[Control::clearAll],speed=app.ui_[Control::speed],seek=app.ui_[Control::seek];
-        require(trash.width()<=36 && app.hit({trash.cx(),trash.cy()}).control==Control::clearAll,
-                "icon-only clear list");
+        auto checkListButtons=[&] {
+            float previous=app.ui_.list.left;
+            for (auto id:{Control::search,Control::add,Control::newGroup,Control::clearAll}) {
+                const auto b=app.ui_[id];
+                require(b.width()==36 && b.height()==36 && b.cy()==app.ui_.headerY &&
+                        b.left>=previous+8 && b.bottom<app.ui_.list.top &&
+                        app.hit({b.cx(),b.cy()})==Hit{id},"playlist buttons aligned and independently clickable");
+                previous=b.right;
+            }
+        };
+        checkListButtons();
+        render(L"playlist-actions-dark.png",856,584,Panel::none,Session::defaultTheme);
+        checkListButtons();
+        render(L"playlist-actions-light.png",728,510,Panel::none,0);
+        checkListButtons();
+        render(L"compact-spectrum.png",Layout::minWidth,Layout::minHeight,Panel::spectrum);
+        require(app.ui_.panel.left>=app.ui_.split && app.ui_.panel.right<=app.ui_.width,
+                "narrow spectrum popup stays in the right pane");
+        auto minimum=render(L"compact-min.png",Layout::minWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
+        checkPlayerControls();
+        const auto header=app.ui_.row(0,0);
+        require(app.hit({header.cx(),header.cy()})==Hit{Control::group,0},"narrow album header remains draggable");
+        for (auto c:{Control::search,Control::add,Control::newGroup,Control::clearAll}) {
+            auto b=app.ui_[c];
+            require(b.left>app.ui_.split && b.bottom<app.ui_.list.top &&
+                    app.hit({b.cx(),b.cy()})==Hit{c},"narrow playlist header actions");
+        }
+        for (auto c:{Control::groupPlay,Control::groupAdd,Control::groupSort,Control::groupMore}) {
+            auto b=app.ui_.groupButton(c,0,0);
+            require(b.top>header.cy() && b.height()>=24 && b.bottom<=app.ui_.row(1,0).top &&
+                    app.hit({b.cx(),header.cy()})==Hit{Control::group,0} &&
+                    app.hit({b.cx(),b.cy()})==Hit{c,0} && app.hit({b.cx(),b.bottom-1})==Hit{c,0},
+                    "compact album actions keep their hit areas between the title and the next song");
+        }
+        checkPlayingMark(minimum);
+        checkClockRepaint(minimum);
+        render(L"collections.png");
+        auto speed=app.ui_[Control::speed],seek=app.ui_[Control::seek];
         require(speed.left>seek.right && speed.cy()==seek.cy() &&
                 app.hit({speed.cx(),speed.cy()}).control==Control::speed,"speed next to seek");
         auto day=app.ui_[Control::appearance];
@@ -897,7 +1840,7 @@ public:
         app.drag_.origin={src.left+90,src.cy()};
         app.mouseMove({dest.left+100,dest.cy()});
         require(app.drag_.active() && app.drag_.target.header==2,"highlight destination collection");
-        render(L"drag-target.png",856,622);
+        checkListRepaint(render(L"drag-target.png",856,622));
         auto target=app.ui_.row(3,0);
         app.mouseMove({target.left+90,target.bottom-8});
         require(app.drag_.target.slot.group==app.rows_[3].group && app.drag_.target.slot.index==1,
@@ -928,13 +1871,19 @@ public:
         require(lib.rate>1.6 && lib.rate<1.7,"arbitrary speed");
         app.pressed_={};
         render(L"themes.png",856,584,Panel::colors,3);
+        require(std::size(themes)==16 && std::count_if(std::begin(themes),std::end(themes),
+                [](const Theme& t){return t.dark();})==8,"eight light and eight dark themes");
+        require(app.ui_.panel.width()<=500 && app.ui_.panel.height()<=292,"compact theme panel");
         for (int i=0;i<static_cast<int>(std::size(themes));++i) {
             auto tile=app.ui_.colors[i];
-            require((tile.cy()>app.ui_.panel.top+255)==themes[i].dark() &&
+            require((tile.cy()>app.ui_.themeHeadings[1])==themes[i].dark() &&
                     app.hit({tile.cx(),tile.cy()})==Hit{Control::color,i},"grouped theme choices");
             app.click({Control::color,i});
             checkWindowIcons();
         }
+        app.click({Control::appearance});
+        app.click({Control::appearance});
+        require(lib.theme==15,"last new dark theme remembered");
         app.click({Control::color,2});
         app.click({Control::color,11});
         app.click({Control::appearance});
@@ -963,12 +1912,41 @@ public:
         app.setVolume(.65);
         auto savedTitle=lib.current()->title;
         auto savedPath=lib.current()->path;
+        auto savedAlbum=lib.current()->album;
+        lib.current()->setAlbum(L"夜航 · 夏日现场");
         lib.current()->title=L"旅行日记 · 夏天";
         lib.current()->path=L"C:\\音乐\\旅行日记\\风吹过的夏天.flac";
         app.showDetails({lib.activeId,lib.active()->current});
+        lib.session.expanded.width=856;
+        render(L"compact-info.png",Layout::minPlayerWidth,Layout::minHeight,Panel::info,Session::defaultTheme);
+        require(app.info_.text.ends_with(lib.current()->path.native()) &&
+                app.ui_.cancelBtn.width()==0 && app.info_.lines.back().layout->GetWordWrapping()==DWRITE_WORD_WRAPPING_WRAP,
+                "compact info wraps the path without adding a second action");
+        lib.session.expanded={};
         render(L"track-info.png",856,584,Panel::info,0);
+        auto& info=app.info_;
+        require(app.ui_.panel.width()<=312 && app.ui_.panel.height()<=312 &&
+                info.lines.back().bounds.left==info.lines.front().bounds.left &&
+                info.lines.back().ink==info.lines[info.lines.size()-2].ink,"file path follows the other plain text rows");
+        const auto& nameLine=info.lines.front();
+        auto atCharacter=[&](const InfoText::Line& row,UINT32 position) {
+            DWRITE_HIT_TEST_METRICS box{};
+            float x{},y{};
+            check_hresult(row.layout->HitTestTextPosition(position,FALSE,&x,&y,&box));
+            return Point{row.bounds.left+x+.25f,row.bounds.top+y+box.height/2};
+        };
+        require(info.text.starts_with(L"风吹过的夏天\r\n") && info.text.ends_with(lib.current()->path.native()) &&
+                info.text.find(L"夜航 · 夏日现场")!=std::wstring::npos && info.text.find(L"旅行日记 · 夏天")!=std::wstring::npos,
+                "selectable text includes title, metadata and original full path");
+        info.anchor=info.position(atCharacter(nameLine,4));
+        info.caret=info.position(atCharacter(nameLine,1));
+        require(info.selection()==L"吹过的","backwards selection follows the displayed Chinese text");
+        info.caret=info.position(atCharacter(info.lines[1],2));
+        require(info.selection()==L"夏天\r\n旅行","selection crosses line boundaries");
+        render(L"track-info-selection.png",856,584,Panel::info,0);
         lib.current()->title=savedTitle;
         lib.current()->path=savedPath;
+        lib.current()->album=std::move(savedAlbum);
         app.menu({Control::groupMore,2},{810,268});
         render(L"menu.png",856,584,Panel::commands,9);
         require(app.hit({app.ui_.panel.cx(),app.ui_.panel.top+22})==Hit{Control::choice,0},"menu actions");
@@ -985,11 +1963,16 @@ public:
         render(L"picker.png",728,510,Panel::picker,11);
         picker.destination=0;
         app.popup_.title=L"选择音乐或文件夹";
+        lib.session.expanded.width=856;
+        render(L"compact-picker.png",Layout::minPlayerWidth,Layout::minHeight,Panel::picker,1);
+        require(app.ui_.cancelBtn.left>=app.ui_.panel.left && app.ui_.cancelBtn.right<app.ui_.acceptBtn.left &&
+                app.ui_.checkBox.right<app.ui_.currentBtn.left,"minimum picker actions stay separate");
+        lib.session.expanded={};
         render(L"picker-main.png",728,510,Panel::picker,1);
         require(picker.selected.size()==2 && app.hit({app.ui_.browser.cx(),app.ui_.browser.top+17})==
                 Hit{Control::browseEntry,0},"mixed selection");
         render(L"compact-width.png",728,510,Panel::none,10);
-        for (auto control:{Control::groupMore,Control::groupAdd,Control::groupRefresh,Control::groupPlay}) {
+        for (auto control:{Control::groupMore,Control::groupAdd,Control::groupSort,Control::groupPlay}) {
             auto key=app.ui_.groupButton(control,2,0);
             require(app.hit({key.cx(),key.cy()})==Hit{control,2},"compact group actions");
         }
@@ -1067,21 +2050,29 @@ static LRESULT CALLBACK offscreenProc(HWND hwnd,UINT message,WPARAM wParam,LPARA
 int main() {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    WNDCLASSW wc{};
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+    wc.hIconSm=LoadIconW(nullptr,IDI_INFORMATION);
     wc.hInstance=GetModuleHandleW(nullptr);
     wc.lpfnWndProc=offscreenProc;
     wc.lpszClassName=L"MyMusic.OffscreenTest";
-    if (!RegisterClassW(&wc)) return 2;
+    if (!RegisterClassExW(&wc)) return 2;
     auto hwnd=CreateWindowExW(0,wc.lpszClassName,L"",WS_OVERLAPPEDWINDOW,
                              0,0,856,584,nullptr,nullptr,wc.hInstance,nullptr);
     if (!hwnd) return 2;
     int result=0;
-    const auto file=std::filesystem::temp_directory_path()/(L"MyMusic-metadata-"+std::to_wstring(GetCurrentProcessId())+L".wav");
+    const auto file=std::filesystem::temp_directory_path()/std::format(L"MyMusic-metadata-{}-{}.wav",
+        GetCurrentProcessId(),GetTickCount64());
     if (std::filesystem::exists(file)) return 2;
     try {
         makeWave(file);
-        ViewTest test(hwnd);
-        test.run(file);
+        {
+            ViewTest test(hwnd,wc);
+            test.run(file);
+        }
+        require(GetClassLongPtrW(hwnd,GCLP_HICON)==reinterpret_cast<ULONG_PTR>(wc.hIcon) &&
+                GetClassLongPtrW(hwnd,GCLP_HICONSM)==reinterpret_cast<ULONG_PTR>(wc.hIconSm),
+                "restore borrowed class icons before releasing themed handles");
     } catch (const winrt::hresult_error& e) {
         std::cerr << std::hex << e.code().value << '\n';
         result=1;

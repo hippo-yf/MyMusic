@@ -1,6 +1,9 @@
 #include "library.h"
+#include <windows.h>
 #include <algorithm>
 #include <compare>
+#include <numeric>
+#include <random>
 #include <string_view>
 
 namespace {
@@ -77,7 +80,6 @@ Number parseNumber(Text token) {
 struct Key {
     std::vector<Number> primary, secondary;
     bool operator<(const Key& other) const {
-        if (primary.empty()!=other.primary.empty()) return !primary.empty();
         if (auto order=primary<=>other.primary; order!=0) return order<0;
         return secondary<other.secondary;
     }
@@ -113,32 +115,97 @@ Key filenameKey(Text stem) {
     if (key.primary.empty()) key.primary.swap(key.secondary);
     return key;
 }
+
+bool textLess(const std::wstring& a,const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_LESS_THAN;
+}
 }
 
-int Playlist::sortByFilename(int target) {
+int Playlist::sortBy(TrackSort order,int target) {
+    const bool sameRule=sorting==order && !manualOrder;
+    sorting=order;
     manualOrder=false;
-    struct Entry { Key key; int index; };
-    std::vector<Entry> order;
-    order.reserve(items.size());
-    for (int i=0; i<size(); ++i)
-        order.push_back({filenameKey(items[i].path.stem().native()),i});
-
-    // Parse once per song and move each full record (including its cache) at most once.
-    auto less=[](const Entry& a,const Entry& b){ return a.key<b.key; };
-    if (!std::is_sorted(order.begin(),order.end(),less)) {
-        std::stable_sort(order.begin(),order.end(),less);
-        std::vector<Track> sorted;
-        sorted.reserve(items.size());
-        const int selected=current, requested=target;
-        for (int i=0; i<size(); ++i) {
-            const int original=order[i].index;
-            if (original==selected) current=i;
-            if (original==requested) target=i;
-            sorted.push_back(std::move(items[original]));
+    std::vector<int> indices(items.size());
+    std::iota(indices.begin(),indices.end(),0);
+    // Missing numbers and metadata go last in both directions. Equal keys
+    // keep the previous order, including any manual ordering within a group.
+    auto arrange=[&](auto less,auto missing) {
+        auto compare=[&](int a,int b) {
+            const bool ma=missing(a),mb=missing(b);
+            if (ma!=mb) return !ma;
+            return !ma && (order.descending?less(b,a):less(a,b));
+        };
+        if (!std::is_sorted(indices.begin(),indices.end(),compare))
+            std::stable_sort(indices.begin(),indices.end(),compare);
+    };
+    switch (order.field) {
+    case SortField::filename: {
+        std::vector<std::wstring> names;
+        names.reserve(items.size());
+        for (const auto& t:items) names.push_back(t.displayName());
+        arrange([&](int a,int b){return textLess(names[a],names[b]);},[&](int i){return names[i].empty();});
+        break;
+    }
+    case SortField::chapter: {
+        std::vector<Key> keys;
+        keys.reserve(items.size());
+        for (const auto& t:items) keys.push_back(filenameKey(t.displayName()));
+        arrange([&](int a,int b){return keys[a]<keys[b];},[&](int i){return keys[i].primary.empty();});
+        break;
+    }
+    case SortField::bytes:
+        arrange([&](int a,int b){return items[a].info.bytes<items[b].info.bytes;},
+                [&](int i){return !items[i].info.bytes;});
+        break;
+    case SortField::modified:
+        arrange([&](int a,int b){return items[a].modified<items[b].modified;},
+                [&](int i){return !items[i].modified;});
+        break;
+    case SortField::artist:
+        arrange([&](int a,int b){return textLess(items[a].artist,items[b].artist);},
+                [&](int i){return items[i].artist.empty();});
+        break;
+    case SortField::album:
+        arrange([&](int a,int b){return textLess(*items[a].album,*items[b].album);},
+                [&](int i){return !items[i].hasAlbum();});
+        break;
+    case SortField::duration:
+        arrange([&](int a,int b){return items[a].duration<items[b].duration;},
+                [&](int i){return !(items[i].duration>0);});
+        break;
+    case SortField::random:
+        if (size()>1) {
+            static thread_local std::mt19937 generator{std::random_device{}()};
+            do {
+                std::shuffle(indices.begin(),indices.end(),generator);
+            } while (std::is_sorted(indices.begin(),indices.end()));
         }
-        items.swap(sorted);
+        break;
+    }
+    // Remap both cursors before consuming the permutation in place. A large
+    // album needs only an index per track, not another vector of full tracks.
+    auto remap=[&](int index) {
+        if (!valid(index)) return index;
+        return static_cast<int>(std::find(indices.begin(),indices.end(),index)-indices.begin());
+    };
+    // A duration correction may not change any positions. In that case
+    // retain previous/next history in shuffle playback mode.
+    if (!sameRule || !std::is_sorted(indices.begin(),indices.end())) resetShuffle();
+    current=remap(current);
+    target=remap(target);
+    for (int start=0;start<size();++start) {
+        if (indices[start]==start) continue;
+        auto saved=std::move(items[start]);
+        int dest=start;
+        while (indices[dest]!=start) {
+            const int src=indices[dest];
+            items[dest]=std::move(items[src]);
+            indices[dest]=dest;
+            dest=src;
+        }
+        items[dest]=std::move(saved);
+        indices[dest]=dest;
     }
     if (!valid(current)) current=first();
-    resetShuffle();
     return target;
 }

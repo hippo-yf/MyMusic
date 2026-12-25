@@ -1,22 +1,87 @@
 #include "library.h"
 #include <algorithm>
+#include <windows.h>
+
+namespace {
+using Text=std::wstring_view;
+struct SearchWord {
+    Text value;
+    // Common chapter numbers and Chinese keywords need no case conversion.
+    bool literal=std::all_of(value.begin(),value.end(),[](wchar_t c) {
+        return (c>=L'0' && c<=L'9') || (c>=0x4E00 && c<=0x9FFF);
+    });
+    bool in(Text text) const {
+        if (text.size()<value.size()) return false;
+        if (literal) return text.find(value)!=Text::npos;
+        return FindStringOrdinal(FIND_FROMSTART,text.data(),static_cast<int>(text.size()),
+                                 value.data(),static_cast<int>(value.size()),TRUE)>=0;
+    }
+};
+
+bool matches(const Track& track,const std::vector<SearchWord>& words) {
+    Text name=track.path.native();
+    name.remove_prefix(name.find_last_of(L"\\/")+1);
+    for (const auto& word:words) {
+        if (word.in(name) || word.in(track.title) || word.in(track.artist)
+            || (track.hasAlbum() && word.in(*track.album))) continue;
+        return false;
+    }
+    return true;
+}
+}
 
 // The playback queues stay independent. A group header can be placed between
 // any two ungrouped songs without putting the group's tracks into that queue.
-std::vector<Row> Library::rows(bool foldGroups) const {
+std::vector<Row> Library::rows(bool foldGroups,PlaylistFilter* filter) const {
     std::vector<Row> result;
+    const bool searching=filter && filter->active();
+    std::vector<SearchWord> words,remaining;
+    if (filter) {
+        filter->total=0;
+        filter->counts.clear();
+        Text query=filter->query;
+        constexpr Text spaces=L" \t\r\n　";
+        for (auto i=query.find_first_not_of(spaces);i!=Text::npos;) {
+            auto end=query.find_first_of(spaces,i);
+            words.push_back({query.substr(i,end-i)});
+            i=query.find_first_not_of(spaces,end);
+        }
+    }
     size_t count=singles.items.size()+groups.size();
-    if (!foldGroups) for (const auto& group:groups) if (group.expanded) count+=group.items.size();
+    if (!foldGroups && !searching) for (const auto& group:groups) if (group.expanded) count+=group.items.size();
     result.reserve(count);
     int track=0;
+    auto appendSingles=[&](int end) {
+        for (;track<end;++track) {
+            if (searching && !matches(singles.items[track],words)) continue;
+            result.push_back({singlesId,track});
+            if (searching) ++filter->total;
+        }
+    };
     for (const auto& group:groups) {
         int before=group.singlesBefore<0?singles.size():std::min(group.singlesBefore,singles.size());
-        while (track<before) result.push_back({singlesId,track++});
+        appendSingles(before);
+        if (searching) {
+            // Test the album name once, even for albums with thousands of songs.
+            remaining.clear();
+            for (const auto& word:words) if (!word.in(group.name)) remaining.push_back(word);
+            const bool show=!foldGroups && filter->expanded(group);
+            int hits=0;
+            for (int i=0;i<group.size();++i) {
+                if (!remaining.empty() && !matches(group.items[i],remaining)) continue;
+                if (hits==0) result.push_back({group.id});
+                ++hits;
+                if (show) result.push_back({group.id,i});
+            }
+            if (hits) filter->counts.emplace(group.id,hits);
+            filter->total+=hits;
+            continue;
+        }
         result.push_back({group.id});
         if (!foldGroups && group.expanded)
             for (int i=0;i<group.size();++i) result.push_back({group.id,i});
     }
-    while (track<singles.size()) result.push_back({singlesId,track++});
+    appendSingles(singles.size());
     return result;
 }
 
@@ -90,13 +155,17 @@ Row Library::move(Row source,DropSlot slot) {
                     [&](const Track& item){return samePath(item.path,path);})) return {};
         const bool selected=from->current==source.track;
         const bool active=selected && activeId==source.group;
+        const auto resume=from->resumeSeconds;
         auto item=from->remove(source.track);
         if (from!=to) item.requested=false; // Pending tag callbacks belong to the old list.
         to->excluded.erase(item.path);
         to->items.insert(to->items.begin()+insertion,std::move(item));
-        if (active || (from==to && selected) || to->current<0) to->current=insertion;
+        if (active || (from==to && selected)) {
+            to->current=insertion;
+            to->resumeSeconds=to->id>0?resume:std::nullopt;
+        } else if (to->current<0) to->current=insertion;
         else if (to->current>=insertion) ++to->current;
-        if (active) activeId=to->id;
+        if (active) activate(to->id);
         to->manualOrder=true;
         to->resetShuffle();
         placed={to->id,insertion};

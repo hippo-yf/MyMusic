@@ -43,10 +43,50 @@ void run(const fs::path& dir) {
     auto l=parse(L"[ar:demo]\r\n[00:01.20][0:03.2]<00:01.20>甲<00:01.50>乙\n[00:02]丙\n[offset:+100]");
     check(l.timed && l.lines.size()==3 && l.current(1099)==-1 && l.current(1100)==0 &&
           l.current(1900)==1 && l.current(3100)==2,"LRC order, repeated lines, offset");
-    check(l.lines[2].text==L"甲乙" && l.lines[2].highlighted(3399)==1 &&
-          l.lines[2].highlighted(3400)==2,"enhanced LRC");
+    check(l.lines[2].text==L"甲乙" && l.lines[2].highlight(3250)==Highlight{0,1,.5f} &&
+          l.lines[2].highlight(3400)==Highlight{1,2,0.f},"repeated ELRC shifts starts and ends");
+    l=parse(L"[00:01]甲乙丙丁\n[00:05]结束");
+    check(!l.hasWordTiming() && l.lines[0].highlight(3000,l.lines[1].ms)==Highlight{0,4,.5f} &&
+          l.lines[0].highlight(999)==Highlight{},"estimate ordinary LRC only during the line");
+    check(!parse(L"[00:01]<00:01>重复行时间").hasWordTiming(),"a repeated line start is not word timing");
+    l=parse(L"[00:01]甲<00:02>乙\n[00:03]丙");
+    check(l.lines.at(0).highlight(2500,l.lines.at(1).ms)==Highlight{1,2,.5f},
+          "missing final end tag uses a nearby next line");
+    for (auto row:{L"[00:01]<00:01.2>甲<00:02>乙<00:03>",
+                   L"<00:01.2>甲<00:02>乙<00:03>",
+                   L"[00:01:200]甲[00:02:000]乙[00:03:000]"}) {
+        l=parse(row);
+        const auto& line=l.lines.at(0);
+        check(l.timed && line.text==L"甲乙" && line.words.size()==2 &&
+              line.highlight(1199)==Highlight{} && line.highlight(1600)==Highlight{0,1,.5f} &&
+              line.highlight(2500)==Highlight{1,2,.5f} && line.highlight(4000)==Highlight{1,2,1.f},
+              "inline timestamps, delayed start, last-word end marker");
+    }
+    for (auto pair:{L"[00:01]AB\n[00:01]<00:01>甲<00:02>乙",
+                    L"[00:01]<00:01>甲<00:02>乙\n[00:01]AB"}) {
+        l=parse(pair);
+        const auto& line=l.lines.at(0);
+        check(l.lines.size()==1 && line.text==L"甲乙  /  AB" && line.originalLength==2 &&
+              line.highlight(1500)==Highlight{0,1,.5f} && line.highlight(5000).end==2,
+              "translation keeps word timings in either order");
+    }
+    l=parse(L"[00:01]甲乙\n[00:01]甲<00:02>乙");
+    check(l.lines.size()==1 && l.lines[0].text==L"甲乙" && l.lines[0].words.size()==2,
+          "prefer timed duplicate");
+    for (auto row:{L"[1000,1500](1000,300,0)甲(1800,400,0)乙",L"[1000,1500]<0,300,0>甲<800,400,0>乙"}) {
+        l=parse(row);
+        const auto& line=l.lines.at(0);
+        check(l.timed && line.text==L"甲乙" && line.highlight(1150)==Highlight{0,1,.5f} &&
+              line.highlight(1600)==Highlight{0,1,1.f} && line.highlight(2000)==Highlight{1,2,.5f} &&
+              line.highlight(2500)==Highlight{},"millisecond words with pauses and explicit end");
+    }
     l=parse(L"1\r\n00:00:01,500 --> 00:00:02,500\r\nA\r\nB\r\n\r\n2\n00:00:04,000 --> 00:00:06,000\nC");
     check(l.timed && l.lines.size()==2 && l.lines[0].text==L"A  B" && l.lines[0].until==2500,"SRT");
+    check(l.lines[0].highlight(2000)==Highlight{0,4,.5f} && l.lines[0].highlight(2500)==Highlight{},
+          "subtitle progress and gap");
+    l=parse(L"[1000,1500](1000,500,0)(甲)(1600,500,0)乙\n[offset:-200]");
+    check(l.lines.at(0).text==L"(甲)乙" && l.lines[0].highlight(2050)==Highlight{3,4,.5f} &&
+          l.lines[0].until==2700,"millisecond durations, offset and literal punctuation");
     check(parse(L"[ti:test]\n[00:00]").lines.empty() && parse(std::wstring(5000,L'A')).lines.empty(),"empty and oversized");
     auto file=dir/L"test.mp3";
     std::string uslt=id3("USLT",std::string("\3eng\0",5)+"one\ntwo");
@@ -60,12 +100,25 @@ void run(const fs::path& dir) {
     write(file,sylt);
     l=load(file);
     check(l.timed && l.lines.at(1).ms==2345 && l.source.empty(),"SYLT before plain text");
+    auto timedText=id3("USLT",std::string("\3eng\0",5)+"[00:01]AB");
+    auto syllables=id3("SYLT",std::string("\3eng\2\1\0A\0",9)+integer(1000)+std::string("B\n\0",3)+integer(1500));
+    write(file,timedText.substr(0,6)+length(timedText.substr(10)+syllables.substr(10)));
+    l=load(file);
+    check(l.lines.at(0).text==L"AB" && l.lines[0].highlight(1250)==Highlight{0,1,.5f},
+          "later embedded SYLT wins over line-synced USLT");
     write(sidecar,"\xef\xbb\xbf[00:01.3]line");
     check(load(file).source==sidecar,"timed external first");
     write(manual,std::string("\xfe\xff\0A\0\n\0B",8));
     l=load(file,manual);
     check(l.lines.at(1).text==L"B" && l.source==manual && !l.timed,"manual override, UTF-16 BE");
     check(load(file,dir/L"missing.lrc").source==sidecar,"missing manual file fallback");
+    auto enhanced=dir/L"test.elrc";
+    write(enhanced,"[00:01]<00:01>A<00:02>B");
+    check(load(file).source==enhanced && load(file,sidecar).source==sidecar,
+          "automatic word timing and explicit manual selection");
+    auto yrc=dir/L"test.yrc";
+    write(yrc,"[1000,1000](1000,500,0)A(1500,500,0)B");
+    check(supported(yrc) && load(file,yrc).lines.at(0).words.size()==2,"plain YRC selection");
     auto flac=dir/L"vorbis.flac";
     auto block=length("test",true)+integer(1,true)+length("LYRICS=[01:01.23]abc",true);
     write(flac,"fLaC"+std::string("\x84",1)+integer(unsigned(block.size())).substr(1)+block);

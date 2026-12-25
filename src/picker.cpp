@@ -88,7 +88,7 @@ void App::navigate(fs::path path) {
         picker_.entries=std::move(entries);
         if (error) picker_.warning=L"无法访问此目录，请检查路径或换一个目录。";
         else if (!picker_.lyricsOnly) lib_.session.directory=picker_.folder;
-        hover_=hit(cursor_);
+        hover_=cursorHit();
     },picker_.lyricsOnly);
     refresh();
 }
@@ -174,7 +174,7 @@ void App::drawPicker() {
         }
         auto iconX=row.left+(p.lyricsOnly?20.f:42.f);
         g_.icon(entry.folder?Icon::folder:Icon::note,iconX,y,17,t.accent);
-        g_.text(entry.name,{iconX+18,row.top,row.right-40,row.bottom},13,selected?t.accent:t.ink,500);
+        g_.text(entry.name,{iconX+15,row.top,row.right-(entry.folder?32:6),row.bottom},13,selected?t.accent:t.ink,500);
         if (entry.folder) g_.icon(Icon::chevron,row.right-18,y,15,t.secondary);
     }
     g_.unclip();
@@ -184,21 +184,22 @@ void App::drawPicker() {
     }
     std::wstring summary;
     if (!p.warning.empty()) summary=p.warning;
-    else if (p.lyricsOnly) summary=p.selected.empty()?L"LRC · ELRC · SRT · TXT":p.entries[*p.selected.begin()].name;
+    else if (p.lyricsOnly) summary=p.selected.empty()?L"LRC · ELRC · YRC · SRT · TXT":p.entries[*p.selected.begin()].name;
     else if (p.selected.empty()) summary=p.destination>0?L"所选单曲和文件夹都会加入这张专辑。":
         b.width()<280?L"单曲加入列表，文件夹新建专辑。":L"单曲直接加入列表，每个文件夹新建一张专辑。";
     else {
         int folders=0;
         for (auto i:p.selected) if (p.entries[i].folder) ++folders;
         auto songs=p.selected.size()-folders;
-        if (auto list=lib_.find(p.destination))
+        if (b.width()<250) summary=std::format(L"已选 {} 个文件、{} 个文件夹",songs,folders);
+        else if (auto list=lib_.find(p.destination))
             summary=std::format(L"已选 {} 个文件、{} 个文件夹    加入「{}」",songs,folders,list->name);
         else if (songs && folders)
             summary=std::format(L"将添加 {} 首独立单曲，并按文件夹新建 {} 张专辑",songs,folders);
         else if (folders) summary=std::format(L"将按文件夹新建 {} 张专辑",folders);
         else summary=std::format(L"将添加 {} 首独立单曲",songs);
     }
-    g_.text(summary,{r.left+20,b.bottom+6,r.right-20,b.bottom+37},13,t.secondary);
+    g_.text(summary,{r.left+16,b.bottom+6,r.right-16,b.bottom+37},b.width()<250?12.f:13.f,t.secondary);
     if (!p.folder.empty() && !p.lyricsOnly) {
         if (hover_.control==Control::browseCurrent) g_.fill(ui_.currentBtn,t.light,8);
         g_.text(L"选当前目录",ui_.currentBtn,13,t.accent,600,center);

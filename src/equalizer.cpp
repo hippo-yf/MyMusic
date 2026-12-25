@@ -6,8 +6,8 @@ void App::changeEqCount(int count) {
     if (count<Bands::minimum || count>Bands::maximum || count==lib_.gains.size()) return;
     // Always derive previews from the last edited curve. Scrolling down to
     // three and back must not progressively smooth or round away the edits.
-    const auto source=eqSource_.value_or(lib_.gains);
-    if (setBands(source.resample(count))) eqSource_=source;
+    const auto source=lib_.eqSource().value_or(lib_.gains);
+    if (setBands(source.resample(count)) && source.size()!=count) lib_.eqSource()=source;
 }
 
 int App::lastEqPage() const {
@@ -16,7 +16,7 @@ int App::lastEqPage() const {
 
 void App::changeEqPage(int delta) {
     eqPage_=std::clamp(eqPage_+delta,0,lastEqPage());
-    hover_=hit(cursor_);
+    hover_=cursorHit();
     showTip_=false;
     refresh();
 }
@@ -54,15 +54,19 @@ void App::eqClick(Hit button) {
     case eqPreset:
         if (i>=0 && i<static_cast<int>(std::size(presets)) &&
             setBands(presets[i].gains.resample(lib_.gains.size()))) {
-            eqSource_=presets[i].gains;
+            auto& source=lib_.eqSource();
+            if (presets[i].gains.size()==lib_.gains.size()) source.reset();
+            else source=presets[i].gains;
             lib_.selectedPreset=-1;
+            SetTimer(window_,cacheTimer,1200,nullptr);
         }
         break;
     case eqUser:
         if (i>=0 && i<static_cast<int>(lib_.userPresets.size()) && setBands(lib_.userPresets[i].gains)) {
-            eqSource_.reset();
+            lib_.eqSource().reset();
             lib_.selectedPreset=i;
             eqPage_=i/ui_.eqPageSize;
+            SetTimer(window_,cacheTimer,1200,nullptr);
         }
         break;
     case eqPrev: changeEqPage(-1);break;
@@ -120,6 +124,9 @@ void App::commitPreset(Action action) {
     // A preview modifies only the live curve. Update a named copy explicitly
     // and keep the previous copy if the portable playlist cannot be written.
     auto previous=saved;
+    // Preset indices move on deletion. Retain each album's exact curve
+    // and roll back the affected references if the playlist write fails.
+    std::vector<std::pair<PlaybackSettings*,int>> remapped;
     switch (action) {
     case Action::savePreset: saved[index].gains=lib_.gains;break;
     case Action::newPreset:
@@ -127,23 +134,36 @@ void App::commitPreset(Action action) {
         lib_.selectedPreset=static_cast<int>(saved.size())-1;
         break;
     case Action::renamePreset: saved[index].name=std::move(name);break;
-    case Action::deletePreset:
+    case Action::deletePreset: {
+        auto remap=[&](Playlist& list) {
+            if (!list.savedPlayback || list.savedPlayback->selectedPreset<index) return;
+            auto& settings=*list.savedPlayback;
+            remapped.emplace_back(&settings,settings.selectedPreset);
+            settings.selectedPreset=settings.selectedPreset==index?-1:settings.selectedPreset-1;
+        };
+        remap(lib_.singles);
+        for (auto& list:lib_.groups) remap(list);
         saved.erase(saved.begin()+index);
         lib_.selectedPreset=-1;
         break;
+    }
     default:return;
     }
+    const bool committed=action==Action::newPreset || action==Action::savePreset;
+    const auto source=lib_.eqSource();
+    if (committed) lib_.eqSource().reset();
     if (!saveSession()) {
         saved=std::move(previous);
         lib_.selectedPreset=index;
+        if (committed) lib_.eqSource()=source;
+        for (auto [settings,original]:remapped) settings->selectedPreset=original;
         toast(L"无法保存预设，请检查播放列表的写入权限");
         return;
     }
-    if (action==Action::newPreset || action==Action::savePreset) eqSource_.reset();
     notice_.clear();
     if (panel_!=Panel::eq) openPanel(Panel::eq);
     else changeEqPage(index/ui_.eqPageSize-eqPage_);
-    if (IsWindowVisible(window_)) SetFocus(window_);
+    if (IsWindowVisible(panelHost())) SetFocus(panelHost());
     refresh();
 }
 
@@ -152,6 +172,7 @@ void App::drawEqualizer() {
     constexpr auto center=Align::center;
     const auto& t=palette();
     const auto& r=ui_.panel;
+    const bool slim=r.width()<280;
     auto selected=lib_.currentPreset();
     const int count=lib_.gains.size();
     g_.text(L"Hz / dB",{r.left+86,r.top+7,r.left+150,r.top+48},12,t.secondary);
@@ -159,7 +180,7 @@ void App::drawEqualizer() {
         g_.text(L"双击滑杆归零",{r.left+200,r.top+7,r.right-57,r.top+48},12,t.secondary,400,Align::right);
     const auto& first=ui_.eqCounts.front();
     const auto& endButton=ui_.eqCounts.back();
-    g_.text(L"频段",{first.left-37,first.top,first.left-5,first.bottom},13,t.secondary,500);
+    if (!slim) g_.text(L"频段",{first.left-37,first.top,first.left-5,first.bottom},13,t.secondary,500);
     g_.fill({first.left-2,first.top-2,endButton.right+2,endButton.bottom+2},t.hover,10);
     for (int i=Bands::minimum;i<=Bands::maximum;++i) {
         const auto b=ui_.eqCounts[i-Bands::minimum];
@@ -170,8 +191,8 @@ void App::drawEqualizer() {
     for (int level:{-12,-6,0,6,12}) {
         const auto& rail=ui_.sliders.front();
         auto y=rail.cy()-level*rail.height()/24;
-        g_.fill({r.left+48,y-.5f,r.right-24,y+.5f},t.rail,0,level?.35f:.9f);
-        if (level%12==0) g_.text(level?std::format(L"{:+}",level):L"0",
+        g_.fill({r.left+(slim?10:48),y-.5f,r.right-(slim?10:24),y+.5f},t.rail,0,level?.35f:.9f);
+        if (!slim && level%12==0) g_.text(level?std::format(L"{:+}",level):L"0",
                                   box(r.left+25,y,32,24),11,t.secondary,500,center);
     }
     for (int i=0;i<count;++i) {
@@ -180,7 +201,7 @@ void App::drawEqualizer() {
         bool hot=hover_==Hit{band,i} || pressed_==Hit{band,i};
         const bool thin=b.width()<32;
         g_.text(db?std::format(L"{:+}",db):L"0",box(b.cx(),b.top-22,b.width()+2,24),
-                thin?10.f:13.f,db?t.accent:t.secondary,600,center);
+                b.width()<18?8.f:thin?10.f:13.f,db?t.accent:t.secondary,600,center);
         drawVertical(b,(db+12)/24.,hot,true);
         const int hz=lib_.gains.frequency(i);
         auto label=hz<1000?std::to_wstring(hz):std::format(L"{}k",hz/1000.);
@@ -196,13 +217,14 @@ void App::drawEqualizer() {
         g_.text(presets[i].name,b,13,active?onAccent():t.ink,500,center);
     }
 
-    g_.fill({r.left+22,r.top+341,r.right-22,r.top+342},t.rail,0,.7f);
     float y=ui_.eqSaveBtn.cy();
+    const float divider=(ui_.eqChoices.back().bottom+ui_.eqSaveBtn.top)*.5f;
+    g_.fill({r.left+22,divider,r.right-22,divider+1},t.rail,0,.7f);
     const bool dirty=selected && lib_.gains!=selected->gains;
     const auto end=ui_.eqRenameBtn.left-2;
     const bool shortStatus=dirty && end<r.left+135;
     if (!selected || end>=r.left+82)
-        g_.text(shortStatus?L"已修改":L"我的预设",{r.left+20,y-16,r.left+94,y+16},15,
+        g_.text(shortStatus?L"已修改":L"我的预设",{r.left+(slim?12:20),y-16,r.left+94,y+16},slim?13.f:15.f,
                 shortStatus?t.accent:t.ink,600);
     auto button=[&](Rect b,Control c,const wchar_t* label,Color ink) {
         bool hot=hover_.control==c;
@@ -219,14 +241,15 @@ void App::drawEqualizer() {
             g_.text(selected->name,{r.left+144,y-15,end,y+15},13,t.accent,600);
         button(ui_.eqRenameBtn,eqRename,L"重命名",t.secondary);
         button(ui_.eqDeleteBtn,eqDelete,L"删除",t.dark()?0xFF92A1:0xBC4054);
-    } else if (!builtIn) {
+    } else if (!builtIn && !slim) {
         g_.text(L"未保存",{r.left+90,y-15,ui_.eqSaveAsBtn.left-4,y+15},12,t.accent,500);
     }
     button(ui_.eqSaveAsBtn,eqSaveAs,L"另存为",t.accent);
     button(ui_.eqSaveBtn,eqSave,L"保存",onAccent());
     const auto& list=lib_.userPresets;
     if (list.empty()) {
-        g_.text(L"调好音效后，点击「保存」为预设命名。",{r.left+22,r.top+390,r.right-22,r.bottom-12},
+        g_.text(slim?L"点击「保存」为预设命名":L"调好音效后，点击「保存」为预设命名。",
+                {r.left+22,r.bottom-60,r.right-22,r.bottom-12},
                 13,t.secondary);
         return;
     }

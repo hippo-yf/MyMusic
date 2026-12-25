@@ -16,7 +16,7 @@ void App::toggleLyrics() {
     lib_.session.showLyrics=!lib_.session.showLyrics;
     loadLyrics();
     syncPlaybackTimers(IsIconic(window_)!=FALSE);
-    hover_=hit(cursor_);
+    hover_=cursorHit();
     showTip_=false;
     refresh();
 }
@@ -66,7 +66,7 @@ void App::loadLyrics(std::optional<fs::path> selected) {
         lyrics_=std::move(sheet);
         lyricBrowse_=-1;
         layout();
-        hover_=hit(cursor_);
+        hover_=cursorHit();
         syncPlaybackTimers(IsIconic(window_)!=FALSE);
         refresh();
     });
@@ -86,16 +86,26 @@ int App::lyricCenter(int64_t time) const {
     return current;
 }
 
+lyrics::Highlight App::lyricHighlight(int index,int64_t time) {
+    const auto& line=lyrics_.lines[index];
+    if (index+1<int(lyrics_.lines.size())) return line.highlight(time,lyrics_.lines[index+1].ms);
+    // No following timestamp. Limit the estimate to the remaining track time.
+    auto end=std::llround(duration()*1000)-lyricDelay_;
+    if (end<=line.ms) end=INT64_MAX;
+    if (line.words.empty() && line.until==INT64_MAX) end=std::min(end,line.ms+6000);
+    return line.highlight(time,end);
+}
+
 bool App::lyricsChanged() {
     if (!lyrics_.timed) return false;
-    if (lyricScrolling_) return true;
     const auto now=lyricTime();
+    if (now==lyricPaintTime_) return false;
     const auto current=lyrics_.current(now);
     if (current!=lyrics_.current(lyricPaintTime_)) return true;
-    if (current<0) return false;
+    if (current<0 || (lyricBrowse_>=0 && lyricBrowse_!=current)) return false;
     const auto& line=lyrics_.lines[current];
     return (now<line.until)!=(lyricPaintTime_<line.until) ||
-           line.highlighted(now)!=line.highlighted(lyricPaintTime_);
+           lyricHighlight(current,now)!=lyricHighlight(current,lyricPaintTime_);
 }
 
 void App::drawLyrics() {
@@ -103,7 +113,7 @@ void App::drawLyrics() {
     const auto area=ui_[lyric];
     if (area.width()<=0) return;
     const auto& t=palette();
-    if (!mini_) {
+    if (!mini_ && (hover_.control==lyric || hover_.control==lyricMenu)) {
         const auto more=ui_[lyricMenu];
         bool hot=hover_.control==lyricMenu;
         if (hot) g_.fill(more,t.light,8);
@@ -119,27 +129,21 @@ void App::drawLyrics() {
     lyricPaintTime_=time;
     const auto center=lyricCenter(time);
     const auto count=int(lyrics_.lines.size());
-    const float step=mini_?area.height():area.height()/3;
-    const int radius=mini_?0:1;
+    const float step=ui_.singleLyric?area.height():area.height()/3;
+    const int radius=ui_.singleLyric?0:1;
     for (int i=std::max(0,center-radius);i<=std::min(count-1,center+radius);++i) {
         const auto& line=lyrics_.lines[i];
         const auto bounds=box(area.cx(),area.cy()+(i-center)*step,area.width(),step);
         const bool hover=hover_.control==lyric && bounds.contains(cursor_);
         if (i!=center) {
-            g_.text(line.text,bounds,step<22?12.f:13.f,hover?t.accent:t.secondary,400,Align::center);
+            g_.text(line.text,bounds,ui_.lyricContextFont,hover?t.accent:t.secondary,400,Align::center);
             continue;
         }
         const bool active=!lyrics_.timed || (time>=line.ms && time<line.until &&
                                              (i==count-1 || time<lyrics_.lines[i+1].ms));
-        auto highlight=active?line.highlighted(time):0;
-        const auto end=std::min(line.until,i+1<count?lyrics_.lines[i+1].ms:line.ms+6000);
-        const bool scroll=active && lyrics_.timed && line.words.empty();
-        const float progress=scroll?
-            std::clamp(float(time-line.ms)/float(std::max<int64_t>(1,end-line.ms))*1.4f-.2f,0.f,1.f):
-            active && !line.words.empty() && highlight==line.text.size()?1.f:0.f;
-        const bool overflow=g_.lyricText(line.text,bounds,mini_?13.f:step<22?15.f:16.f,
-            active||hover||lyricBrowse_>=0?t.ink:t.secondary,t.accent,highlight,progress);
-        lyricScrolling_=overflow && scroll && progress<1;
+        const auto progress=active && lyrics_.timed?lyricHighlight(i,time):lyrics::Highlight{};
+        const auto base=!lyrics_.timed?t.accent:active||hover||lyricBrowse_>=0?t.ink:t.secondary;
+        g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress);
     }
 }
 
@@ -158,7 +162,7 @@ void App::clickLyrics() {
         return;
     }
     auto area=ui_[Control::lyric];
-    const auto row=mini_?0:std::clamp(int(3*(cursor_.y-area.top)/area.height()),0,2)-1;
+    const auto row=ui_.singleLyric?0:std::clamp(int(3*(cursor_.y-area.top)/area.height()),0,2)-1;
     int index=lyricCenter(lyricTime())+row;
     if (index<0 || index>=int(lyrics_.lines.size())) return;
     if (lyrics_.timed) seek((lyrics_.lines[index].ms+lyricDelay_)/1000.);
@@ -170,13 +174,14 @@ void App::lyricOptions() {
     if (!track || mini_) return;
     popup_={};
     popup_.trackPath=track->path;
-    const auto btn=ui_[Control::lyricMenu];
-    popup_.anchor={btn.right-204,btn.bottom+4};
+    popup_.action=Action::chooseLyrics;
+    popup_.anchor.y=ui_[Control::lyricMenu].cy();
     auto& choices=popup_.options;
     const bool automatic=!track->lyricSettings || track->lyricSettings->file.empty();
     choices.push_back({L"选择歌词文件…",Action::chooseLyrics,!automatic});
     choices.push_back({L"自动匹配歌词",Action::automaticLyrics,automatic});
     choices.push_back({L"重新加载歌词",Action::reloadLyrics});
+    choices.push_back({L"歌词字号",Action::lyricSize});
     if (lyrics_.timed) {
         choices.push_back({L"歌词提前 0.1 秒",Action::earlierLyrics});
         choices.push_back({L"歌词延后 0.1 秒",Action::laterLyrics});
@@ -185,6 +190,17 @@ void App::lyricOptions() {
         choices.push_back({std::format(L"重置偏移  {:+.1f} 秒",lyricDelay_/1000.),Action::resetLyrics});
     }
     openPanel(Panel::commands);
+}
+
+void App::setLyricSize(int size) {
+    auto& current=lib_.session.lyricSize;
+    size=std::clamp(size,Session::minLyricSize,Session::maxLyricSize);
+    if (size==current) return;
+    current=size;
+    layout();
+    hover_=cursorHit();
+    SetTimer(window_,cacheTimer,1200,nullptr);
+    refresh();
 }
 
 void App::lyricAction(Action action) {

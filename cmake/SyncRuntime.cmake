@@ -5,13 +5,12 @@ if(NOT EXISTS "${PLAYER}" OR NOT BIN_DIR)
 endif()
 
 file(MAKE_DIRECTORY "${BIN_DIR}" "${BIN_DIR}/cache/covers")
-file(COPY_FILE "${PLAYER}" "${BIN_DIR}/MyMusic.exe" ONLY_IF_DIFFERENT)
 set(root "${CMAKE_CURRENT_LIST_DIR}/..")
 file(COPY_FILE "${root}/README.md" "${BIN_DIR}/README.md" ONLY_IF_DIFFERENT)
 
 file(MAKE_DIRECTORY "${BIN_DIR}/docs" "${BIN_DIR}/artwork")
 foreach(asset IN ITEMS LICENSE docs/guide.md docs/performance.md
-                       artwork/mymusic.png artwork/screenshot.png artwork/mini.png artwork/equalizer.png)
+                       artwork/mymusic.png artwork/screenshot.png artwork/mini.png artwork/equalizer.png artwork/themes.png)
     file(COPY_FILE "${root}/${asset}" "${BIN_DIR}/${asset}" ONLY_IF_DIFFERENT)
 endforeach()
 
@@ -19,3 +18,23 @@ endforeach()
 if(NOT EXISTS "${BIN_DIR}/MyMusic.playlist")
     file(TOUCH "${BIN_DIR}/MyMusic.playlist")
 endif()
+
+# Deploy the executable last. Both POST_BUILD and MyMusicBin can run in one
+# build, so a second pass (including documentation-only changes) must be idle.
+set(installed "${BIN_DIR}/MyMusic.exe")
+if(NOT EXISTS "${installed}")
+    file(COPY_FILE "${PLAYER}" "${installed}")
+    return()
+endif()
+file(SHA256 "${PLAYER}" built_hash)
+file(SHA256 "${installed}" installed_hash)
+if(built_hash STREQUAL installed_hash)
+    return()
+endif()
+
+if(NOT SYNC_PLAYER)
+    get_filename_component(player_dir "${PLAYER}" DIRECTORY)
+    set(SYNC_PLAYER "${player_dir}/sync_player.exe")
+endif()
+execute_process(COMMAND "${SYNC_PLAYER}" "${PLAYER}" "${installed}"
+                COMMAND_ERROR_IS_FATAL ANY)

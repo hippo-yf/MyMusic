@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.2.0 LANGUAGES CXX RC)
+project(MyMusic VERSION 1.3.0 LANGUAGES CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -17,8 +17,8 @@ target_sources(music_core PRIVATE src/lyrics.cpp src/lyrics_tags.cpp)
 target_include_directories(music_core PUBLIC src)
 target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
 
-add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp
-    src/graphics.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/lyrics_ui.cpp
+add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp src/search.cpp src/audio_info.cpp
+    src/graphics.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/lyrics_ui.cpp src/floating_panel.cpp
     src/popup.cpp src/updates.cpp src/picker.cpp src/visualizer.cpp src/drag.cpp src/equalizer.cpp src/meter.cpp src/matching.cpp)
 target_include_directories(music_ui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(music_ui PUBLIC music_core winhttp d2d1 dwrite windowscodecs comctl32 shlwapi)
@@ -28,8 +28,11 @@ target_link_libraries(MyMusic PRIVATE music_ui dwmapi)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT MyMusic)
 
 # Keep the portable copy separate from the linker output and CMake's clean rules.
+add_executable(sync_player tools/sync_player.cpp)
+add_dependencies(MyMusic sync_player)
 set(sync_runtime
     "${CMAKE_COMMAND}" "-DPLAYER=$<TARGET_FILE:MyMusic>"
+    "-DSYNC_PLAYER=$<TARGET_FILE:sync_player>"
     "-DBIN_DIR=${CMAKE_CURRENT_SOURCE_DIR}/bin"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/SyncRuntime.cmake")
 # Cover building the application project directly in Visual Studio.
@@ -46,6 +49,11 @@ target_link_libraries(migrate_covers PRIVATE music_core)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(runtime_tests tests/runtime_tests.cpp)
+    add_dependencies(runtime_tests MyMusic)
+    add_test(NAME portable_update COMMAND runtime_tests "${CMAKE_COMMAND}" "$<TARGET_FILE:sync_player>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/SyncRuntime.cmake" "$<TARGET_FILE:MyMusic>")
+    set_tests_properties(portable_update PROPERTIES TIMEOUT 60)
     add_executable(lyrics_tests tests/lyrics_tests.cpp)
     target_link_libraries(lyrics_tests PRIVATE music_core)
     add_test(NAME lyrics COMMAND lyrics_tests)

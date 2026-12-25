@@ -40,7 +40,11 @@ void checkSignal(unsigned rate,unsigned channels) {
     require(dominant(high)>dominant(low)+2,"high frequency peak");
     require(timeline.at(rate*19/10,8)==spectrum::Levels{},"silence");
     for (int count=spectrum::minimum;count<=spectrum::maximum;++count) {
-        auto bins=timeline.at(rate,count);
+        spectrum::Marker marker{};
+        auto bins=timeline.at(rate,count,&marker);
+        const auto four=timeline.at(rate,4);
+        require(std::equal(marker.begin(),marker.end(),four.begin()),
+                "the four playlist bands use the same playback frame at all resolutions");
         require(dominant(bins)>=count/2 && dominant(bins)<count,"regroup current spectrum");
         for (int i=0;i<spectrum::maximum;++i)
             require(bins[i]>=0 && bins[i]<=1 && (i<count || !bins[i]),"normalized and bounded bands");
@@ -106,14 +110,17 @@ void playback(HWND hwnd,const fs::path& file) {
     require(p.state().gain==0 && p.spectrumAtPlayback(8)==spectrum::Levels{},"no movement on startup");
     winrt::check_hresult(p.play(true));
     wait([](auto s){return s.seconds>=.20;},"play");
-    require(dominant(p.spectrumAtPlayback(8))==1,"show playing bass, not prefetched treble");
+    spectrum::Marker marker{};
+    require(dominant(p.spectrumAtPlayback(8,&marker))==1 && marker.front()>.8f && marker.back()<.1f,
+            "both graphs show playing bass, not prefetched treble");
     winrt::check_hresult(p.play(false));
-    require(p.spectrumAtPlayback(8)==spectrum::Levels{},"pause");
+    require(p.spectrumAtPlayback(8,&marker)==spectrum::Levels{} && marker==spectrum::Marker{},"pause");
     winrt::check_hresult(p.seek(1.));
     winrt::check_hresult(p.setRate(2.));
     winrt::check_hresult(p.play(true));
     wait([](auto s){return s.seconds>1.12 && s.queuedBytes;},"resume after seek");
-    require(dominant(p.spectrumAtPlayback(8))==6 && dominant(p.spectrumAtPlayback(32))>=24,
+    require(dominant(p.spectrumAtPlayback(8))==6 && dominant(p.spectrumAtPlayback(32,&marker))>=24 &&
+            marker.back()>.8f && marker.front()<.1f,
             "treble and immediate band change");
     winrt::check_hresult(p.seek(1.9));
     wait([](auto s){return s.seconds>2. && s.queuedBytes;},"play silent region");
@@ -186,9 +193,12 @@ void checkHann() {
 
 void settings(const fs::path& file) {
     Library saved;
-    require(saved.session.spectrumBands==8 && saved.session.spectrumStyle==spectrum::Style::prism &&
-            saved.session.showSpectrum && saved.session.spectrumHeight==spectrum::mainHeight.initial &&
-            saved.session.miniSpectrumHeight==spectrum::miniHeight.initial,"default spectrum");
+    std::ofstream(file,std::ios::binary).close();
+    require(saved.load(file) && saved.theme==Session::defaultTheme && saved.session.darkTheme==saved.theme,
+            "empty portable playlist uses the default dark theme");
+    require(saved.session.spectrumBands==16 && saved.session.spectrumStyle==spectrum::Style::mirror &&
+            saved.session.showSpectrum && saved.session.spectrumHeight==50 &&
+            saved.session.miniSpectrumHeight==24,"default spectrum");
     saved.session.spectrumBands=23;
     saved.session.spectrumStyle=spectrum::Style::fall;
     saved.session.spectrumHeight=72;
@@ -200,12 +210,18 @@ void settings(const fs::path& file) {
     require(restored.session.spectrumBands==23 && restored.session.spectrumStyle==spectrum::Style::fall &&
             !restored.session.showSpectrum && restored.session.spectrumHeight==72 &&
             restored.session.miniSpectrumHeight==19,"restore spectrum");
-    for (std::string_view extra:{""," 0 0"," 98 1"," nonsense"," 8 0"," 8 1 -1"," 8 1 6",
-                                " 8 1 0 -1 600"," 8 1 0"," 8 7 0 200 0"}) {
+    using enum spectrum::Style;
+    struct Legacy { std::string_view extra; int bands; spectrum::Style style; };
+    constexpr Legacy legacy[]{
+        {"",16,mirror},{" 0 0",16,mirror},{" 98 1",16,mirror},{" nonsense",16,mirror},
+        {" 8 0",8,mirror},{" 8 1 -1",8,mirror},{" 8 1 6",8,mirror},
+        {" 8 1 0 -1 600",8,prism},{" 8 1 0",8,prism},{" 8 7 0 200 0",8,prism}
+    };
+    for (auto [extra,bands,style]:legacy) {
         std::ofstream(file)<<"MyMusic3 -1 -1 0 1.25 0.25 4 1\n"
                           <<"W 1 2 840 580 96 0 0 0 0 0 0.45 0 0 0 0.65 \"\" 1 4"<<extra<<'\n';
-        restored.load(file);
-        require(restored.session.spectrumBands==8 && restored.session.spectrumStyle==spectrum::Style::prism &&
+        require(restored.load(file) && restored.theme==4 && restored.session.darkTheme==4 &&
+                restored.session.spectrumBands==bands && restored.session.spectrumStyle==style &&
                 restored.session.lightTheme==1 && restored.session.showSpectrum==(extra!=" 8 0") &&
                 restored.session.spectrumHeight==spectrum::mainHeight.initial &&
                 restored.session.miniSpectrumHeight==spectrum::miniHeight.initial,"legacy or invalid settings");

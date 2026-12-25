@@ -4,12 +4,17 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 #include <map>
+#include <string>
 #include <string_view>
 #include <span>
 #include <tuple>
 #include <vector>
 
 using Color = unsigned;
+struct CoverPalette {
+    Color sky, dusk, horizon, sun, distant, middle, nearShore, foreground;
+    bool operator==(const CoverPalette&) const = default;
+};
 using Point = D2D1_POINT_2F;
 struct Rect {
     float left{}, top{}, right{}, bottom{};
@@ -29,16 +34,32 @@ inline Rect box(float x, float y, float w, float h) {
 
 enum class Align { left, center, right };
 enum class Icon {
-    wave, add, folder, trash, more, close, minimize, maximize, restore,
+    wave, search, add, folder, folderPlus, trash, more, close, minimize, maximize, restore,
     play, pause, previous, next, order, loop, repeat, shuffle, speaker, muted, note,
-    reverse, pin, unpin, mini, expand, hideList, showList, equalizer, sun, moon, refresh, chevron, down
+    reverse, pin, unpin, mini, expand, hideList, showList, equalizer, sun, moon, refresh, chevron, down,
+    letter, number, fileSize, calendar, artist, album, clock, ascending, descending
 };
+
+namespace lyrics { struct Highlight; }
 
 class Graphics {
 public:
     Graphics();
+    ~Graphics();
     bool begin(HWND window, float scale, bool& partial);
     void end();
+    // Draw into a reusable premultiplied surface for the layered tool window.
+    class PanelFrame {
+        Graphics& parent_;
+        Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    public:
+        PanelFrame(Graphics& owner,HWND window,float scale,Rect panel);
+        ~PanelFrame();
+        PanelFrame(const PanelFrame&)=delete;
+    };
+    bool presentPanel(HWND window);
+    void releasePanel();
     void clip(Rect r);
     void unclip();
     void fill(Rect r, Color c, float radius = 0, float opacity = 1);
@@ -50,12 +71,17 @@ public:
     void wave(std::span<const Point> points,Color color,float width,float opacity);
     void text(std::wstring_view value, Rect r, float size, Color color,
               int weight = 400, Align align = Align::left);
-    bool lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                   size_t highlighted,float progress);
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> infoLayout(std::wstring_view value,float width,
+                                                         float size,bool heading);
+    void drawInfoLine(IDWriteTextLayout* layout,Rect r,Color color,Color highlight,
+                      UINT32 start,UINT32 count);
+    void trackTags(Rect bounds,std::wstring_view artist,std::wstring_view album,float size,Color color);
+    void lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
+                   const lyrics::Highlight& progress);
     void icon(Icon icon, float x, float y, float size, Color color);
     void logo(Rect bounds,Color background,Color ink);
     HICON windowIcon(int size,Color background,Color ink) const;
-    void cover(Rect r);
+    void cover(Rect r,const CoverPalette& palette);
     void changeCover(std::vector<unsigned char> bytes);
     void emptyArt(float x, float y, Color accent, Color light);
 
@@ -67,13 +93,28 @@ private:
     Ptr<ID2D1Bitmap> artwork();
     Ptr<ID2D1Factory> factory_;
     Ptr<IDWriteFactory> fonts_;
+    struct Label {
+        Ptr<IDWriteTextLayout> layout;
+        std::wstring value;
+        float fontSize{},width{};
+    };
+    Label artistLabel_,albumLabel_;
+    Ptr<IDWriteTextLayout> lyricLayout_;
+    std::wstring lyricValue_;
+    float lyricSize_{},lyricHeight_{};
     Ptr<ID2D1HwndRenderTarget> windowTarget_;
+    Ptr<ID2D1DCRenderTarget> panelTarget_;
+    HDC panelDC_{};
+    HBITMAP panelBitmap_{};
+    SIZE panelSize_{};
+    Ptr<ID2D1SolidColorBrush> panelBrush_;
     Ptr<ID2D1RenderTarget> target_;
     Ptr<ID2D1SolidColorBrush> brush_;
     Ptr<ID2D1LinearGradientBrush> gradient_;
     Color gradientTop_{},gradientBottom_{};
     Ptr<ID2D1StrokeStyle> rounded_;
     Ptr<ID2D1Bitmap> cover_, fallback_;
+    CoverPalette fallbackPalette_{};
     std::vector<unsigned char> encoded_;
     using Key = std::tuple<float, int, Align, bool>;
     std::map<Key, Ptr<IDWriteTextFormat>> formats_;

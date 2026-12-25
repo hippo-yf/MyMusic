@@ -101,14 +101,16 @@ void Imports::browse(std::filesystem::path folder, std::function<void(std::vecto
     },true);
 }
 
-void Imports::details(std::filesystem::path path, std::function<void(Details)> done) {
-    submit([path = std::move(path), done](std::stop_token stop) {
+void Imports::details(std::filesystem::path path, FileStamp cached, std::function<void(Details)> done) {
+    submit([path = std::move(path), cached, done](std::stop_token stop) {
         Details info;
         const auto stamp=fileStamp(path);
         info.info.bytes=stamp.bytes;
         info.modified=stamp.modified;
+        // Old playlists already have the other tags and seek durations.
+        info.albumOnly=stamp.modified && stamp==cached;
         winrt::com_ptr<IShellItem2> item;
-        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put())))) {
+        if (!info.albumOnly && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put())))) {
             item->GetUInt32(PKEY_Audio_SampleRate, &info.info.sampleRate);
             item->GetUInt32(PKEY_Audio_ChannelCount, &info.info.channels);
             item->GetUInt32(PKEY_Audio_SampleSize, &info.info.bits);
@@ -117,14 +119,26 @@ void Imports::details(std::filesystem::path path, std::function<void(Details)> d
         try {
             auto file = StorageFile::GetFileFromPathAsync(path.native()).get();
             auto props = file.Properties().GetMusicPropertiesAsync().get();
-            info.title = props.Title();
-            info.artist = props.Artist();
-            info.seconds = std::chrono::duration<double>(props.Duration()).count();
-            if (props.Bitrate()) info.info.bitrate = props.Bitrate();
+            info.album = props.Album();
+            if (!info.albumOnly) {
+                info.title = props.Title();
+                info.artist = props.Artist();
+                info.seconds = std::chrono::duration<double>(props.Duration()).count();
+                if (props.Bitrate()) info.info.bitrate = props.Bitrate();
+            }
         } catch (const winrt::hresult_error&) {
             // A missing tag or shell property handler must never prevent playback.
         }
-        if (auto index=SeekIndex::open(path,stop)) info.seconds=index->duration();
+        constexpr auto spaces=L" \t\r\n　";
+        const auto first=info.album.find_first_not_of(spaces);
+        if (first==std::wstring::npos) info.album.clear();
+        else {
+            info.album.erase(info.album.find_last_not_of(spaces)+1);
+            info.album.erase(0,first);
+        }
+        if (!info.albumOnly) {
+            if (auto index=SeekIndex::open(path,stop)) info.seconds=index->duration();
+        }
         return [done, info = std::move(info)]() mutable { done(std::move(info)); };
     }, false);
 }

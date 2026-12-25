@@ -53,7 +53,9 @@ void upgrade(const fs::path& dir) {
     require(contents(backup)=="earlier backup" && contents(backup+L".1")==text.str() &&
             !fs::exists(backup+L".2"),"keep original backups and upgrade once");
     Library check;
-    require(check.load(file) && check.session.showLyrics && check.current() && check.current()->path.filename()==L"第20章.m4b" &&
+    require(check.load(file) && check.session.showLyrics && check.session.lyricSize==Session::defaultLyricSize &&
+            check.session.spectrumWidth==100 && check.session.miniSpectrumWidth==100 &&
+            check.current() && check.current()->path.filename()==L"第20章.m4b" &&
             check.current()->level==AudioLevel{.125,.5,true} && check.match.reference==.12 &&
             check.mode==Mode::reverse && check.gains==Bands{1,-2,3} && check.currentPreset() &&
             check.currentPreset()->gains==Bands{2,4,6,-1,-4},"migration preserves cache, active track and EQ");
@@ -83,6 +85,9 @@ void large(const fs::path& dir) {
     lib.session.directory=dir;
     lib.session.expanded={1197,144,true,-1080,32,780};
     lib.session.showLyrics=false;
+    lib.session.lyricSize=23;
+    lib.session.spectrumWidth=55;
+    lib.session.miniSpectrumWidth=83;
     group.folders={{dir/L"声音",true,999999999999ULL},{dir/L"子目录",false,57}};
     group.excluded.insert(dir/L"声音"/L"跳过.wav");
     group.folderName=group.manualOrder=true;
@@ -96,6 +101,7 @@ void large(const fs::path& dir) {
         if (i%3) t.title=t.path.stem().wstring();
         else if (i%5) t.title=L"有声书\r\n章节 "+std::to_wstring(i);
         t.artist=i%11?L"现场录音":L"🎧";
+        if (i%31) t.setAlbum(i%31==1?L"":L"第"+std::to_wstring(i/31)+L"卷 🎧");
         t.duration=20.125+i;
         t.info={9000000000ULL+i,1411200,96000,2,24};
         t.modified=133123456789012345ULL+i;
@@ -114,7 +120,8 @@ void large(const fs::path& dir) {
             copy.singles.size()==1 && copy.singles.items[0].title==lib.singles.items[0].title &&
             copy.singles.items[0].artist==lib.singles.items[0].artist &&
             copy.session.position==lib.session.position && copy.session.directory==dir &&
-            !copy.session.showLyrics && copy.session.showSpectrum &&
+            !copy.session.showLyrics && copy.session.lyricSize==23 && copy.session.showSpectrum &&
+            copy.session.spectrumWidth==55 && copy.session.miniSpectrumWidth==83 &&
             copy.session.playlistHidden() && copy.session.expanded.width==1197 && copy.session.expanded.dpi==144 &&
             copy.session.expanded.maximized && copy.session.expanded.x==-1080 &&
             copy.session.expanded.y==32 && copy.session.expanded.height==780 &&
@@ -130,13 +137,90 @@ void large(const fs::path& dir) {
         const auto& a=group.items[i];
         const auto& b=restored.items[i];
         require(a.path==b.path && a.title==b.title && a.artist==b.artist && a.duration==b.duration &&
+                bool(a.album)==bool(b.album) && (!a.album || *a.album==*b.album) &&
                 b.info.bytes==a.info.bytes && b.info.bitrate==a.info.bitrate && b.info.sampleRate==a.info.sampleRate &&
                 b.info.channels==2 && b.info.bits==24 && a.fileId==b.fileId && a.modified==b.modified &&
                 b.cached && b.coverKnown && a.unavailable==b.unavailable && a.coverKey==b.coverKey && a.level==b.level,
                 "all metadata across compression blocks");
     }
+    require(restored.items[2].album==restored.items[3].album && restored.items[2].hasAlbum(),
+            "adjacent album tags share one cached name");
     require(copy.save(file) && contents(file)==data,"identical round trip");
     std::cout<<count<<" tracks, "<<data.size()<<" bytes\n";
+}
+
+void albumBookmarks(const fs::path& dir) {
+    Library lib;
+    const auto one=dir/L"01.wav",two=dir/L"02.wav",three=dir/L"03.wav";
+    const int a=lib.create(L"同名").id,b=lib.create(L"同名").id;
+    for (auto id:{a,b}) {
+        auto list=lib.find(id);
+        list->append({two,three});
+        list->select(1);
+        list->resumeSeconds=id==a?36.125:0.;
+    }
+    require(lib.move({a,1},{a,0})==Row{a,0} && lib.find(a)->resumeSeconds==36.125,
+            "dragging the bookmarked song keeps its time");
+    lib.activate(a);
+    lib.rate=minRate;
+    lib.gains={-12,4,12};
+    lib.activate(b);
+    lib.rate=maxRate;
+    lib.gains={1,2,3,4,5,6,7,8,9,10,11,12};
+    lib.find(a)->sortByFilename();
+    lib.find(a)->append({one});
+    lib.removeTrack({a,0});
+    require(lib.move({b},{0,0})==Row{b},"reorder identically named albums");
+    const auto path=dir/L"albums.playlist";
+    Library copy;
+    require(lib.save(path) && copy.load(path) && copy.groups.size()==2,"save album bookmarks");
+    auto& first=copy.groups[0];
+    auto& second=copy.groups[1];
+    require(copy.active()==&first && copy.rate==maxRate && copy.gains.size()==12,
+            "active settings follow the correct identically named album");
+    copy.activate(second.id);
+    require(copy.rate==minRate && copy.gains==Bands{-12,4,12},
+            "an inactive album keeps exact speed limits and EQ gains");
+    require(first.current==1 && first.resumeSeconds==0. && second.current==1 &&
+            second.items[1].path==three && second.resumeSeconds==36.125,
+            "zero and nonzero bookmarks follow album and track through reordering");
+    Snapshot scan{second.id};
+    scan.names[three]={one,100};
+    scan.files[one]={42,1000};
+    scan.files[two]={43,2000};
+    require(copy.reconcile(scan).selectedRenamed && second.current==0 &&
+            second.items[0].path==one && second.resumeSeconds==36.125,
+            "renaming and sorting a bookmarked track keep the position");
+    scan.names.clear();
+    scan.files.erase(one);
+    scan.deleted.insert(one);
+    require(copy.reconcile(scan).removed==1 && !second.resumeSeconds && second.current==0,
+            "removed file never passes its time to the replacement");
+    copy.removeTrack({first.id,first.current});
+    require(!first.resumeSeconds,"removing a bookmarked song clears its time");
+    first.resumeSeconds=8;
+    require(!first.advance(1,true) && !first.resumeSeconds,"finishing an album clears its bookmark");
+    second.resumeSeconds=4;
+    second.clear();
+    require(!second.resumeSeconds,"clearing an album discards its position");
+    copy.activate(first.id);
+    require(copy.rate==maxRate && copy.gains.size()==12,"settings survive the end of playback");
+
+    first.append({two,three});
+    first.sortBy({SortField::artist,true});
+    require(copy.move({first.id,0},{first.id,2}).track==1,"manual edit of artist order");
+    second.append({one,two,three});
+    second.sortBy({SortField::random,false});
+    second.sorting.descending=true; // Simulate a playlist written with the old reverse shuffle option.
+    Library reloaded;
+    require(copy.save(path) && reloaded.load(path),"read custom album orders");
+    const auto& manual=reloaded.groups[0];
+    const auto& random=reloaded.groups[1];
+    require(manual.manualOrder && manual.sorting==TrackSort{SortField::artist,true} &&
+            manual.items[0].path==first.items[0].path,"remember manual indicator and previous sort");
+    require(!random.manualOrder && random.sorting==TrackSort{SortField::random,false} &&
+            random.items[0].path==second.items[0].path && random.items[1].path==second.items[1].path,
+            "opening an old reversed shuffle drops the direction without rearranging its songs");
 }
 
 void damage(const fs::path& dir) {
@@ -180,7 +264,7 @@ int main() {
     auto dir=fs::temp_directory_path()/(L"MyMusic-storage-"+std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(dir)) return 2;
     int result=0;
-    try { upgrade(dir); large(dir); damage(dir); }
+    try { upgrade(dir); large(dir); albumBookmarks(dir); damage(dir); }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; result=1; }
     fs::remove_all(dir);
     winrt::uninit_apartment();

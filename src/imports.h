@@ -9,10 +9,11 @@
 #include <thread>
 
 struct Details {
-    std::wstring title, artist;
+    std::wstring title, artist, album;
     double seconds{};
     AudioInfo info{};
     uint64_t modified{};
+    bool albumOnly{};
 };
 
 struct BrowserEntry {
@@ -27,7 +28,7 @@ class Imports {
 public:
     static constexpr UINT ready = WM_APP + 4;
     explicit Imports(HWND window);
-    void details(std::filesystem::path path, std::function<void(Details)> done);
+    void details(std::filesystem::path path, FileStamp cached, std::function<void(Details)> done);
     void cover(std::filesystem::path path, std::filesystem::path playlist,
                std::function<void(ImageBytes,std::string)> done);
     void deliver();

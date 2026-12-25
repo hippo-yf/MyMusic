@@ -275,7 +275,8 @@ HRESULT Player::setVolume(double volume) noexcept {
     } catch (...) { return winrt::to_hresult(); }
 }
 
-spectrum::Levels Player::spectrumAtPlayback(int bands) const noexcept {
+spectrum::Levels Player::spectrumAtPlayback(int bands,spectrum::Marker* marker) const noexcept {
+    if (marker) *marker={};
     if (!media_ || !media_->ready) return {};
     try {
         auto& m=*media_;
@@ -283,7 +284,7 @@ spectrum::Levels Player::spectrumAtPlayback(int bands) const noexcept {
         if (!m.playing || !m.analyzeSpectrum) return {};
         auto queued=m.input.QueuedSampleCount();
         if (!queued) return {};
-        return m.visual.at(m.submitted-std::min(m.submitted,queued),bands);
+        return m.visual.at(m.submitted-std::min(m.submitted,queued),bands,marker);
     } catch (...) { return {}; }
 }
 

@@ -77,8 +77,9 @@ void App::restoreSession() {
     if (s.width<=0 || s.height<=0) return;
     const int dpi=std::max<int>(GetDpiForWindow(window_),96);
     const int old=std::clamp(s.dpi,72,768);
-    const int w=MulDiv(std::clamp(s.width,300,20000),dpi,old);
-    const int h=MulDiv(std::clamp(s.height,180,16000),dpi,old);
+    const int minWidth=playlistHidden()?Layout::minPlayerWidth:Layout::minWidth;
+    const int w=std::max(MulDiv(minWidth,dpi,96),MulDiv(std::min(s.width,20000),dpi,old));
+    const int h=std::max(MulDiv(Layout::minHeight,dpi,96),MulDiv(std::min(s.height,16000),dpi,old));
     auto r=visibleRect(std::clamp(s.x,-100000,100000),std::clamp(s.y,-100000,100000),w,h);
     SetWindowPos(window_,s.pinned?HWND_TOPMOST:HWND_NOTOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
     pinned_=s.pinned;
@@ -93,6 +94,7 @@ void App::restoreSession() {
 
 bool App::saveSession() {
     if (statePath_.empty()) return false;
+    if (!pendingSorts_.empty()) finishMetadataSorts();
     auto& s=lib_.session;
     WINDOWPLACEMENT place{sizeof(place)};
     if (GetWindowPlacement(window_,&place)) {
@@ -112,24 +114,24 @@ bool App::saveSession() {
     }
     s.pinned=pinned_;
     s.lastVolume=lastVolume_;
-    s.scroll=scroll_;
+    s.scroll=filter_.active()?unfilteredScroll_:scroll_;
     s.playing=playing() && lib_.current();
-    s.position=opening_?pendingSeek_:player_.active()?player_.state().seconds:playback_.seconds;
-    if (!lib_.current()) s.position=0;
+    s.position=rememberPosition();
     if (lib_.save(statePath_)) return true;
     if (!closing_) toast(L"无法保存列表，请检查目录写入权限");
     return false;
 }
 
-void App::requestDetails(int id,int index) {
+void App::requestDetails(int id,int index,bool showInfo) {
     auto list=lib_.find(id);
     if (!list || !list->valid(index)) return;
     auto& item=list->items[index];
-    if (item.cached || item.requested || item.unavailable) return;
+    if (item.requested || !list->needsDetails(item,showInfo)) return;
     item.requested=true;
     ++pendingTags_;
     const auto path=item.path;
-    imports_.details(path,[this,id,index,path,stamp=FileStamp{item.modified,item.info.bytes}](Details info) {
+    const FileStamp stamp{item.modified,item.info.bytes};
+    imports_.details(path,item.cached?stamp:FileStamp{},[this,id,index,path,stamp,showInfo](Details info) {
         --pendingTags_;
         if (auto group=lib_.find(id)) {
             // The index usually survives the read. Look up by path only if
@@ -143,16 +145,28 @@ void App::requestDetails(int id,int index) {
                 const FileStamp current{track.modified,track.info.bytes};
                 if (current!=stamp && current!=FileStamp{info.modified,info.info.bytes}) {
                     // A replacement can retain its old modification time.
-                    requestDetails(id,static_cast<int>(it-group->items.begin()));
+                    requestDetails(id,static_cast<int>(it-group->items.begin()),showInfo);
                 } else if (!info.modified) track.unavailable=true;
                 else {
                     track.unavailable=false;
-                    track.title=info.title.empty()?track.displayName():std::move(info.title);
-                    track.artist=std::move(info.artist);
-                    track.info=info.info;
-                    track.modified=info.modified;
-                    track.cached=true;
-                    if (track.duration<=0) track.duration=info.seconds;
+                    if (!info.albumOnly) {
+                        // A replacement can be detected by a tag request
+                        // before the directory monitor reports the new stamp.
+                        if (track.cached) track.updateStamp({info.modified,info.info.bytes});
+                        track.title=info.title.empty()?track.displayName():std::move(info.title);
+                        track.artist=std::move(info.artist);
+                        track.info=info.info;
+                        track.modified=info.modified;
+                        track.cached=true;
+                        if (track.duration<=0) track.duration=info.seconds;
+                    }
+                    track.setAlbum(std::move(info.album),it==group->items.begin()?nullptr:&it[-1]);
+                    if (filter_.active() && !searchDirty_) {
+                        searchDirty_=true;
+                        SetTimer(window_,sortTimer,180,nullptr);
+                    }
+                    warming_=true;
+                    if (!info.albumOnly || group->sorting.field==SortField::album) queueMetadataSort(*group);
                 }
             }
         }
@@ -171,13 +185,52 @@ void App::warmCache(bool reset) {
         if (warmTrack_>=list.items.size()) {++warmGroup_;warmTrack_=0;continue;}
         size_t index=warmTrack_++;
         auto& track=list.items[index];
-        if (track.cached || track.unavailable || track.requested) continue;
+        if (track.requested || !list.needsDetails(track)) continue;
         warming_=true;
         requestDetails(list.id,static_cast<int>(index));
     }
     if (!pendingTags_ && warming_) {
         warming_=false;
         SetTimer(window_,cacheTimer,1800,nullptr);
+    }
+    if (!pendingTags_ && (!pendingSorts_.empty() || searchDirty_)) finishMetadataSorts();
+}
+
+void App::queueMetadataSort(const Playlist& list) {
+    if (list.manualOrder || !list.sorting.metadata()) return;
+    if (pendingSorts_.insert(list.id).second && pendingSorts_.size()==1)
+        SetTimer(window_,sortTimer,350,nullptr);
+}
+
+void App::finishMetadataSorts() {
+    // Wait for the album's tags as a batch. Do not move the row under a
+    // pressed mouse button or override a drag that happened during import.
+    if (!closing_ && (drag_.active() || pressed_.control!=Control::none)) return;
+    bool changed=false;
+    for (auto it=pendingSorts_.begin();it!=pendingSorts_.end();) {
+        auto list=lib_.find(*it);
+        if (list && !list->manualOrder && list->sorting.metadata()) {
+            if (!closing_ && pendingTags_ && std::any_of(list->items.begin(),list->items.end(),
+                    [&](const Track& item){return list->needsDetails(item);})) {
+                ++it;
+                continue;
+            }
+            list->sortBy(list->sorting);
+            changed=true;
+        }
+        it=pendingSorts_.erase(it);
+    }
+    if (pendingSorts_.empty()) KillTimer(window_,sortTimer);
+    if (!closing_ && filter_.active() && (changed || searchDirty_)) {
+        updateRows();
+        refreshList();
+    }
+    if (changed && !closing_) {
+        // Unfiltered rows retain their geometry after a metadata sort.
+        if (focus_.control==Control::row) focus_={};
+        if (!opening_) scheduleLevels();
+        SetTimer(window_,cacheTimer,900,nullptr);
+        refresh();
     }
 }
 
@@ -198,7 +251,7 @@ void App::updateCover() {
     }
     g_.changeCover(std::move(image));
     if (!item || item->unavailable) return;
-    requestDetails(lib_.activeId,lib_.active()->current);
+    requestDetails(lib_.activeId,lib_.active()->current,true);
     if (item->coverKnown) return;
     auto path=item->path;
     imports_.cover(path,statePath_,[this,path,id=lib_.activeId,stamp=FileStamp{item->modified,item->info.bytes}](ImageBytes jpeg,std::string key) {
@@ -268,7 +321,7 @@ void App::changed() {
             auto now=lib_.current();
             if (!now || (!result.selectedRenamed && !samePath(now->path,oldPath))) {
                 stop();
-                if (!now) lib_.activeId=0;
+                if (!now) activatePlaylist(0);
                 if (now && resume) openCurrent(true);
                 else updateCover();
             } else if (oldTime && (oldTime!=now->modified || oldBytes!=now->info.bytes)) {

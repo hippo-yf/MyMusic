@@ -34,12 +34,12 @@ spectrum::Display icon(int count) {
 }
 
 void paintSpectrum(Graphics& g,const Theme& theme,Rect r,Style style,int count,
-                   const spectrum::Display& levels,bool compact,float opacity) {
+                   const spectrum::Display& levels,bool compact,float opacity,float scale=1.f) {
     const auto ink=theme.accent;
     const float step=r.width()/count;
     const float base=compact?1.5f:2.5f;
     const auto span=r.height()-base;
-    const float width=std::min(compact?10.f:18.f,step*(step<6?.64f:.68f));
+    const float width=std::min((compact?10.f:18.f)*scale,step*(step<6*scale?.64f:.68f));
     auto center=[&](int i) {return r.left+(i+.5f)*step;};
     if (style==Style::wave) {
         std::array<Point,spectrum::maximum+2> curve{};
@@ -48,7 +48,7 @@ void paintSpectrum(Graphics& g,const Theme& theme,Rect r,Style style,int count,
         auto trace=[&](const spectrum::Levels& bins,float strength) {
             for (int i=0;i<count;++i)
                 curve[i+1]={center(i),r.bottom-base-span*bins[i]};
-            g.wave(std::span(curve).first(count+2),ink,compact?1.35f:2.1f,opacity*strength);
+            g.wave(std::span(curve).first(count+2),ink,(compact?1.35f:2.1f)*std::sqrt(scale),opacity*strength);
         };
         if (!compact) trace(levels.peaks,.23f);
         trace(levels.bars,1.f);
@@ -77,9 +77,9 @@ void paintSpectrum(Graphics& g,const Theme& theme,Rect r,Style style,int count,
         case Style::fall: {
             // The stem follows the band. A detached peak gains speed as it
             // falls and leaves a trail proportional to its downward speed.
-            const auto size=std::min(compact?1.9f:3.2f,width*.46f);
+            const auto size=std::min((compact?1.9f:3.2f)*scale,width*.46f);
             const auto head=r.bottom-size-(r.height()-2*size)*levels.peaks[i];
-            const auto stem=std::min(width*.82f,compact?3.f:7.f);
+            const auto stem=std::min(width*.82f,(compact?3.f:7.f)*scale);
             g.fill(box(x,r.bottom-h/2,stem,h),ink,std::min(radius,stem/2),alpha*.48f);
             for (int j=1;j<=3;++j) {
                 float y=head-j*std::min(levels.velocity[i],2.8f)*size*.72f;
@@ -94,7 +94,7 @@ void paintSpectrum(Graphics& g,const Theme& theme,Rect r,Style style,int count,
             g.fill(box(x,r.bottom-h/2,width,h),ink,radius,alpha);
             break;
         case Style::mirror: {
-            const auto w=std::min(width,compact?3.4f:10.f);
+            const auto w=std::min(width,(compact?3.4f:10.f)*scale);
             const auto half=h*.5f;
             const float round=std::min(w,half)*.5f;
             g.fill(box(x,r.cy()+half*.5f,w,half),ink,round,alpha*.47f);
@@ -104,13 +104,14 @@ void paintSpectrum(Graphics& g,const Theme& theme,Rect r,Style style,int count,
         case Style::dots: {
             const int rows=compact?4:7;
             const float unit=r.height()/rows;
-            const float dot=std::min(unit,step)*.38f;
-            const int columns=std::clamp(static_cast<int>(width/unit),1,4);
+            const float pitch=unit*scale;
+            const float dot=std::min(pitch,step)*.38f;
+            const int columns=std::clamp(static_cast<int>(width/pitch),1,4);
             for (int j=0;j<rows;++j) {
                 const float light=std::clamp(value*(rows-1)+1-j,0.f,1.f);
                 if (!light) break;
                 for (int k=0;k<columns;++k)
-                    g.circle(x+(k-(columns-1)*.5f)*unit,r.bottom-(j+.5f)*unit,dot,ink,
+                    g.circle(x+(k-(columns-1)*.5f)*pitch,r.bottom-(j+.5f)*unit,dot,ink,
                              opacity*light*(.52f+.48f*j/(rows-1)));
             }
             break;
@@ -123,18 +124,27 @@ void paintSpectrum(Graphics& g,const Theme& theme,Rect r,Style style,int count,
 
 void App::syncSpectrum() {
     spectrum_={};
+    playingBars_={};
     spectrumTick_=GetTickCount64();
     syncPlaybackTimers(IsIconic(window_)!=FALSE);
 }
 
 void App::syncPlaybackTimers(bool minimized) {
-    const bool visible=lib_.session.showSpectrum && !minimized;
-    player_.enableSpectrum(visible);
     const bool running=playback_.playing && !opening_ && !closing_ && !minimized;
-    if (running) SetTimer(window_,clockTimer,lyrics_.timed?80:130,nullptr);
+    if (running) SetTimer(window_,clockTimer,lyrics_.timed?33:130,nullptr);
     else KillTimer(window_,clockTimer);
-    if (visible && running) SetTimer(window_,spectrumTimer,33,nullptr);
+    syncSpectrumTimer(minimized);
+}
+
+void App::syncSpectrumTimer(bool minimized) {
+    const bool visible=!minimized && (lib_.session.showSpectrum || playingMarkBounds().width()>0);
+    player_.enableSpectrum(visible);
+    const bool running=visible && playback_.playing && !opening_ && !closing_;
+    if (running==spectrumRunning_) return;
+    spectrumRunning_=running;
+    if (running) SetTimer(window_,spectrumTimer,33,nullptr);
     else KillTimer(window_,spectrumTimer);
+    if (!running) playingBars_={};
 }
 
 void App::toggleSpectrum() {
@@ -146,7 +156,7 @@ void App::toggleSpectrum() {
     syncSpectrum();
     if (s.showSpectrum && playback_.playing)
         spectrum_.update(player_.spectrumAtPlayback(s.spectrumBands),.06f);
-    hover_=hit(cursor_);
+    hover_=cursorHit();
     refresh();
 }
 
@@ -158,6 +168,17 @@ void App::setSpectrumHeight(int height) {
     if (height==value) return;
     value=height;
     layout();
+    refresh();
+}
+
+void App::setSpectrumWidth(int percent) {
+    auto& s=lib_.session;
+    auto& value=mini_?s.miniSpectrumWidth:s.spectrumWidth;
+    constexpr auto range=spectrum::widthPercent;
+    percent=std::clamp(percent,range.low,range.high);
+    if (value==percent) return;
+    value=percent;
+    ui_.plotScale=value/100.f;
     refresh();
 }
 
@@ -185,16 +206,35 @@ RECT App::pixelBounds(Rect r) const {
 }
 
 void App::updateSpectrum() {
-    if (!lib_.session.showSpectrum || !playback_.playing || opening_ || IsIconic(window_)) return;
+    if (!playback_.playing || opening_ || IsIconic(window_)) return;
+    const bool graph=lib_.session.showSpectrum;
+    const auto mark=playingMarkBounds();
+    if (!graph && !mark.width()) return;
     const auto now=GetTickCount64();
     const float elapsed=static_cast<float>(std::min<ULONGLONG>(now-spectrumTick_,250))*.001f;
     spectrumTick_=now;
-    const auto before=spectrum_;
-    spectrum_.update(player_.spectrumAtPlayback(lib_.session.spectrumBands),elapsed);
-    auto style=lib_.session.spectrumStyle;
-    if (before.bars!=spectrum_.bars || before.peaks!=spectrum_.peaks ||
-        (style==Style::prism && before.phase!=spectrum_.phase)) {
-        auto area=pixelBounds(ui_[Control::visualizer]);
+    spectrum::Marker target{};
+    const auto levels=player_.spectrumAtPlayback(graph?lib_.session.spectrumBands:4,
+                                                 graph && mark.width()?&target:nullptr);
+    bool changed=false;
+    if (graph) {
+        const auto before=spectrum_;
+        spectrum_.update(levels,elapsed);
+        changed=before.bars!=spectrum_.bars || before.peaks!=spectrum_.peaks ||
+                (lib_.session.spectrumStyle==Style::prism && before.phase!=spectrum_.phase);
+    } else std::copy_n(levels.begin(),target.size(),target.begin());
+    if (mark.width()) {
+        const float attack=1-std::exp(-elapsed/.022f),release=1-std::exp(-elapsed/.11f);
+        for (size_t i=0;i<target.size();++i) {
+            auto& bar=playingBars_[i];
+            const auto before=bar;
+            bar=std::lerp(bar,target[i],target[i]>bar?attack:release);
+            if (bar<.001f) bar=0;
+            changed|=bar!=before;
+        }
+    }
+    if (changed) {
+        auto area=pixelBounds(graph?ui_[Control::visualizer]:mark);
         InvalidateRect(window_,&area,FALSE);
     }
 }
@@ -209,7 +249,7 @@ void App::drawSpectrum() {
     const auto plot=ui_.spectrumPlot(count,mini_);
     g_.clip(r);
     paintSpectrum(g_,t,plot,style,count,playingNow?spectrum_:icon(count),mini_,
-                  hot || playingNow?1.f:.78f);
+                  hot || playingNow?1.f:.78f,ui_.plotScale);
     g_.unclip();
 }
 
@@ -230,19 +270,25 @@ void App::drawSpectrumPanel() {
         const bool hot=hover_==Hit{spectrumStyle,i};
         g_.fill(b,selected?t.light:hot?t.rail:t.hover,8);
         if (selected) g_.outline(b.inset(.5f),t.accent,8,1.3f);
-        const auto plot=box(b.cx(),b.top+(mini_?11.f:12.f),mini_?40.f:52.f,mini_?12.f:14.f);
+        const auto plot=box(b.cx(),b.top+(mini_?11.f:12.f),mini_?40.f:std::min(52.f,b.width()-8),mini_?12.f:14.f);
         paintSpectrum(g_,t,plot,style,8,sample,true,1);
         g_.text(spectrum::styleNames[i],box(b.cx(),b.bottom-11,b.width()-2,20),
-                mini_?11.f:12.f,selected?t.accent:t.ink,selected?600:500,Align::center);
+                mini_ || b.width()<54?11.f:12.f,selected?t.accent:t.ink,selected?600:500,Align::center);
     }
     auto adjust=[&](Rect bar,Control control,const wchar_t* label,int value,int low,int high) {
-        g_.text(label,box(bar.left-25,bar.cy(),36,24),12,t.secondary,500,Align::center);
-        g_.text(std::to_wstring(value),box(bar.right+(mini_?19.f:23.f),bar.cy(),28,24),13,t.accent,600,Align::center);
+        const bool percent=control==spectrumWidth;
+        auto text=std::to_wstring(value)+(percent?L"%":L"");
+        const float offset=mini_?(percent?23.f:17.f):24.f;
+        g_.text(label,box(bar.left-(mini_?20.f:25.f),bar.cy(),32,24),mini_?11.f:12.f,t.secondary,500,Align::center);
+        g_.text(text,box(bar.right+offset,bar.cy(),percent?42.f:26.f,24),
+                mini_?11.f:13.f,t.accent,600,Align::center);
         drawSlider(bar,double(value-low)/(high-low),true,hover_.control==control || pressed_.control==control);
     };
     adjust(ui_.spectrumBar,spectrumSlider,L"分段",s.spectrumBands,spectrum::minimum,spectrum::maximum);
     const auto range=mini_?spectrum::miniHeight:spectrum::mainHeight;
     adjust(ui_.spectrumHeightBar,spectrumHeight,L"高度",mini_?s.miniSpectrumHeight:s.spectrumHeight,range.low,range.high);
+    adjust(ui_.spectrumWidthBar,spectrumWidth,L"宽度",mini_?s.miniSpectrumWidth:s.spectrumWidth,
+           spectrum::widthPercent.low,spectrum::widthPercent.high);
     for (int i=0;i<static_cast<int>(spectrum::choices.size());++i) {
         const auto b=ui_.spectrumChoices[i];
         const auto value=spectrum::choices[i];

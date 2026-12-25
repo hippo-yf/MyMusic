@@ -12,6 +12,8 @@ static int run(HINSTANCE instance, int show) {
     wc.lpfnWndProc = playerWindowProc;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    wc.hIconSm=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,
+                                           GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED));
     wc.lpszClassName = L"MyMusic.LocalPlayer";
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     if (!RegisterClassExW(&wc)) return 1;
@@ -26,7 +28,7 @@ static int run(HINSTANCE instance, int show) {
     if (!window) return 1;
     MARGINS margins{0,0,1,0};
     DwmExtendFrameIntoClientArea(window, &margins);
-    App app(window);
+    App app(window,{wc.hIconSm,wc.hIcon});
     SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
     SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE |
                  SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE);
