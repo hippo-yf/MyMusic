@@ -32,6 +32,7 @@ Hit App::hit(Point p,bool onFloating) {
         }
         if (panel_ == Panel::rate) {
             if (ui_.rateBar.inset(-5).contains(p)) return {rateSlider};
+            if (ui_.checkBox.contains(p)) return {keepPitch};
             return match(ui_.speeds,ratePreset);
         }
         if (panel_==Panel::eq) return eqHit(p);
@@ -80,7 +81,7 @@ LRESULT App::nonClient(LPARAM coordinates) {
         if (bottom) return HTBOTTOM;
     }
     const bool listHeader=ui_.hasList() && p.x>ui_.split && p.y<ui_.list.top;
-    const bool header=mini_ || listHeader || p.y<(playlistHidden()?80:47);
+    const bool header=mini_ || listHeader || (p.x<=ui_.split && p.y<(playlistHidden()?80.f:47.f)*ui_.coverScale);
     const bool narrowCover=ui_.split<292 && ui_.art.contains(p);
     if ((panel_==Panel::none || floating_.window) && (header || narrowCover) && hit(p).control==Control::none) return HTCAPTION;
     return HTCLIENT;
@@ -136,12 +137,27 @@ void App::cancelPress() {
     if (capture && (capture==window_ || capture==floating_.window)) ReleaseCapture();
 }
 
+void App::setCoverSplit(float fraction) {
+    if (lib_.session.coverSplit==fraction) return;
+    lib_.session.coverSplit=fraction;
+    layout();
+    hover_=cursorHit();
+    showTip_=false;
+    SetTimer(window_,cacheTimer,1200,nullptr);
+    refreshSurface(false);
+}
+
 void App::mouseMove(Point p,bool onFloating) {
     const auto previous=cursor_;
     const bool previousSurface=floating_.cursorInside;
     cursor_=p;
     floating_.cursorInside=onFloating;
     if (eqGesture_) {moveEqGesture(p);return;}
+    if (pressed_.control==Control::coverGrip && !mini_) {
+        const float bottom=std::clamp(p.y-coverGrab_,ui_.minCoverBottom,ui_.maxCoverBottom);
+        if (std::abs(bottom-ui_.art.bottom)>.01f) setCoverSplit(bottom/ui_.height);
+        return;
+    }
     if (!onFloating && moveDrag(p)) return;
     auto h=hit(p,onFloating);
     if (h==hover_ && h.control==Control::lyric && !lyrics_.lines.empty()) {
@@ -267,6 +283,7 @@ void App::click(Hit button) {
         selectTheme(palette().dark()?lib_.session.lightTheme:lib_.session.darkTheme);
         break;
     case Control::ratePreset: setRate(speedChoices[button.index]); break;
+    case Control::keepPitch: setRate(lib_.rate,!lib_.keepPitch); break;
     case Control::details:
         if (auto group=lib_.active()) showDetails({group->id,group->current});
         break;
@@ -356,6 +373,7 @@ void App::key(UINT code,bool repeat,HWND source) {
         return;
     }
     if (repeat && code!=VK_LEFT && code!=VK_RIGHT && code!=VK_UP && code!=VK_DOWN) return;
+    if (keyPanel==Panel::rate && !ctrl && code=='P') {click({Control::keepPitch});return;}
     if (keyPanel==Panel::spectrum || (keyPanel==Panel::none && focus_.control==Control::visualizer)) {
         if (!ctrl && (code==VK_LEFT || code==VK_RIGHT || code==VK_DOWN || code==VK_UP)) {
             setSpectrum(lib_.session.spectrumBands+(code==VK_RIGHT || code==VK_UP?1:-1));

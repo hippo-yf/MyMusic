@@ -122,6 +122,13 @@ void playback(HWND hwnd,const fs::path& file) {
     require(dominant(p.spectrumAtPlayback(8))==6 && dominant(p.spectrumAtPlayback(32,&marker))>=24 &&
             marker.back()>.8f && marker.front()<.1f,
             "treble and immediate band change");
+    winrt::check_hresult(p.setRate(1.5,true));
+    winrt::check_hresult(p.seek(.25));
+    wait([&](auto s){return s.seconds>.35 && s.seconds<.75 && dominant(p.spectrumAtPlayback(8))==1;},
+         "pitch-preserved spectrum follows source bass after a seek");
+    wait([&](auto s){return s.seconds>.95 && s.seconds<1.55 && dominant(p.spectrumAtPlayback(8))==6;},
+         "pitch-preserved spectrum reaches treble on the source clock");
+    winrt::check_hresult(p.setRate(2.));
     winrt::check_hresult(p.seek(1.9));
     wait([](auto s){return s.seconds>2. && s.queuedBytes;},"play silent region");
     require(dominant(p.spectrumAtPlayback(8))==-1,"seek to silence");

@@ -251,6 +251,14 @@ void customFrequencies(const fs::path& dir) {
             "independent filters, spline and frequencies survive a restart together");
     require(contents(backup+L".2")==prior && copy.save(path) && !fs::exists(backup+L".3"),
             "preserve a compatible copy before saving filter choices");
+    const auto filters=contents(path);
+    require(!copy.keepPitch && !copy.groups[0].savedPlayback->keepPitch,"original speed mode for old playlists");
+    copy.keepPitch=true;
+    require(copy.save(path) && restored.load(path) && restored.keepPitch &&
+            !restored.groups[0].savedPlayback->keepPitch && contents(backup+L".3")==filters,
+            "remember active pitch option and back up the old playlist on the first upgrade");
+    restored.keepPitch=false;
+    require(restored.save(path) && contents(path)==filters,"disabling pitch preservation restores the original format");
 }
 
 void spectrumShape(const fs::path& dir) {
@@ -271,6 +279,22 @@ void spectrumShape(const fs::path& dir) {
     require(copy.save(file) && contents(file)==before,"round corners restore the earlier binary encoding");
 }
 
+void playerLayout(const fs::path& dir) {
+    const auto file=dir/L"layout.playlist";
+    Library original,changed,restored;
+    require(original.save(file) && changed.load(file) && !changed.session.coverSplit &&
+            changed.session.lyricSpacing==Session::defaultLyricSpacing,"automatic cover and default spacing for old playlists");
+    const auto before=contents(file);
+    changed.session.coverSplit=.37f;
+    changed.session.lyricSize=30;
+    changed.session.lyricSpacing=Session::maxLyricSpacing;
+    require(changed.save(file) && restored.load(file) && restored.session.coverSplit==.37f &&
+            restored.session.lyricSize==30 && restored.session.lyricSpacing==Session::maxLyricSpacing &&
+            contents(file.native()+L".bak")==before,"cover split, large font, spacing and upgrade backup");
+    restored.session=original.session;
+    require(restored.save(file) && contents(file)==before,"resetting player layout restores the previous format");
+}
+
 void albumBookmarks(const fs::path& dir) {
     Library lib;
     const auto one=dir/L"01.wav",two=dir/L"02.wav",three=dir/L"03.wav";
@@ -285,6 +309,7 @@ void albumBookmarks(const fs::path& dir) {
             "dragging the bookmarked song keeps its time");
     lib.activate(a);
     lib.rate=minRate;
+    lib.keepPitch=true;
     lib.gains={-12,4,12};
     lib.activate(b);
     lib.rate=maxRate;
@@ -298,10 +323,10 @@ void albumBookmarks(const fs::path& dir) {
     require(lib.save(path) && copy.load(path) && copy.groups.size()==2,"save album bookmarks");
     auto& first=copy.groups[0];
     auto& second=copy.groups[1];
-    require(copy.active()==&first && copy.rate==maxRate && copy.gains.size()==12,
+    require(copy.active()==&first && copy.rate==maxRate && !copy.keepPitch && copy.gains.size()==12,
             "active settings follow the correct identically named album");
     copy.activate(second.id);
-    require(copy.rate==minRate && copy.gains==Bands{-12,4,12},
+    require(copy.rate==minRate && copy.keepPitch && copy.gains==Bands{-12,4,12},
             "an inactive album keeps exact speed limits and EQ gains");
     require(first.current==1 && first.resumeSeconds==0. && second.current==1 &&
             second.items[1].path==three && second.resumeSeconds==36.125,
@@ -326,7 +351,7 @@ void albumBookmarks(const fs::path& dir) {
     second.clear();
     require(!second.resumeSeconds,"clearing an album discards its position");
     copy.activate(first.id);
-    require(copy.rate==maxRate && copy.gains.size()==12,"settings survive the end of playback");
+    require(copy.rate==maxRate && !copy.keepPitch && copy.gains.size()==12,"settings survive the end of playback");
 
     first.append({two,three});
     first.sortBy({SortField::artist,true});
@@ -386,7 +411,7 @@ int main() {
     auto dir=fs::temp_directory_path()/(L"MyMusic-storage-"+std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(dir)) return 2;
     int result=0;
-    try { upgrade(dir); migrateBinary(dir); large(dir); customFrequencies(dir); spectrumShape(dir); albumBookmarks(dir); damage(dir); }
+    try { upgrade(dir); migrateBinary(dir); large(dir); customFrequencies(dir); spectrumShape(dir); playerLayout(dir); albumBookmarks(dir); damage(dir); }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; result=1; }
     fs::remove_all(dir);
     winrt::uninit_apartment();

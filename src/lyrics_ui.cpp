@@ -109,12 +109,12 @@ bool App::lyricsChanged() {
 
 void App::drawLyrics() {
     using enum Control;
-    const auto area=ui_[lyric];
+    const auto area=ui_.playerRect(lyric);
     lyricOverflow_=false;
     if (area.width()<=0) return;
     const auto& t=palette();
     if (!mini_ && (hover_.control==lyric || hover_.control==lyricMenu)) {
-        const auto more=ui_[lyricMenu];
+        const auto more=ui_.playerRect(lyricMenu);
         bool hot=hover_.control==lyricMenu;
         if (hot) g_.fill(more,t.light,8);
         g_.icon(Icon::more,more.cx(),more.cy(),17,hot?t.accent:t.secondary);
@@ -129,12 +129,13 @@ void App::drawLyrics() {
     lyricPaintTime_=time;
     const auto center=lyricCenter(time);
     const auto count=int(lyrics_.lines.size());
+    const Point cursor{cursor_.x/ui_.playerScale,cursor_.y/ui_.playerScale};
     const float step=ui_.singleLyric?area.height():area.height()/3;
     const int radius=ui_.singleLyric?0:1;
     for (int i=std::max(0,center-radius);i<=std::min(count-1,center+radius);++i) {
         const auto& line=lyrics_.lines[i];
         const auto bounds=box(area.cx(),area.cy()+(i-center)*step,area.width(),step);
-        const bool hover=hover_.control==lyric && bounds.contains(cursor_);
+        const bool hover=hover_.control==lyric && bounds.contains(cursor);
         if (i!=center) {
             g_.text(line.text,bounds,ui_.lyricContextFont,hover?t.accent:t.secondary,400,Align::center);
             continue;
@@ -144,7 +145,7 @@ void App::drawLyrics() {
         const auto progress=active && lyrics_.timed?lyricHighlight(i,time):lyrics::Highlight{};
         const auto base=!lyrics_.timed?t.accent:active||hover||lyricBrowse_>=0?t.ink:t.secondary;
         const float pan=!lyrics_.timed && hover?
-            std::clamp((cursor_.x-bounds.left-8)/std::max(1.f,bounds.width()-16),0.f,1.f):-1.f;
+            std::clamp((cursor.x-bounds.left-8)/std::max(1.f,bounds.width()-16),0.f,1.f):-1.f;
         lyricOverflow_=g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress,pan);
     }
 }
@@ -184,6 +185,7 @@ void App::lyricOptions() {
     choices.push_back({L"自动匹配歌词",Action::automaticLyrics,automatic});
     choices.push_back({L"重新加载歌词",Action::reloadLyrics});
     choices.push_back({L"歌词字号",Action::lyricSize});
+    choices.push_back({L"歌词行距",Action::lyricSpacing});
     if (lyrics_.timed) {
         choices.push_back({L"歌词提前 0.1 秒",Action::earlierLyrics});
         choices.push_back({L"歌词延后 0.1 秒",Action::laterLyrics});
@@ -194,11 +196,15 @@ void App::lyricOptions() {
     openPanel(Panel::commands);
 }
 
-void App::setLyricSize(int size) {
-    auto& current=lib_.session.lyricSize;
-    size=std::clamp(size,Session::minLyricSize,Session::maxLyricSize);
-    if (size==current) return;
-    current=size;
+void App::adjustLyricSetting(Control setting,int delta) {
+    auto& s=lib_.session;
+    const bool spacing=setting==Control::lyricSpacing;
+    auto& current=spacing?s.lyricSpacing:s.lyricSize;
+    const int value=delta?current+delta:(spacing?Session::defaultLyricSpacing:Session::defaultLyricSize);
+    const int next=spacing?std::clamp(value,Session::minLyricSpacing,Session::maxLyricSpacing):
+                           std::clamp(value,Session::minLyricSize,Session::maxLyricSize);
+    if (next==current) return;
+    current=next;
     layout();
     hover_=cursorHit();
     SetTimer(window_,cacheTimer,1200,nullptr);

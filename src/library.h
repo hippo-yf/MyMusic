@@ -142,6 +142,7 @@ struct PlaybackSettings {
     double rate=1.;
     Bands gains{};
     int selectedPreset=-1;
+    bool keepPitch{};
     bool operator==(const PlaybackSettings&) const = default;
 };
 
@@ -235,15 +236,19 @@ struct Session {
     } expanded;
     bool playlistHidden() const { return expanded.width>0; }
     double position{},lastVolume{.65};
-    float split{.45f},scroll{};
+    static constexpr float defaultSplit=.45f;
+    float split{defaultSplit},scroll{};
     std::filesystem::path directory;
     static constexpr int defaultTheme=11; // 石墨黑, using the saved palette index
     int lightTheme{}, darkTheme{defaultTheme};
     int spectrumBands{spectrum::initial};
     spectrum::Style spectrumStyle{spectrum::Style::mirror};
     bool showSpectrum{true},showLyrics{true},flatSpectrum{};
-    static constexpr int minLyricSize=12,defaultLyricSize=16,maxLyricSize=24;
-    int lyricSize{defaultLyricSize};
+    static constexpr int minLyricSize=12,defaultLyricSize=16,maxLyricSize=30;
+    static constexpr int minLyricSpacing=0,defaultLyricSpacing=4,maxLyricSpacing=20;
+    int lyricSize{defaultLyricSize},lyricSpacing{defaultLyricSpacing};
+    float coverSplit{}; // Bottom edge as a fraction of the client height, zero for automatic layout.
+    bool customLayout() const { return coverSplit!=0 || lyricSpacing!=defaultLyricSpacing; }
     int spectrumHeight{spectrum::mainHeight.initial};
     int miniSpectrumHeight{spectrum::miniHeight.initial};
     int spectrumWidth{spectrum::widthPercent.initial},miniSpectrumWidth{spectrum::widthPercent.initial};
@@ -256,6 +261,7 @@ public:
     int activeId{}, targetId{}, defaultId{};
     Mode mode = Mode::order;
     double rate = 1., volume = .65;
+    bool keepPitch{};
     VolumeMatch match;
     int theme{Session::defaultTheme};
     bool recursive = true;
@@ -285,13 +291,14 @@ public:
     void removeTrack(Row row);
     Changes reconcile(const Snapshot& snapshot);
     ImageBytes coverFor(const Track& track) const;
+    bool hasSavedPitch() const;
     bool hasInlineCovers() const { return hasInline_; }
     bool load(const std::filesystem::path& file);
     bool save(const std::filesystem::path& file,bool keepRecovery=false);
 private:
     Playlist& insertDefault(Playlist list,size_t preceding);
     bool loadText(std::istream& in,const std::filesystem::path& file);
-    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter };
+    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout };
     PlaylistEncoding playlistEncoding() const;
     int nextId_ = 1;
     std::optional<Bands> initialEqSource_;

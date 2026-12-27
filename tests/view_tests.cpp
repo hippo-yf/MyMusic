@@ -173,8 +173,10 @@ class ViewTest {
         require(app.lyricHighlight(2,56000).fraction==.5f,"last line ends with a short track");
         auto sample=std::move(app.lyrics_);
         app.lyrics_=lyrics::parse(L"[00:10]<00:10>"+std::wstring(56,L'全')+L"<00:19>");
-        const auto left=count(11000),center=count(15000),right=count(19500);
-        require(left>0 && left<center && center<right && count(11000)==left,
+        // At size 30 the first second can already fill 60% of the viewport,
+        // where the highlight stays while the text scrolls. Sample two glyphs in.
+        const auto left=count(10350),center=count(15000),right=count(19500);
+        require(left>0 && left<center && center<right && count(10350)==left,
                 "long lyric follows the highlighted position in both directions");
         const auto oldCursor=app.cursor_;
         const auto oldHover=app.hover_;
@@ -811,8 +813,15 @@ class ViewTest {
         tap(owner,ui[speed]);
         checkIndependent();
         const auto speedBefore=app.lib_.rate;
+        require(!app.lib_.keepPitch && ui.checkBox.top>ui.speeds.back().bottom && ui.checkBox.bottom<ui.panel.bottom,
+                "pitch checkbox below speed presets");
+        tap(graphHost,ui.checkBox);
+        require(app.lib_.keepPitch && app.lib_.rate==speedBefore,"change pitch mode without changing speed");
         tap(graphHost,ui.speeds.back());
         require(app.lib_.rate==speedChoices.back() && floating.window==graphHost,"choose speed in the detached panel");
+        require(app.lib_.keepPitch,"a speed preset retains the pitch setting");
+        SendMessageW(graphHost,WM_KEYDOWN,'P',0);
+        require(!app.lib_.keepPitch,"keyboard toggle in the floating panel");
         app.setRate(speedBefore);
         tap(owner,ui[sound]);
         require(app.panel_==Panel::volume && !floating.window && !app.movablePanel(),"volume popup remains anchored");
@@ -898,7 +907,7 @@ class ViewTest {
             if (ui.hasList())
                 require(p.left>=ui[splitter].right && p.cx()<=ui.split+30 && p.right<ui[pin].left,
                         "collapse control stays beside the splitter");
-            else require(ui[mini].right<p.left && p.cx()>=ui.width-32,"expand is the rightmost toolbar control");
+            else require(ui[mini].right<p.left && p.cx()>=ui.width-32*ui.playerScale,"expand is the rightmost toolbar control");
             auto point=MAKELPARAM(std::lround(p.cx()*app.scale_),std::lround(p.cy()*app.scale_));
             SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
             SendMessageW(hwnd,WM_LBUTTONUP,0,point);
@@ -1213,6 +1222,8 @@ class ViewTest {
             require(b.bottom<ui.panel.bottom && app.hit({b.cx(),b.cy()})==Hit{color,i},"narrow theme cards");
         }
         render(L"compact-speed.png",Layout::minPlayerWidth,Layout::minHeight,Panel::rate);
+        require(ui.checkBox.top>ui.speeds.back().bottom && ui.checkBox.bottom<ui.panel.bottom &&
+                app.hit({ui.checkBox.left+9,ui.checkBox.cy()})==Hit{keepPitch},"narrow speed checkbox");
         render(L"compact-solo.png",Layout::minPlayerWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
         checkPlayerControls();
         app.openPanel(Panel::none);
@@ -1228,7 +1239,7 @@ class ViewTest {
                      appearance,equalizer,about,playlist,pin,mini,minimize,maximize,close}) {
             const auto b=ui[c];
             require(b.width()>0 && b.left>=0 && b.right<=ui.width && b.top>=0 && b.bottom<=ui.height &&
-                    app.hit({b.cx(),b.cy()})==Hit{c},"minimum window keeps every player control clickable");
+                    app.hit({b.cx(),b.cy()})==Hit{c},"window keeps every player control clickable");
         }
     }
 
@@ -1313,6 +1324,143 @@ class ViewTest {
         }
     }
 
+    void coverResize() {
+        using enum Control;
+        auto& s=app.lib_.session;
+        const auto saved=s;
+        s.split=Session::defaultSplit;
+        app.layout();
+        const auto& ui=app.ui_;
+        const auto initial=ui;
+        const auto seconds=app.playback_.seconds;
+        auto mouse=[&](UINT msg,float y) {
+            const auto point=MAKELPARAM(std::lround(ui.split*.5f*app.scale_),std::lround(y*app.scale_));
+            app.handle(msg,msg==WM_LBUTTONUP?0:MK_LBUTTON,point);
+        };
+        const float y=ui.art.bottom+4*ui.coverScale;
+        mouse(WM_MOUSEMOVE,y);
+        require(app.hover_.control==coverGrip,"hover reveals the divider under the artwork");
+        mouse(WM_LBUTTONDOWN,y);
+        require(app.pressed_.control==coverGrip && !s.coverSplit,"pressing the handle keeps automatic layout");
+        mouse(WM_MOUSEMOVE,y-68);
+        require(ui.art.height()<initial.art.height() && std::abs(ui.art.bottom-initial.art.bottom+68)<1 &&
+                ui[play].height()>initial[play].height() && ui[lyric].height()>initial[lyric].height() &&
+                ui[visualizer].height()>initial[visualizer].height() && ui.title.height()>initial.title.height() &&
+                ui[theme].height()==initial[theme].height() && ui.split==initial.split,
+                "dragging up enlarges the lower group without moving the header or the playlist");
+        mouse(WM_LBUTTONUP,y-68);
+        require(!GetCapture() && s.coverSplit>0 && app.hover_.control==coverGrip,"release divider at the new height");
+        auto smaller=render(L"cover-resize.png",856,640,Panel::none,Session::defaultTheme);
+        checkPlayerControls();
+        require(std::abs(ui.art.bottom-ui.height*s.coverSplit)<.01f,"custom split follows a resize");
+        checkClockRepaint(smaller);
+        app.layout();
+        mouse(WM_LBUTTONDOWN,ui.art.bottom+4);
+        mouse(WM_MOUSEMOVE,ui.height+100);
+        mouse(WM_LBUTTONUP,ui.height+100);
+        require(std::abs(ui.art.bottom-ui.maxCoverBottom)<.01f && ui[play].height()<initial[play].height(),
+                "dragging below the window respects the minimum playback area");
+        app.mouseMove({-1,-1});
+        checkClockRepaint(render(L"cover-enlarged.png",856,640));
+        app.layout();
+        mouse(WM_LBUTTONDBLCLK,ui.art.bottom+4);
+        require(!s.coverSplit && ui.art.height()==initial.art.height() && ui.playerScale==initial.playerScale &&
+                app.playback_.seconds==seconds,"double click restores automatic layout without affecting playback");
+        app.mouseMove({-1,-1});
+
+        for (bool solo:{false,true}) for (float w:{224.f,300.f,385.f,864.f})
+        for (float h:{400.f,490.f,510.f,640.f,1080.f}) for (int rows:{0,1,3})
+        for (int graph:{0,80}) for (int spacing:{0,20}) for (float ratio:{.01f,.5f,.99f}) {
+            Session options;
+            options.split=.5f;
+            options.expanded.width=solo?856:0;
+            options.coverSplit=ratio;
+            options.lyricSize=30;
+            options.lyricSpacing=spacing;
+            options.showSpectrum=graph!=0;
+            options.spectrumHeight=graph;
+            Layout frame;
+            frame.arrange(solo?w:w*2,h,1,false,Panel::none,options,Bands::initial,0,rows);
+            require(frame.art.top>frame[appearance].bottom && frame.art.left>0 &&
+                    frame.art.bottom<frame.title.top && frame[details].bottom<frame[seek].top &&
+                    frame[lyricToggle].bottom<frame[play].top && frame[play].bottom<h &&
+                    frame[coverGrip].right<frame.split && frame[sound].right<frame.split,
+                    "both cover limits leave room for the toolbar, title, slider and playback controls");
+            if (rows) require(frame[coverGrip].bottom<frame[lyric].top && frame[lyric].bottom<frame.title.top,
+                              "the drag strip and lyric controls do not overlap");
+            if (graph) require(frame[lyric].bottom<=frame[visualizer].top && frame[visualizer].bottom<frame.title.top &&
+                               frame[visualizer].left>=0 && frame[visualizer].right<frame.split,
+                               "changing cover height preserves separate spectrum and lyric hit areas");
+        }
+        s.lyricSize=Session::maxLyricSize;
+        s.lyricSpacing=Session::maxLyricSpacing;
+        s.coverSplit=.25f;
+        auto large=render(L"lyrics-spaced.png",1152,800,Panel::none,4);
+        checkPlayerControls();
+        checkLyricFill(large);
+        checkClockRepaint(large);
+        s=saved;
+    }
+
+    void responsivePlayer() {
+        using enum Control;
+        auto& s=app.lib_.session;
+        const auto saved=s;
+        s.split=Session::defaultSplit;
+        s.expanded={};
+        Layout normal;
+        normal.arrange(Layout::defaultWidth,Layout::defaultHeight,1,false,Panel::none,s,Bands::initial,0,3);
+        const auto& ui=app.ui_;
+        auto full=render(L"player-hd.png",1920,1080,Panel::none,Session::defaultTheme);
+        checkPlayerControls();
+        const auto scale=ui.playerScale;
+        require(normal.playerScale==1 && scale>1.5f && ui.art.height()<ui.height*.45f &&
+                ui.title.height()>normal.title.height()*1.5f && ui.artist.height()>normal.artist.height()*1.5f,
+                "large windows share the extra space between artwork and track information");
+        for (auto id:{about,theme,appearance,lyric,lyricMenu,visualizer,details,seek,speed,
+                      spectrumToggle,lyricToggle,equalizer,mode,previous,play,next,sound}) {
+            const auto r=ui[id];
+            require(r.height()>normal[id].height()*1.5f && r.right<ui.split &&
+                    app.hit({r.right-1,r.cy()})==Hit{id},"scaled player hit regions extend to the visible edge");
+        }
+        require(ui[close].width()==normal[close].width() && ui.list.top==normal.list.top &&
+                ui.row(0,0).height()==normal.row(0,0).height(),"list and window buttons keep their own dimensions");
+        require(std::abs(ui.spectrumPlot(s.spectrumBands,false).height()-s.spectrumHeight*scale)<.01f &&
+                std::abs(app.seekTarget(ui[seek].cx())-app.duration()/2)<.01,
+                "scaled spectrum preserves its setting and the slider maps to the same time");
+        checkLyricFill(full);
+        checkClockRepaint(full);
+        const auto toggle=ui[lyricToggle];
+        s.showLyrics=false;
+        render(L"player-hd-no-lyrics.png",1920,1080,Panel::none,Session::defaultTheme);
+        require(ui.art.height()<=ui.height*.45f+.01f && !ui[lyric].width() &&
+                app.hit({toggle.cx(),toggle.cy()})==Hit{lyricToggle},
+                "hiding lyrics limits the cover without moving the switch out from under the pointer");
+        s.showSpectrum=false;
+        Layout wide;
+        wide.arrange(3840,2160,1,false,Panel::none,s);
+        require(wide.art.height()<=wide.height*.45f+.01f && !wide[visualizer].width() &&
+                wide[play].width()>normal[play].width()*3 && wide[play].bottom<wide.height,
+                "a 4K window keeps the cover bounded with lyrics and spectrum hidden");
+        s.showSpectrum=s.showLyrics=true;
+        s.split=.3f;
+        auto narrow=render(L"player-resized.png",1536,864);
+        checkPlayerControls();
+        require(ui.playerScale>1 && ui.playerScale<864.f/Layout::defaultHeight &&
+                ui[lyric].bottom<=ui[visualizer].top && ui[play].bottom<ui.height,
+                "narrower player fits the new divider position");
+        checkClockRepaint(narrow);
+        s.expanded.width=Layout::defaultWidth;
+        s.lyricSize=Session::maxLyricSize;
+        s.spectrumHeight=spectrum::mainHeight.high;
+        render(L"player-solo-large.png",900,960);
+        checkPlayerControls();
+        require(ui[playlist].height()>normal[playlist].height() && ui[playlist].bottom<ui.art.top &&
+                ui[about].right<ui[minimize].left && ui[lyricToggle].bottom<ui[play].top,
+                "enlarged solo player keeps its toolbar and playback controls clear");
+        s=saved;
+    }
+
     void lyricControls(const std::filesystem::path& file) {
         using enum Control;
         auto& ui=app.ui_;
@@ -1339,6 +1487,8 @@ class ViewTest {
         require(!ui.singleLyric && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
                 ui[lyricToggle].bottom<ui[play].top,"default font and spectrum keep three lines even at minimum size");
         checkClockRepaint(tiny);
+        coverResize();
+        responsivePlayer();
         auto frame=render(L"lyrics.png",856,640);
         auto hit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         require(app.g_.fallback_ && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
@@ -1390,13 +1540,15 @@ class ViewTest {
         require(app.lyricCenter(app.lyricTime())==1,"return to timed position");
         app.layout();
         app.click({lyricMenu});
-        require(app.panel_==Panel::commands && app.popup_.options.size()==7 &&
-                app.popup_.options[3].action==Action::lyricSize,"lyric options include font size");
+        require(app.panel_==Panel::commands && app.popup_.options.size()==8 &&
+                app.popup_.options[3].action==Action::lyricSize && app.popup_.options[4].action==Action::lyricSpacing,
+                "lyric options include font size and spacing");
         const auto menu=ui.panel;
         const auto normal=ui;
-        auto sizeTap=[&](int change) {
-            const Point p{menu.right-64+34.f*change,menu.cy()};
-            require(app.hit(p)==Hit{lyricSize,change},"lyric size buttons remain under pointer");
+        const float sizeY=menu.cy()-18,spacingY=menu.cy()+18;
+        auto sizeTap=[&](int change,Control setting=lyricSize) {
+            const Point p{menu.right-64+34.f*change,setting==lyricSize?sizeY:spacingY};
+            require(app.hit(p)==Hit{setting,change},"lyric controls remain under pointer");
             const auto pos=MAKELPARAM(std::lround(p.x*app.scale_),std::lround(p.y*app.scale_));
             app.handle(WM_LBUTTONDOWN,0,pos);
             app.handle(WM_LBUTTONUP,0,pos);
@@ -1413,7 +1565,7 @@ class ViewTest {
         require(app.playing() && app.playback_.seconds==52,"live resize does not affect playback");
         sizeTap(-1);
         require(settings.lyricSize==17,"reduce font size");
-        POINT wheel{std::lround((menu.right-64)*app.scale_),std::lround(menu.cy()*app.scale_)};
+        POINT wheel{std::lround((menu.right-64)*app.scale_),std::lround(sizeY*app.scale_)};
         ClientToScreen(app.window_,&wheel);
         app.handle(WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),MAKELPARAM(wheel.x,wheel.y));
         require(settings.lyricSize==18,"wheel adjusts font size");
@@ -1424,10 +1576,24 @@ class ViewTest {
         require(settings.lyricSize==15 && app.popup_.highlight==3,"keyboard lyric size step");
         app.key(VK_RETURN,false);
         require(settings.lyricSize==16 && app.panel_==Panel::commands,"keyboard reset");
+        sizeTap(1,lyricSpacing);
+        sizeTap(1,lyricSpacing);
+        require(settings.lyricSpacing==Session::defaultLyricSpacing+2 && settings.lyricSize==16 &&
+                ui[lyric].height()==normal[lyric].height()+6 && ui[lyric].cy()==normal[lyric].cy() &&
+                ui.panel.top==menu.top && ui.panel.left==menu.left,"line spacing around a fixed current lyric");
+        this->wheel(box(menu.right-64,spacingY,4,4),-WHEEL_DELTA);
+        require(settings.lyricSpacing==Session::defaultLyricSpacing+1,"wheel adjusts line spacing");
+        sizeTap(0,lyricSpacing);
+        require(settings.lyricSpacing==Session::defaultLyricSpacing,"reset line spacing by clicking the number");
+        app.key(VK_DOWN,false);
+        app.key(VK_RIGHT,false);
+        require(settings.lyricSpacing==Session::defaultLyricSpacing+1,"keyboard adjusts line spacing");
+        app.key(VK_RETURN,false);
+        require(settings.lyricSpacing==Session::defaultLyricSpacing,"keyboard resets line spacing");
         app.popup_.highlight=-1;
         app.mouseMove({-1,-1});
         render(L"lyrics-menu.png",856,640,Panel::commands,4);
-        app.runOption(5);
+        app.runOption(6);
         require(app.lyricDelay_==100 && app.lib_.current()->lyricSettings->delay==100,"per-track timing");
         app.opening_=true;
         app.pendingSeek_=52;
@@ -1448,12 +1614,12 @@ class ViewTest {
         app.picker_={};
         app.panel_=Panel::none;
         app.notice_.clear();
-        app.setLyricSize(0);
+        app.adjustLyricSetting(lyricSize,-80);
         auto smallFrame=render(L"lyrics-small.png",856,640);
         require(app.g_.lyricSize_==Session::minLyricSize,"minimum lyric size");
         checkClockRepaint(smallFrame);
         checkClockRepaint(render(L"lyrics-tall-small.png",856,820,Panel::none,Session::defaultTheme));
-        app.setLyricSize(80);
+        app.adjustLyricSetting(lyricSize,80);
         checkClockRepaint(render(L"lyrics-tall-large.png",856,820,Panel::none,Session::defaultTheme));
         auto large=render(L"lyrics-large.png",856,640);
         require(app.g_.lyricSize_==Session::maxLyricSize && ui.lyricContextFont>13,"maximum and context lyric size");
@@ -2477,6 +2643,11 @@ public:
         app.mouseMove({r.cx(),r.cy()});
         require(lib.rate>1.6 && lib.rate<1.7,"arbitrary speed");
         app.pressed_={};
+        const auto pitch=app.ui_.checkBox;
+        app.click(app.hit({pitch.left+42,pitch.cy()}));
+        require(lib.keepPitch,"toggle pitch from its label");
+        render(L"speed-pitch.png",856,640,Panel::rate,Session::defaultTheme);
+        app.click({Control::keepPitch});
         render(L"themes.png",856,584,Panel::colors,3);
         require(std::size(themes)==16 && std::count_if(std::begin(themes),std::end(themes),
                 [](const Theme& t){return t.dark();})==8,"eight light and eight dark themes");

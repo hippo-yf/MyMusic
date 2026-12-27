@@ -12,13 +12,13 @@
 LRESULT CALLBACK playerWindowProc(HWND,UINT,WPARAM,LPARAM);
 
 enum class Control {
-    none, sound, mute, volume, matchVolume, splitter, seek, spectrumToggle, lyricToggle, visualizer, mode, previous, play, next, speed,
+    none, sound, mute, volume, matchVolume, splitter, coverGrip, seek, spectrumToggle, lyricToggle, visualizer, mode, previous, play, next, speed,
     search, searchClear, searchBox, add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
     lyricMenu, lyric, scrollbar, locateTrack, row, remove, group, groupPlay, groupSort, groupMore, groupAdd,
-    panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumWidth, spectrumPreset, spectrumStyle, spectrumShape,
+    panelBody, dismiss, rateSlider, ratePreset, keepPitch, spectrumSlider, spectrumHeight, spectrumWidth, spectrumPreset, spectrumStyle, spectrumShape,
     band, eqCount, eqFrequency, eqSliders, eqCurve, eqInterpolation, eqFilter, eqPoint, eqInsert, eqLeft, eqRight,
     eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
-    color, choice, sortAsc, sortDesc, lyricSize, projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
+    color, choice, sortAsc, sortDesc, lyricSize, lyricSpacing, projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
     browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine
 };
 enum class Panel { none, rate, eq, colors, volume, spectrum, commands, confirm, info, about, edit, picker };
@@ -27,7 +27,7 @@ static_assert(sortIcons.size()==sortNames.size());
 std::wstring sortLabel(TrackSort order);
 enum class Action { start, details, sortNumbers, sortAlbum, refreshAlbum, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
                     togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset, discardExit,
-                    chooseLyrics, automaticLyrics, reloadLyrics, lyricSize, earlierLyrics, laterLyrics, resetLyrics };
+                    chooseLyrics, automaticLyrics, reloadLyrics, lyricSize, lyricSpacing, earlierLyrics, laterLyrics, resetLyrics };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
     static constexpr float sortHeader=42;
@@ -167,6 +167,7 @@ std::wstring formatInfo(const Track& item, InfoLevel level = InfoLevel::player);
 
 struct Layout {
     static constexpr float rowHeight = 48;
+    static constexpr int defaultWidth=856,defaultHeight=640;
     static constexpr int miniWidth=414,miniHeight=132;
     static constexpr float spectrumPanelWidth=318,spectrumPanelHeight=244;
     static constexpr int minPlayerWidth=224, minListWidth=208;
@@ -177,6 +178,11 @@ struct Layout {
     float trackMarkX() const { return list.left+(stackedRows()?18.f:34.f); }
     bool singleLyric{};
     float width{}, height{}, split{}, artY{}, headerY{}, emptyY{};
+    // Hit testing and invalidation use window DIPs. Draw the player in its
+    // own units so a resize doesn't create new text formats for every pixel.
+    float coverScale=1,playerScale=1;
+    float minCoverBottom{},maxCoverBottom{};
+    Rect playerRect(Control c) const { return (*this)[c].scaled(1.f/playerScale); }
     float lyricFont{},lyricContextFont{};
     Rect art, title, artist, list, panel, panelClose, rateBar;
     std::array<Rect,2> aboutLinks{};
@@ -311,7 +317,8 @@ private:
     void updateCaption();
     std::set<int> refreshing_;
     std::set<int> pendingSorts_;
-    float scale_ = 1, scroll_{}, scrollGrab_{};
+    float scale_ = 1, scroll_{}, scrollGrab_{},coverGrab_{};
+    void setCoverSplit(float fraction);
     Layout ui_;
     Hit hover_, pressed_, focus_;
     ListDrag drag_;
@@ -383,7 +390,9 @@ private:
     void scrollDrag();
     void endDrag(bool commit);
     void drawOverlay(bool onFloating=false);
+    void drawCover();
     void drawPanel();
+    void drawCheckBox(Rect area,std::wstring_view label,bool checked,bool hot);
     void drawMini();
     void drawSlider(Rect r, double value, bool large, bool hot);
     void drawFocus();
@@ -438,7 +447,7 @@ private:
     void scrollLyrics(int steps);
     void clickLyrics();
     void lyricOptions();
-    void setLyricSize(int size);
+    void adjustLyricSetting(Control setting,int delta);
     void lyricAction(Action action);
     enum class ImportSource { picker, drop, open };
     void add(Paths paths, int destination = 0, ImportSource source = ImportSource::picker);
@@ -459,7 +468,8 @@ private:
     void step(int direction, bool automatic = false);
     void toggle();
     void seek(double seconds);
-    void setRate(double speed);
+    void setRate(double speed,bool keepPitch);
+    void setRate(double speed) { setRate(speed,lib_.keepPitch); }
     bool setBands(Bands bands);
     void changeEqCount(int count);
     void drawEqualizer();

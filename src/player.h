@@ -26,6 +26,7 @@ public:
         double gain{};
         bool lastBlock{};
         uint64_t queuedBytes{};
+        bool keepPitch{};
     };
 
     explicit Player(HWND window);
@@ -39,7 +40,7 @@ public:
     bool acceptsEnd(WPARAM request,LPARAM generation) const;
     HRESULT play(bool playing) noexcept;
     HRESULT seek(double seconds) noexcept;
-    HRESULT setRate(double rate) noexcept;
+    HRESULT setRate(double rate,bool keepPitch=false) noexcept;
     HRESULT setBands(const Bands& db,bool dragging=false) noexcept;
     HRESULT applyPreview() noexcept;
     EqResponse response(const Bands& target) const;

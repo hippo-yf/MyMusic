@@ -39,8 +39,8 @@ static int run(HINSTANCE instance, int show, Paths files) {
     RECT area{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
     const int dpi = GetDpiForSystem();
-    const int width = MulDiv(856, dpi, 96);
-    const int height = std::min<int>(MulDiv(640, dpi, 96),area.bottom-area.top);
+    const int width = MulDiv(Layout::defaultWidth, dpi, 96);
+    const int height = std::min<int>(MulDiv(Layout::defaultHeight, dpi, 96),area.bottom-area.top);
     HWND window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"MyMusic",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, (area.left+area.right-width)/2, (area.top+area.bottom-height)/2,
         width, height, nullptr, nullptr, instance, nullptr);

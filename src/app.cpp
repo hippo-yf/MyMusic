@@ -441,13 +441,15 @@ void App::seek(double seconds) {
     refresh();
 }
 
-void App::setRate(double speed) {
+void App::setRate(double speed,bool keepPitch) {
     speed = std::clamp(speed, minRate, maxRate);
-    if (pressed_.control==Control::rateSlider && speed==lib_.rate) return;
-    if (player_.active() && !opening_ && FAILED(player_.setRate(speed)))
+    const bool changed=lib_.rate!=speed || lib_.keepPitch!=keepPitch;
+    if (pressed_.control==Control::rateSlider && !changed) return;
+    if (player_.active() && !opening_ && FAILED(player_.setRate(speed,keepPitch)))
         toast(L"无法调整当前音频的速度");
-    else if (lib_.rate!=speed) {
+    else if (changed) {
         lib_.rate=speed;
+        lib_.keepPitch=keepPitch;
         SetTimer(window_,cacheTimer,1200,nullptr);
     }
     refresh();

@@ -13,7 +13,7 @@ add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WIN
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc;/MP>")
 
 add_library(music_core STATIC src/player.cpp src/sound.cpp src/spectrum.cpp src/library.cpp src/playlist_binary.cpp src/cover_cache.cpp src/cover_image.cpp src/filename_order.cpp src/playlist_move.cpp src/levels.cpp src/pcm_reader.cpp src/seek_index.cpp src/names.cpp)
-target_sources(music_core PRIVATE src/lyrics.cpp src/lyrics_tags.cpp src/iir.cpp src/fir.cpp)
+target_sources(music_core PRIVATE src/time_stretch.cpp src/lyrics.cpp src/lyrics_tags.cpp src/iir.cpp src/fir.cpp)
 target_include_directories(music_core PUBLIC src)
 target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
 
@@ -34,7 +34,7 @@ set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT MyMusic)
 foreach(target IN ITEMS MyMusic music_core music_ui)
     target_compile_options(${target} PRIVATE "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O1;/Gy;/Gw;/GR->")
 endforeach()
-set_source_files_properties(src/fir.cpp src/iir.cpp src/spectrum.cpp src/playlist_binary.cpp src/levels.cpp src/playlist_move.cpp src/filename_order.cpp
+set_source_files_properties(src/time_stretch.cpp src/fir.cpp src/iir.cpp src/spectrum.cpp src/playlist_binary.cpp src/levels.cpp src/playlist_move.cpp src/filename_order.cpp
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O2>")
 target_link_options(MyMusic PRIVATE "$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>")
 
@@ -96,6 +96,9 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/测试音频/05-Ogg-Vorbis.oga")
         set_tests_properties(ogg_seek PROPERTIES TIMEOUT 30)
     endif()
+    add_executable(time_stretch_tests tests/time_stretch_tests.cpp)
+    target_link_libraries(time_stretch_tests PRIVATE music_core)
+    add_test(NAME time_stretch COMMAND time_stretch_tests)
     add_executable(spectrum_tests tests/spectrum_tests.cpp)
     target_link_libraries(spectrum_tests PRIVATE music_core)
     add_test(NAME spectrum COMMAND spectrum_tests)

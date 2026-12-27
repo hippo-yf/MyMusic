@@ -118,6 +118,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
                       h==Control::eqPoint || eqGesture_?IDC_SIZEALL:
                       h==Control::eqInsert?IDC_CROSS:
                       h==Control::infoLine?IDC_IBEAM:
+                      h==Control::coverGrip || pressed_.control==Control::coverGrip?IDC_SIZENS:
                       h==Control::splitter || pressed_.control==Control::splitter?IDC_SIZEWE:
                       h==Control::none || h==Control::panelBody?IDC_ARROW:IDC_HAND));
             return TRUE;
@@ -152,7 +153,8 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             else {picker_.selected={target.index};choosePaths();}
             return 0;
         }
-        if (target.control==Control::splitter) {lib_.session.split=.45f;layout();refresh();return 0;}
+        if (target.control==Control::coverGrip) {setCoverSplit(0);return 0;}
+        if (target.control==Control::splitter) {lib_.session.split=Session::defaultSplit;layout();refresh();return 0;}
         if (target.control==Control::band) {
             auto reset=lib_.gains;
             reset[target.index]=0;
@@ -185,6 +187,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
                 openPanel(Panel::none);
         }
         pressed_=targetAt();
+        if (pressed_.control==Control::coverGrip) coverGrab_=point().y-ui_.art.bottom;
         if (pressed_.control==Control::infoLine) info_.anchor=info_.caret=info_.position(point());
         drag_.origin=point();
         showTip_ = false;
@@ -235,7 +238,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             action.control == Control::spectrumSlider || action.control == Control::spectrumHeight ||
             action.control == Control::spectrumWidth ||
             action.control == Control::band || action.control == Control::scrollbar ||
-            action.control==Control::splitter || action.control==Control::browseScroll)
+            action.control==Control::splitter || action.control==Control::coverGrip || action.control==Control::browseScroll)
             mouseMove(point(),onFloating);
         pressed_ = {};
         if (GetCapture()==source) ReleaseCapture();
@@ -315,8 +318,8 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         if (panelInput && panel_>=Panel::commands) {
-            if (control.control==Control::lyricSize && steps && pressed_.control==Control::none)
-                setLyricSize(lib_.session.lyricSize+steps);
+            if ((control.control==Control::lyricSize || control.control==Control::lyricSpacing) &&
+                steps && pressed_.control==Control::none) adjustLyricSetting(control.control,steps);
             return 0;
         }
         if (control.control==Control::lyric) {

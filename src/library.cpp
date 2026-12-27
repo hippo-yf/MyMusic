@@ -380,7 +380,7 @@ void Library::activate(int id) {
     auto next=id?find(id):nullptr;
     if (id && !next) return;
     auto previous=active();
-    if (previous) previous->savedPlayback=PlaybackSettings{rate,gains,currentPreset()?selectedPreset:-1};
+    if (previous) previous->savedPlayback=PlaybackSettings{rate,gains,currentPreset()?selectedPreset:-1,keepPitch};
     // Honor adjustments made before the first track is selected. Once a
     // playlist is active, never carry its settings into an unplayed album.
     if (!previous && next && !next->savedPlayback) {
@@ -388,6 +388,7 @@ void Library::activate(int id) {
     } else {
         const auto settings=next && next->savedPlayback?*next->savedPlayback:PlaybackSettings{};
         rate=settings.rate;
+        keepPitch=settings.keepPitch;
         gains=settings.gains;
         selectedPreset=settings.selectedPreset;
     }
@@ -773,7 +774,15 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
     return in.eof() && !in.bad();
 }
 
+bool Library::hasSavedPitch() const {
+    return std::any_of(groups.begin(),groups.end(),[](const Playlist& group) {
+        return group.savedPlayback && group.savedPlayback->keepPitch;
+    });
+}
+
 Library::PlaylistEncoding Library::playlistEncoding() const {
+    if (session.customLayout() || session.lyricSize>24) return PlaylistEncoding::playerLayout;
+    if (keepPitch || hasSavedPitch()) return PlaylistEncoding::pitch;
     auto encoding=session.flatSpectrum?PlaylistEncoding::flatSpectrum:PlaylistEncoding::original;
     auto include=[&](const Bands& curve) {
         if (curve.mode!=EqMode::fittedIir) encoding=PlaylistEncoding::eqFilter;

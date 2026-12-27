@@ -129,6 +129,17 @@ bool Graphics::presentPanel(HWND window) {
     return UpdateLayeredWindow(window,nullptr,nullptr,&panelSize_,panelDC_,&origin,0,&blend,ULW_ALPHA)!=FALSE;
 }
 
+Graphics::ScaleScope::ScaleScope(Graphics& owner,float scale) {
+    if (scale==1.f) return;
+    target_=owner.target_.Get();
+    target_->GetTransform(&previous_);
+    target_->SetTransform(Matrix3x2F::Scale(scale,scale)*previous_);
+}
+
+Graphics::ScaleScope::~ScaleScope() {
+    if (target_) target_->SetTransform(previous_);
+}
+
 void Graphics::clip(Rect r) { target_->PushAxisAlignedClip(r.native(), D2D1_ANTIALIAS_MODE_ALIASED); }
 void Graphics::unclip() { target_->PopAxisAlignedClip(); }
 

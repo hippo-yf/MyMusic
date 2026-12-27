@@ -534,8 +534,11 @@ static bool serialize(Output& out,Library& lib) {
     const bool customSize=lib.session.lyricSize!=Session::defaultLyricSize;
     const auto widths=spectrum::widthPercent;
     const bool customWidth=lib.session.spectrumWidth!=widths.initial || lib.session.miniSpectrumWidth!=widths.initial;
+    // Only extend album records when a saved album uses pitch preservation.
+    // Default settings keep the original MyMusic4 record layout.
+    const bool savedPitch=lib.hasSavedPitch();
     const uint8_t flags=int(lib.recursive) | (lib.match.enabled<<1) | (customSize<<2) | (customWidth<<3)
-                        | (lib.session.flatSpectrum<<4);
+                        | (lib.session.flatSpectrum<<4) | (lib.keepPitch<<5) | (savedPitch<<6) | (lib.session.customLayout()<<7);
     out.fields(flags,static_cast<uint8_t>(lib.mode),lib.rate,lib.volume,lib.theme,lib.match.reference);
     writeSession(out,lib.session);
     if (customSize) {
@@ -547,6 +550,12 @@ static bool serialize(Output& out,Library& lib) {
             check(width>=widths.low && width<=widths.high);
             out.value(static_cast<uint8_t>(width));
         }
+    }
+    if (lib.session.customLayout()) {
+        const auto& s=lib.session;
+        check(s.coverSplit>=0 && s.coverSplit<1 && s.lyricSpacing>=Session::minLyricSpacing &&
+              s.lyricSpacing<=Session::maxLyricSpacing);
+        out.fields(s.coverSplit,static_cast<uint8_t>(s.lyricSpacing));
     }
     writeCurve(out,lib.gains);
     out.value(lib.currentPreset()?lib.selectedPreset:-1);
@@ -569,6 +578,7 @@ static bool serialize(Output& out,Library& lib) {
     for (auto& group:lib.groups) {
         out.text(group.name);
         writeList(out,group,lib.userPresets.size(),group.id==lib.defaultId?defaultAlbumMarker:-1);
+        if (savedPitch && group.savedPlayback) out.value(static_cast<uint8_t>(group.savedPlayback->keepPitch));
     }
     out.flush();
     return out.complete();
@@ -595,7 +605,8 @@ bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     Revisions current{in.value<unsigned>()==AudioLevel::revision,in.value<unsigned>()==seekRevision};
     uint8_t flags,mode;
     in.fields(flags,mode,lib.rate,lib.volume,lib.theme,lib.match.reference);
-    check(flags<32 && mode<modeNames.size());
+    check(mode<modeNames.size());
+    lib.keepPitch=(flags&32)!=0;
     lib.recursive=(flags&1)!=0;
     lib.match.enabled=(flags&2)!=0;
     if (!current.levels || lib.match.reference<0) lib.match.reference=0;
@@ -613,6 +624,12 @@ bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
             *width=in.value<uint8_t>();
             check(*width>=spectrum::widthPercent.low && *width<=spectrum::widthPercent.high);
         }
+    }
+    if (flags&128) {
+        auto& s=lib.session;
+        s.coverSplit=in.value<float>();
+        s.lyricSpacing=in.value<uint8_t>();
+        check(s.coverSplit>=0 && s.coverSplit<1 && s.lyricSpacing<=Session::maxLyricSpacing);
     }
     lib.gains=readCurve(in);
     lib.selectedPreset=in.value<int>();
@@ -633,6 +650,11 @@ bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     for (uint32_t i=0;i<count;++i) {
         auto& group=lib.create(in.text());
         int placement=readList(in,group,current,lib.userPresets.size());
+        if ((flags&64) && group.savedPlayback) {
+            const auto pitch=in.value<uint8_t>();
+            check(pitch<=1);
+            group.savedPlayback->keepPitch=pitch!=0;
+        }
         if (placement==defaultAlbumMarker) lib.defaultId=group.id;
         if (placement==0) ++preceding;
     }

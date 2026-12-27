@@ -3,6 +3,7 @@
 #include "fir.h"
 #include "pcm_reader.h"
 #include "audio_frames.h"
+#include "time_stretch.h"
 #include <winrt/Windows.Media.Render.h>
 #include <roapi.h>
 #include <algorithm>
@@ -31,6 +32,28 @@ struct Player::Media {
     uint64_t decoded{},submitted{},generation{},queueRevision{};
     bool playing{},lastBlock{},analyzeSpectrum{true};
     double speed{1};
+    bool keepPitch{};
+    uint64_t stretchStart{};
+    // Three hops of output plus one partially played hop. Keeping the
+    // mapping per hop lets live tempo changes leave queued audio intact.
+    static constexpr size_t prefill=3;
+    std::array<TimeStretch::Chunk,prefill+1> grains{};
+    bool stretching() const { return keepPitch && speed!=1.; }
+    double graphRate() const { return keepPitch?1.:speed; }
+
+    // AudioGraph counts queued output frames. Transport, retained dry PCM,
+    // lyrics and the spectrum are indexed in the original track's frames.
+    uint64_t position(uint64_t queued) const {
+        if (!stretching() || !queued) return submitted-std::min(submitted,queued);
+        auto frame=submitted;
+        for (auto [consumed,produced]:grains) {
+            if (!queued || !produced) break;
+            const auto unplayed=std::min<uint64_t>(queued,produced);
+            frame-=(unplayed*consumed+produced-1)/produced;
+            queued-=unplayed;
+        }
+        return frame;
+    }
     spectrum::Timeline visual;
     std::stop_source cancel;
 
@@ -55,7 +78,7 @@ struct Player::Media {
                 if (stop.stop_requested()) break;
                 const auto curve=*pending;
                 const auto epoch=previewEpoch;
-                const auto rate=firRate(speed);
+                const auto rate=firRate(graphRate());
                 pending.reset();
                 lock.unlock();
                 FirKernel kernel;
@@ -78,7 +101,7 @@ struct Player::Media {
         previewWake.notify_one();
     }
 
-    // FIR processing precedes AudioGraph's pitch-changing resampler.
+    // The software FIR follows time stretching and precedes AudioGraph's resampler.
     unsigned firRate(double factor) const {
         return std::max(1u,static_cast<unsigned>(std::llround(sampleRate*factor)));
     }
@@ -86,7 +109,8 @@ struct Player::Media {
     void requeue() {
         const auto queued=input.QueuedSampleCount();
         input.DiscardQueuedFrames();
-        submitted-=std::min(submitted,queued);
+        stretchStart=submitted=position(queued);
+        grains={};
         ++queueRevision;
         wake.notify_one();
     }
@@ -144,6 +168,28 @@ struct Player::Media {
         // Decode into the next dry block directly. The most recently
         // consumed allocation becomes the next decoder buffer.
         std::vector<float> recycled;
+        TimeStretch stretch(sampleRate,channels,framesPerBlock);
+        std::vector<float> joined;
+        // Most grains fit in a single dry block. Only join the ones crossing
+        // block boundaries, reusing that allocation on subsequent passes.
+        auto samplesAt=[&](uint64_t first,size_t count,bool join) -> std::span<const float> {
+            auto it=std::find_if(dry.begin(),dry.end(),[&](const Block& b) {
+                return first<b.first+b.pcm.size()/channels;
+            });
+            if (it==dry.end() || first<it->first) winrt::throw_hresult(E_UNEXPECTED);
+            auto data=std::span<const float>(it->pcm).subspan(size_t(first-it->first)*channels);
+            const size_t size=count*channels;
+            if (!join || data.size()>=size) return data.first(std::min(data.size(),size));
+            joined.clear();
+            joined.reserve(size);
+            while (true) {
+                const auto n=std::min(size-joined.size(),data.size());
+                joined.insert(joined.end(),data.begin(),data.begin()+n);
+                if (joined.size()==size) return joined;
+                if (++it==dry.end()) winrt::throw_hresult(E_UNEXPECTED);
+                data=it->pcm;
+            }
+        };
         std::optional<spectrum::Analyzer> analyzer;
         FirConvolver convolver;
         bool completed=false;
@@ -155,6 +201,7 @@ struct Player::Media {
                 completed=false;
                 dry.clear();
                 analyzer.reset();
+                stretch.reset();
                 convolver={};
                 // Some Windows decoders reject seeks to the exact duration.
                 if (duration>0 && submitted==static_cast<uint64_t>(std::llround(duration*sampleRate))) {
@@ -170,13 +217,16 @@ struct Player::Media {
             }
             if (revision!=queueRevision) {
                 revision=queueRevision;
+                stretch.reset();
                 convolver={};
             }
             const bool visible=analyzeSpectrum;
             const auto queued=input.QueuedSampleCount();
-            const auto position=submitted-std::min(queued,submitted);
-            const auto ahead=decoded-position;
-            while (!dry.empty() && dry.front().first+dry.front().pcm.size()/channels<=position) {
+            const auto cursor=position(queued);
+            const auto ahead=decoded-cursor;
+            const bool preserve=stretching();
+            const auto retain=preserve?std::min<uint64_t>(stretch.history(),cursor-stretchStart):0;
+            while (!dry.empty() && dry.front().first+dry.front().pcm.size()/channels<=cursor-retain) {
                 recycled=std::move(dry.front().pcm);
                 dry.pop_front();
             }
@@ -187,21 +237,25 @@ struct Player::Media {
             // Below 1x, shrinking the queue with speed can starve the
             // resampler, even while Windows keeps accepting more frames.
             const auto chunk=fir?std::max<size_t>(1,static_cast<size_t>(sampleRate*std::max(1.,speed)*.020)):framesPerBlock;
-            const auto target=fir?std::min(3*chunk,4*framesPerBlock):2*framesPerBlock;
-            if (submitted<decoded && queued<target && (!fir || playing)) {
-                auto it=std::find_if(dry.begin(),dry.end(),[&](const Block& b) {
-                    return submitted<b.first+b.pcm.size()/channels;
-                });
-                if (it==dry.end() || submitted<it->first) winrt::throw_hresult(E_UNEXPECTED);
-                const auto offset=static_cast<size_t>(submitted-it->first)*channels;
-                auto data=std::span(it->pcm).subspan(offset);
-                data=data.first(std::min(data.size(),chunk*channels));
+            const auto target=preserve?prefill*stretch.hop():fir?std::min(3*chunk,4*framesPerBlock):2*framesPerBlock;
+            const auto remaining=decoded-submitted;
+            const bool canSubmit=remaining && (!preserve || lastBlock || remaining>=stretch.lookahead());
+            if (canSubmit && queued<target && (!fir || playing)) {
                 const auto kernel=firKernel;
+                const double factor=speed;
+                const auto pre=preserve?std::min<uint64_t>(stretch.history(),submitted-stretchStart):0;
+                const auto first=submitted-pre;
+                const auto count=std::min<uint64_t>(remaining,preserve?stretch.lookahead():chunk);
                 lock.unlock();
-                std::span<const float> samples=data;
+                auto samples=samplesAt(first,pre+count,preserve);
+                TimeStretch::Chunk grain{samples.size()/channels,samples.size()/channels};
+                if (preserve) {
+                    grain=stretch.process(samples,pre,factor,block);
+                    samples=block.first(grain.produced*channels);
+                }
                 if (kernel) {
-                    auto filtered=block.first(data.size());
-                    std::copy(data.begin(),data.end(),filtered.begin());
+                    auto filtered=block.first(samples.size());
+                    if (!preserve) std::copy(samples.begin(),samples.end(),filtered.begin());
                     convolver.process(filtered,channels,kernel);
                     samples=filtered;
                 } else if (fir) convolver={};
@@ -209,7 +263,11 @@ struct Player::Media {
                 lock.lock();
                 if (stop.stop_requested() || serial!=generation || revision!=queueRevision) continue;
                 input.AddFrame(frame);
-                submitted+=data.size()/channels;
+                submitted+=grain.consumed;
+                if (preserve) {
+                    std::move_backward(grains.begin(),grains.end()-1,grains.end());
+                    grains.front()=grain;
+                }
                 if (!ready) {
                     ready=true;
                     PostMessageW(hwnd,opened,id,0);
@@ -262,7 +320,7 @@ struct Player::Media {
                 }
                 continue;
             }
-            if (playing && lastBlock && !ahead && !completed) {
+            if (playing && lastBlock && !ahead && !queued && !completed) {
                 completed=true;
                 PostMessageW(hwnd,ended,id,static_cast<LPARAM>(serial));
             }
@@ -272,9 +330,10 @@ struct Player::Media {
                                     playing!=wasPlaying || visible!=analyzeSpectrum || speed!=rate;};
             if (!playing || completed) wake.wait(lock,stop,changed);
             else {
-                const auto refill=submitted<decoded?queued-target+1:queued;
-                const auto remaining=lastBlock?refill:std::min(refill,ahead-(capacity-framesPerBlock));
-                const int delay=static_cast<int>(std::clamp(1000.*remaining/(sampleRate*rate)-3.,5.,90.));
+                const auto refill=canSubmit?queued-target+1:queued;
+                double untilRefill=refill/graphRate();
+                if (!lastBlock) untilRefill=std::min(untilRefill,(ahead-(capacity-framesPerBlock))/rate);
+                const int delay=static_cast<int>(std::clamp(1000.*untilRefill/sampleRate-3.,5.,90.));
                 wake.wait_for(lock,stop,std::chrono::milliseconds(delay),changed);
             }
         }
@@ -393,6 +452,8 @@ HRESULT Player::seek(double seconds) noexcept {
         m.input.DiscardQueuedFrames();
         m.visual.clear();
         m.decoded=m.submitted=std::llround(std::clamp(seconds,0.,m.duration)*m.sampleRate);
+        m.stretchStart=m.submitted;
+        m.grains={};
         m.lastBlock=false;
         ++m.generation;
         m.wake.notify_one();
@@ -400,19 +461,26 @@ HRESULT Player::seek(double seconds) noexcept {
     } catch (...) { return winrt::to_hresult(); }
 }
 
-HRESULT Player::setRate(double rate) noexcept {
+HRESULT Player::setRate(double rate,bool keepPitch) noexcept {
     if (!media_ || !media_->ready) return E_UNEXPECTED;
     try {
         const auto next=std::clamp(rate,minRate,maxRate);
         auto& m=*media_;
-        if (m.speed==next) return S_OK;
-        auto kernel=designFir(m.eq.current,m.firRate(next));
+        if (m.speed==next && m.keepPitch==keepPitch) return S_OK;
+        const auto graphRate=keepPitch?1.:next;
+        const bool resample=m.graphRate()!=graphRate;
+        const bool stretch=keepPitch && next!=1.;
+        auto kernel=resample?designFir(m.eq.current,m.firRate(graphRate)):m.firKernel;
         std::lock_guard lock(m.mutex);
-        m.input.PlaybackSpeedFactor(next);
-        m.cancelPreview();
-        if (!m.playing && m.firKernel!=kernel) m.requeue();
+        if (resample) m.input.PlaybackSpeedFactor(graphRate);
+        // While playing, the next grain picks up slider changes. Rebuild
+        // the queue for path changes or to start a paused track immediately
+        // at the selected tempo.
+        if (m.stretching()!=stretch || (!m.playing && (stretch || m.firKernel!=kernel))) m.requeue();
+        if (resample) m.cancelPreview();
         m.firKernel=std::move(kernel);
         m.speed=next;
+        m.keepPitch=keepPitch;
         m.wake.notify_one();
         return S_OK;
     } catch (...) { return winrt::to_hresult(); }
@@ -420,7 +488,7 @@ HRESULT Player::setRate(double rate) noexcept {
 
 unsigned Player::eqSampleRate() const noexcept {
     if (!media_ || !media_->ready) return 48000;
-    return media_->eq.current.mode==EqMode::minimumPhaseFir?media_->firRate(media_->speed):media_->mixRate;
+    return media_->eq.current.mode==EqMode::minimumPhaseFir?media_->firRate(media_->graphRate()):media_->mixRate;
 }
 
 EqResponse Player::response(const Bands& target) const {
@@ -451,7 +519,7 @@ HRESULT Player::setBands(const Bands& db,bool dragging) noexcept {
         // Playback commands are serialized by the UI. Design the new
         // kernel before taking the queue lock so the worker can keep feeding.
         if (db==m.eq.current) return S_OK;
-        const auto rate=m.firRate(m.speed);
+        const auto rate=m.firRate(m.graphRate());
         if (dragging && rate>96000 && db.mode==EqMode::minimumPhaseFir && m.eq.current.mode==db.mode) {
             std::lock_guard lock(m.mutex);
             m.queuePreview(db,window_,request_);
@@ -489,7 +557,7 @@ spectrum::Levels Player::spectrumAtPlayback(int bands,spectrum::Marker* marker) 
         if (!m.playing || !m.analyzeSpectrum) return {};
         auto queued=m.input.QueuedSampleCount();
         if (!queued) return {};
-        return m.visual.at(m.submitted-std::min(m.submitted,queued),bands,marker);
+        return m.visual.at(m.position(queued),bands,marker);
     } catch (...) { return {}; }
 }
 
@@ -499,8 +567,8 @@ Player::State Player::state() const noexcept {
         auto& m=*media_;
         std::lock_guard lock(m.mutex);
         auto queued=m.input.QueuedSampleCount();
-        auto seconds=static_cast<double>(m.submitted-std::min(m.submitted,queued))/m.sampleRate;
-        return {seconds,m.duration,m.input.PlaybackSpeedFactor(),m.playing,m.duration>0,
-                m.eq.volume,m.lastBlock,(m.decoded-m.submitted+queued)*m.channels*sizeof(float)};
+        const auto cursor=m.position(queued);
+        return {static_cast<double>(cursor)/m.sampleRate,m.duration,m.speed,m.playing,m.duration>0,
+                m.eq.volume,m.lastBlock,(m.decoded-cursor)*m.channels*sizeof(float),m.keepPitch};
     } catch (...) { return {}; }
 }

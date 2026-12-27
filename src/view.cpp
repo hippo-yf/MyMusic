@@ -114,7 +114,8 @@ Rect App::progressBounds() const {
     const auto bar=ui_[Control::seek];
     // The mini cover shadow extends seven units below the artwork.
     if (mini_) return {bar.left-8,bar.cy()-10,ui_.width-10,bar.cy()+13};
-    return {bar.left-8,bar.cy()-9,bar.right+8,ui_[Control::spectrumToggle].bottom+1};
+    const float s=ui_.playerScale;
+    return {bar.left-8*s,bar.cy()-9*s,bar.right+8*s,ui_[Control::spectrumToggle].bottom+s};
 }
 
 bool App::progressChanged() {
@@ -128,7 +129,7 @@ void App::drawProgress() {
     using enum Control;
     auto hot=[this](Control c) { return hover_.control==c || pressed_.control==c; };
     const auto& t=palette();
-    const auto bar = ui_[seek];
+    const auto bar = ui_.playerRect(seek);
     double position = pressed_.control == seek ? seekTarget(cursor_.x) :
                       opening_ ? pendingSeek_ : playback_.seconds;
     progressPosition_=position;
@@ -137,14 +138,14 @@ void App::drawProgress() {
         g_.text(timeLabel(position)+L" / "+timeLabel(duration()),
                 {bar.right+7,bar.cy()-13,ui_.width-14,bar.cy()+12},11,t.secondary,500,Align::right);
     } else {
-        const auto wave=ui_[spectrumToggle],eq=ui_[equalizer];
+        const auto wave=ui_.playerRect(spectrumToggle),eq=ui_.playerRect(equalizer);
         const float size=bar.width()<160 && duration()>=36000?10.f:
                          bar.width()<184 && duration()>=3600?11.f:12.f;
         g_.text(timeLabel(position),{bar.left,wave.top,wave.left-4,wave.bottom},size,t.secondary,500);
         g_.text(timeLabel(duration()),{eq.right+4,eq.top,bar.right,eq.bottom},size,t.secondary,500,Align::right);
     }
     for (auto id:{spectrumToggle,lyricToggle,equalizer}) {
-        const auto area=ui_[id];
+        const auto area=ui_.playerRect(id);
         const auto toggle=box(area.cx(),area.cy(),area.width()-2,20);
         const bool shown=id==spectrumToggle?lib_.session.showSpectrum:
                          id==lyricToggle?lib_.session.showLyrics:panel_==Panel::eq || !lib_.gains.neutral();
@@ -199,47 +200,65 @@ void App::drawSwatch(Point point,const Theme& theme,Color background,float radiu
     }
 }
 
+void App::drawCover() {
+    using enum Control;
+    auto hot=[this](Control c) {return hover_.control==c || pressed_.control==c;};
+    const auto& t=palette();
+    Graphics::ScaleScope zoom(g_,ui_.coverScale);
+    const float inv=1.f/ui_.coverScale;
+    if (hot(about)) g_.fill(ui_[about].scaled(inv),t.paper,10);
+    const auto brand=ui_[about].scaled(inv);
+    const bool smallBrand=brand.width()<110;
+    const float logo=smallBrand?22.f:26.f;
+    g_.logo(box(brand.left+(smallBrand?14:17),brand.cy()-1,logo,logo),t.accent,onAccent());
+    g_.text(L"MyMusic",{brand.left+(smallBrand?30:39),brand.top,brand.right,brand.bottom-2},
+            smallBrand?14.f:17.f,hot(about)?t.accent:t.ink,700);
+    for (auto id : {theme,appearance}) {
+        auto r=ui_[id].scaled(inv);
+        bool on=hot(id) || (id==theme && panel_==Panel::colors);
+        if (on) g_.fill(r,t.paper,10);
+        if (id==theme) drawSwatch({r.cx(),r.cy()},t,on?t.paper:t.top,smallBrand?7.f:8.3f);
+        else g_.icon(t.dark()?Icon::moon:Icon::sun,r.cx(),r.cy(),18,on?t.accent:t.secondary);
+    }
+    g_.cover(ui_.art.scaled(inv),t.landscape);
+    if (hot(coverGrip)) {
+        const auto area=ui_[coverGrip].scaled(inv);
+        const float y=area.cy()+4;
+        const bool dragging=pressed_.control==coverGrip;
+        g_.fill(box(area.cx(),y,area.width(),1),t.accent,0,dragging?.6f:.32f);
+        g_.fill(box(area.cx(),y,dragging?72.f:52.f,dragging?4.f:3.f),t.accent,2);
+    }
+}
+
 void App::drawPlayer() {
     using enum Control;
     auto hot = [this](Control c) {return hover_.control == c || pressed_.control == c;};
     auto& t = palette();
     g_.gradient({0,0,ui_.split,ui_.height},t.top,t.bottom);
-    auto x = ui_.split/2;
+    if (ui_.hasList()) g_.fill({ui_.split-1,0,ui_.split,ui_.height},t.rail,0,.52f);
+    if (!mini_) drawCover();
+    Graphics::ScaleScope zoom(g_,ui_.playerScale);
     if (mini_) drawMini();
     else {
-        if (ui_.hasList()) g_.fill({ui_.split-1,0,ui_.split,ui_.height},t.rail,0,.52f);
-        if (hot(about)) g_.fill(ui_[about],t.paper,10);
-        const auto brand=ui_[about];
-        const bool smallBrand=brand.width()<110;
-        const float logo=smallBrand?22.f:26.f;
-        g_.logo(box(brand.left+(smallBrand?14:17),brand.cy()-1,logo,logo),t.accent,onAccent());
-        g_.text(L"MyMusic",{brand.left+(smallBrand?30:39),brand.top,brand.right,brand.bottom-2},
-                smallBrand?14.f:17.f,hot(about)?t.accent:t.ink,700);
-        for (auto id : {theme,appearance}) {
-            auto r=ui_[id];
-            bool on=hot(id) || (id==theme && panel_==Panel::colors);
-            if (on) g_.fill(r,t.paper,10);
-            if (id==theme) drawSwatch({r.cx(),r.cy()},t,on?t.paper:t.top,smallBrand?7.f:8.3f);
-            else g_.icon(t.dark()?Icon::moon:Icon::sun,r.cx(),r.cy(),18,on?t.accent:t.secondary);
-        }
-        g_.cover(ui_.art,t.landscape);
-        const float scale=std::min(1.f,ui_.title.height()/32);
+        const float inv=1.f/ui_.playerScale;
+        const auto title=ui_.title.scaled(inv),artist=ui_.artist.scaled(inv);
+        const float scale=std::min(1.f,title.height()/32);
         if (auto track = lib_.current()) {
-            g_.text(track->nameView(),ui_.title,std::round(21*scale),t.ink,600,center);
+            g_.text(track->nameView(),title,std::round(21*scale),t.ink,600,center);
             const float tagSize=std::max(12.f,std::round(13*scale));
             if (error_ || waitingLevel_ || opening_) {
                 const auto status=error_?L"无法播放":waitingLevel_?L"正在分析音量…":L"正在打开…";
-                g_.text(status,ui_.artist,tagSize,error_?0xDB5664:t.secondary,400,center);
+                g_.text(status,artist,tagSize,error_?0xDB5664:t.secondary,400,center);
             } else {
-                g_.trackTags(ui_.artist,track->artist.empty()?L"未知艺术家":track->artist.c_str(),
+                g_.trackTags(artist,track->artist.empty()?L"未知艺术家":track->artist.c_str(),
                              track->hasAlbum()?track->album->c_str():L"未知专辑",tagSize,t.secondary);
             }
             const auto info=ui_.split<280?InfoLevel::row:InfoLevel::player;
-            g_.text(formatInfo(*track,info),ui_[details],12,hot(details) ? t.accent : t.secondary,500,center);
-        } else g_.text(L"等待播放",box(x,ui_.artist.cy(),ui_.split-36,45),std::round(20*scale),t.ink,600,center);
+            g_.text(formatInfo(*track,info),ui_.playerRect(details),12,hot(details) ? t.accent : t.secondary,500,center);
+        } else g_.text(L"等待播放",box(artist.cx(),artist.cy(),ui_.split*inv-36,45),std::round(20*scale),t.ink,600,center);
 
         constexpr Icon icons[]{Icon::order,Icon::loop,Icon::repeat,Icon::shuffle,Icon::reverse};
-        auto m = ui_[mode], s = ui_[speed];
+        auto m = ui_.playerRect(mode), s = ui_.playerRect(speed);
         if (hot(mode)) g_.fill(m,t.light,10);
         g_.icon(icons[static_cast<int>(lib_.mode)],m.cx(),m.cy(),22,hot(mode) || lib_.mode != Mode::order ? t.accent : t.secondary);
         g_.text(rateLabel(lib_.rate),s,s.width()<50?13.f:14.f,
@@ -248,7 +267,7 @@ void App::drawPlayer() {
     drawLyrics();
     if (lib_.session.showSpectrum) drawSpectrum();
     drawProgress();
-    auto button=ui_[sound];
+    auto button=ui_.playerRect(sound);
     bool active=hot(sound) || panel_==Panel::volume;
     if (active) g_.fill(button,t.light,10);
     auto colorV=active || lib_.match.enabled?t.accent:t.secondary;
@@ -256,11 +275,11 @@ void App::drawPlayer() {
         g_.text(std::to_wstring(std::lround(lib_.volume*100))+L"%",button,12,t.accent,600,center);
     else g_.icon(lib_.volume==0?Icon::muted:Icon::speaker,button.cx(),button.cy(),mini_?20.f:22.f,colorV);
     for (auto id : {previous,next}) {
-        auto r = ui_[id];
+        auto r = ui_.playerRect(id);
         if (hot(id)) g_.fill(r,t.light,10);
         g_.icon(id == previous ? Icon::previous : Icon::next,r.cx(),r.cy(),mini_ ? 21.f : 26.f,hot(id) ? t.accent : t.ink);
     }
-    const auto p = ui_[play];
+    const auto p = ui_.playerRect(play);
     const float radius = p.width()/2-(pressed_.control == play ? 2 : 0);
     g_.circle(p.cx(),p.cy(),radius,hot(play) ? t.hot : t.accent);
     g_.icon(playing() ? Icon::pause : Icon::play,p.cx(),p.cy(),std::round(p.width()*.49f),onAccent());
@@ -486,6 +505,17 @@ void App::drawVertical(Rect r,double value,bool hot,bool bipolar) {
     g_.circle(r.cx(),pos,2.4f,onAccent());
 }
 
+void App::drawCheckBox(Rect area,std::wstring_view label,bool checked,bool hot) {
+    const auto& t=palette();
+    const auto mark=box(area.left+9,area.cy(),17,17);
+    const float x=mark.cx(),y=mark.cy();
+    if (checked) {
+        g_.fill(mark,hot?t.hot:t.accent,5);
+        g_.path({{x-4,y},{x-1,y+3},{x+5,y-4}},onAccent(),1.7f);
+    } else g_.outline(mark,hot?t.accent:t.secondary,5,1.3f);
+    g_.text(label,{area.left+26,area.top,area.right,area.bottom},13,hot?t.accent:t.ink);
+}
+
 void App::drawPanel() {
     if (panel_ == Panel::none) return;
     using enum Control;
@@ -556,6 +586,10 @@ void App::drawPanel() {
         g_.text(L"3.0×",{bar.cx(),bar.cy()+8,bar.right,bar.cy()+32},12,t.secondary,400,Align::right);
         for (int i=0;i<static_cast<int>(speedChoices.size());++i)
             option(ui_.speeds[i],{ratePreset,i},rateLabel(speedChoices[i]),std::abs(lib_.rate-speedChoices[i])<.0001);
+        const auto row=ui_.checkBox;
+        drawCheckBox(row,L"保持音调",lib_.keepPitch,hover_.control==keepPitch);
+        if (row.width()>=180)
+            g_.text(L"按专辑保存",{row.left+94,row.top,row.right-2,row.bottom},12,t.secondary,400,Align::right);
     } else if (panel_ == Panel::eq) {
         drawEqualizer();
     } else {
@@ -588,12 +622,17 @@ void App::drawFocus() {
     if (focus_.control == Control::none || panel_ != Panel::none) return;
     Rect r = focus_.index >= 0 ? ui_.row(focus_.index,scroll_) : ui_[focus_.control];
     if (focus_.control==Control::speed) {
-        g_.fill(box(r.cx(),r.bottom-2,30,1.5f),palette().accent);
+        const float s=ui_.playerScale;
+        g_.fill(box(r.cx(),r.bottom-2*s,30*s,1.5f*s),palette().accent);
         return;
     }
     const bool scrolling=focus_.index>0 && ui_.hasFrozenAlbum();
     if (scrolling) g_.clip(ui_.scrollArea());
-    if (r.width()>0) g_.outline(r.inset(-2),palette().accent,focus_.control==Control::play?31.f:9.f,1.3f);
+    const auto id=focus_.control;
+    const bool header=id==Control::about || id==Control::theme || id==Control::appearance ||
+                      id==Control::playlist || id==Control::pin || id==Control::mini;
+    const float s=r.right>ui_.split?1.f:header?ui_.coverScale:ui_.playerScale;
+    if (r.width()>0) g_.outline(r.inset(-2*s),palette().accent,focus_.control==Control::play?r.width()/2+2*s:9*s,1.3f*s);
     if (scrolling) g_.unclip();
 }
 
@@ -627,17 +666,19 @@ void App::drawOverlay(bool onFloating) {
     case add: tip=L"单曲加入"+defaultAlbumLabel()+L"，文件夹新建专辑"; break;
     case clearAll: tip=L"清空全部"; break;
     case splitter: tip=L"拖动分栏，双击复位"; break;
+    case coverGrip: tip=L"拖动调整封面高度，双击恢复自动布局"; break;
     case newGroup: tip=L"新建专辑"; break;
     case mode: tip=modeNames[static_cast<int>(lib_.mode)]; break;
     case previous: tip=L"上一曲"; break;
     case next: tip=L"下一曲"; break;
     case play: tip=playing()?L"暂停":L"播放"; break;
     case speed: tip=L"播放速度 · Shift + 滚轮微调"; break;
+    case keepPitch: tip=L"变速时保持原来的音高  P"; break;
     case spectrumToggle: tip=lib_.session.showSpectrum?L"关闭频谱":L"打开频谱"; break;
     case spectrumShape: tip=hover_.index?L"扁平 · 直角频谱":L"圆角频谱"; break;
     case lyricToggle: tip=lib_.session.showLyrics?L"隐藏歌词  L":L"显示歌词  L"; break;
-    case lyricSize:
-        if (hover_.index==0) tip=L"恢复默认字号";
+    case lyricSize: case lyricSpacing:
+        if (hover_.index==0) tip=c==lyricSize?L"恢复默认字号":L"恢复默认行距";
         break;
     case visualizer: if (panel_!=Panel::spectrum) tip=L"动态频谱 · 点击设置，Shift + 滚轮调节分段"; break;
     case details: tip=L"查看音频信息"; break;
@@ -728,15 +769,15 @@ void App::drawOverlay(bool onFloating) {
 
 void App::drawTick(bool progress,bool visualizer) {
     const auto& t=palette();
-    auto background=[&](Rect area) {
+    auto repaint=[&](Rect area,auto drawContent) {
         g_.clip(area);
         g_.gradient({0,0,ui_.split,ui_.height},t.top,t.bottom);
-    };
-    if (visualizer && lib_.session.showSpectrum) {
-        background(ui_[Control::visualizer]);
-        drawSpectrum();
+        Graphics::ScaleScope zoom(g_,ui_.playerScale);
+        drawContent();
         g_.unclip();
-    }
+    };
+    if (visualizer && lib_.session.showSpectrum)
+        repaint(ui_[Control::visualizer],[&]{drawSpectrum();});
     if (visualizer) {
         auto mark=playingMarkBounds();
         if (mark.width()>0) {
@@ -747,23 +788,18 @@ void App::drawTick(bool progress,bool visualizer) {
         }
     }
     if (!progress) return;
-    if (lyricsChanged() && ui_[Control::lyric].width()>0) {
-        background(ui_[Control::lyric]);
-        drawLyrics();
-        g_.unclip();
-    }
+    if (lyricsChanged() && ui_[Control::lyric].width()>0)
+        repaint(ui_[Control::lyric],[&]{drawLyrics();});
     // Between second boundaries only the slider moves. Keep the elapsed
     // text, duration and three toolbar buttons on the retained surface.
     if (!opening_ && pressed_.control!=Control::seek && progressSecond_==clockSeconds(playback_.seconds)) {
-        const auto bar=ui_[Control::seek];
-        background({bar.left-8,bar.cy()-8,bar.right+7,bar.cy()+8});
-        progressPosition_=playback_.seconds;
-        drawSlider(bar,duration()>0?progressPosition_/duration():0,!mini_,hover_.control==Control::seek);
-    } else {
-        background(progressBounds());
-        drawProgress();
-    }
-    g_.unclip();
+        const auto bar=ui_.playerRect(Control::seek);
+        const Rect strip{bar.left-8,bar.cy()-8,bar.right+7,bar.cy()+8};
+        repaint(strip.scaled(ui_.playerScale),[&] {
+            progressPosition_=playback_.seconds;
+            drawSlider(bar,duration()>0?progressPosition_/duration():0,!mini_,hover_.control==Control::seek);
+        });
+    } else repaint(progressBounds(),[&]{drawProgress();});
 }
 
 void App::refreshList() {
@@ -806,22 +842,24 @@ void App::compose(bool listOnly) {
         bool drag=hover_.control==Control::splitter || pressed_.control==Control::splitter;
         g_.fill(box(ui_.split,ui_.height/2,drag?4.f:3.f,drag?64.f:40.f),drag?t.accent:t.rail,2);
     }
+    const float actionScale=playlistHidden()?ui_.coverScale:1.f;
     auto toggle=ui_[Control::playlist];
     if (toggle.width()>0) {
         const bool hot=hover_.control==Control::playlist || pressed_.control==Control::playlist;
-        if (hot) g_.fill(toggle,t.light,8);
-        g_.icon(playlistHidden()?Icon::showList:Icon::hideList,toggle.cx(),toggle.cy(),19,
+        if (hot) g_.fill(toggle,t.light,8*actionScale);
+        g_.icon(playlistHidden()?Icon::showList:Icon::hideList,toggle.cx(),toggle.cy(),19*actionScale,
                 hot || playlistHidden()?t.accent:t.ink);
     }
     for (auto c : {Control::pin,Control::mini,Control::minimize,Control::maximize,Control::close}) {
         auto b=ui_[c];
         if (b.width()<=0) continue;
         bool hot=hover_.control==c, on=c==Control::pin && pinned_;
-        if (hot || on) g_.fill(b,c==Control::close?0xDC3650:on?t.light:t.hover,mini_ || c==Control::pin || c==Control::mini ? 7.f:0.f);
+        const bool action=c==Control::pin || c==Control::mini;
+        if (hot || on) g_.fill(b,c==Control::close?0xDC3650:on?t.light:t.hover,mini_ || action?7*actionScale:0.f);
         auto symbol=c==Control::minimize?Icon::minimize:c==Control::close?Icon::close:
             c==Control::pin?(pinned_?Icon::unpin:Icon::pin):c==Control::mini?(mini_?Icon::expand:Icon::mini):
             IsZoomed(window_)?Icon::restore:Icon::maximize;
-        g_.icon(symbol,b.cx(),b.cy(),c==Control::mini?18.f:16.f,
+        g_.icon(symbol,b.cx(),b.cy(),(c==Control::mini?18.f:16.f)*(action?actionScale:1.f),
                 hot&&c==Control::close?0xFFFFFF:on?t.accent:t.ink);
     }
     drawFocus();

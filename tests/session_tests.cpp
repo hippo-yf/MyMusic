@@ -93,6 +93,7 @@ public:
         app.lib_.volume=0;
         app.lib_.setMode(Mode::reverse);
         app.lib_.rate=2.33;
+        app.lib_.keepPitch=true;
         app.lib_.gains=presets[2].gains;
         app.add({dir/L"唱片"});
         wait([&]{return !app.opening_ && app.playing();},"folder playback");
@@ -111,7 +112,7 @@ public:
                       << " speed=" << state.rate << std::endl;
             auto expected=durations.at(lib.current()->path);
             require(lib.activeId==id && expected>0 && std::abs(state.duration-expected)<.12 &&
-                    std::abs(state.rate-2.33)<.001 && !lib.active()->expanded,"preserve state across songs");
+                    std::abs(state.rate-2.33)<.001 && state.keepPitch && !lib.active()->expanded,"preserve state across songs");
             app.seek(state.duration-.45);
         }
         wait([&]{return !app.player_.active();},"reverse ends at first track");
@@ -131,6 +132,9 @@ public:
         require(lib.active()->size()==3 && fs::exists(dir/L"唱片"/L"02.mp3"),"remove only playlist reference");
         const auto playingPath=lib.current()->path;
         app.setRate(1.);
+        require(app.player_.state().keepPitch && lib.keepPitch,"retain pitch option at normal speed");
+        app.click({Control::keepPitch});
+        require(!app.player_.state().keepPitch && !lib.keepPitch,"checkbox updates the live player");
         app.seek(1.);
         wait([&]{return app.player_.state().seconds>=.95;},"position before EQ switch");
         app.click({Control::equalizer});

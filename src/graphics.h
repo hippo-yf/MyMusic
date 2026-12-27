@@ -27,6 +27,7 @@ struct Rect {
         return p.x >= left && p.x < right && p.y >= top && p.y < bottom;
     }
     Rect inset(float n) const { return {left + n, top + n, right - n, bottom - n}; }
+    Rect scaled(float s) const { return {left*s,top*s,right*s,bottom*s}; }
     D2D1_RECT_F native() const { return {left, top, right, bottom}; }
 };
 inline Rect box(float x, float y, float w, float h) {
@@ -60,6 +61,15 @@ public:
         PanelFrame(Graphics& owner,HWND window,float scale,Rect panel);
         ~PanelFrame();
         PanelFrame(const PanelFrame&)=delete;
+    };
+    class ScaleScope {
+        ID2D1RenderTarget* target_{};
+        D2D1::Matrix3x2F previous_;
+    public:
+        ScaleScope(Graphics& owner,float scale);
+        ~ScaleScope();
+        ScaleScope(const ScaleScope&)=delete;
+        ScaleScope& operator=(const ScaleScope&)=delete;
     };
     bool presentPanel(HWND window);
     void releasePanel();

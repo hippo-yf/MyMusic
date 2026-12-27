@@ -255,12 +255,12 @@ void App::updateSpectrum() {
 
 void App::drawSpectrum() {
     const auto& t=palette();
-    const auto r=ui_[Control::visualizer];
+    const auto r=ui_.playerRect(Control::visualizer);
     const bool hot=hover_.control==Control::visualizer || panel_==Panel::spectrum;
     const auto count=lib_.session.spectrumBands;
     const bool playingNow=playback_.playing && !opening_;
     const auto style=lib_.session.spectrumStyle;
-    const auto plot=ui_.spectrumPlot(count,mini_);
+    const auto plot=ui_.spectrumPlot(count,mini_).scaled(1.f/ui_.playerScale);
     g_.clip(r);
     paintSpectrum(g_,t,plot,style,count,playingNow?spectrum_:icon(count),mini_,lib_.session.flatSpectrum,
                   hot || playingNow?1.f:.78f,ui_.plotScale);

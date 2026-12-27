@@ -639,8 +639,46 @@ static void testAudio(const fs::path& file) {
     check(p.setBands(fir),"return to FIR while playing");
     expect(std::abs(p.state().seconds-beforeSwitch)<.2 && p.state().gain==0,
            "switch paths without a time jump or volume change");
+    const auto mark=p.state().seconds;
+    check(p.setRate(maxRate,true),"keep pitch during playback");
+    expect(p.eqSampleRate()==44100 && p.state().keepPitch && std::abs(p.state().seconds-mark)<.12,
+           "enabling pitch preservation keeps source position and restores the native FIR rate");
+    check(p.seek(.25),"seek during time stretching");
+    for (const auto rate:{maxRate,1.37,minRate}) {
+        check(p.setRate(rate,true),"stretch while playing");
+        pump(100ms);
+        const auto initial=p.state();
+        pump(500ms);
+        const auto current=p.state();
+        const double delta=current.seconds-initial.seconds;
+        std::cout<<"pitch held at "<<current.rate<<"x, progress in 500ms="<<delta<<std::endl;
+        expect(current.keepPitch && current.rate==rate && std::abs(delta-.5*rate)<.15 &&
+               current.queuedBytes<=Player::maxQueueBytes,"source clock and bounded buffering during stretch");
+    }
+    const auto dragStart=p.state().seconds;
+    double previous=dragStart;
+    for (int i=0;i<48;++i) {
+        check(p.setRate(1.1+.025*i,true),"continuous pitch-preserving slider");
+        pump(6ms);
+        const auto now=p.state();
+        expect(now.seconds>=previous && now.seconds-previous<.16 && now.keepPitch,
+               "queued grains retain their original timing during a live rate change");
+        previous=now.seconds;
+    }
+    expect(previous-dragStart>.25,"slider drag doesn't stall playback");
+    check(p.play(false),"pause time stretching");
+    const auto stopped=p.state().seconds;
+    check(p.setRate(1.5,true),"new tempo while paused");
+    pump(150ms);
+    expect(std::abs(p.state().seconds-stopped)<.01,"changing tempo while paused keeps position");
+    check(p.setRate(1.5,false),"restore variable pitch");
+    expect(!p.state().keepPitch && p.eqSampleRate()==66150 && std::abs(p.state().seconds-stopped)<.01,
+           "restore variable-pitch FIR and original playback clock");
+    check(p.setRate(.5,true),"slow final grains");
+    check(p.play(true),"resume time stretching");
     check(p.seek(7.5), "seek near end");
     pump(5s, Player::ended);
+    expect(std::abs(p.state().seconds-8.)<.01 && p.state().queuedBytes==0,"drain the stretched tail");
     p.close();
     expect(!p.active(), "release player");
     DestroyWindow(hwnd);

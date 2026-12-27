@@ -18,6 +18,11 @@ Rect optionBox(Rect r,int i,const Popup& popup) {
     const float step=(r.height()-12)/static_cast<float>(popup.options.size());
     return {r.left+6,r.top+6+i*step,r.right-6,r.top+6+(i+1)*step};
 }
+Control lyricControl(Action action) {
+    if (action==Action::lyricSize) return Control::lyricSize;
+    if (action==Action::lyricSpacing) return Control::lyricSpacing;
+    return Control::none;
+}
 Rect sizeButton(Rect row,int change) {
     return box(row.right-58+change*34,row.cy(),32,row.height());
 }
@@ -81,16 +86,18 @@ void App::positionPopup() {
             x=ui_.list.right-width;
         }
         if (popup_.action==Action::chooseLyrics) {
-            const auto button=ui_[Control::lyricMenu];
-            x=button.right;
-            // Keep +/- under the pointer even if only the current line fits.
+            // Anchor to the pane rather than the changing lyric bounds so
+            // repeated clicks and wheel steps stay over the same control.
             if (ui_.hasList()) {
-                x+=6;
+                x=ui_.split+6;
                 y-=height/2;
             } else {
-                x-=width;
-                height=12+30.f*static_cast<float>(popup_.options.size());
-                y+=y<h/2?54.f:-height-58.f;
+                x=w-width-12;
+                const float rows=static_cast<float>(popup_.options.size());
+                const float gap=88*ui_.coverScale;
+                const float room=std::max(y,h-y)-10-gap;
+                height=std::clamp(room,12+27*rows,12+30*rows);
+                y+=y<h/2?gap:-height-gap;
             }
         } else if (y+height>h-10) y-=height+8;
         x=std::clamp(x,10.f,std::max(10.f,w-width-10));
@@ -256,9 +263,9 @@ Hit App::popupHit(Point point) {
             if (!row.contains(point)) continue;
             if (popup_.action==Action::sortAlbum && static_cast<SortField>(i)!=SortField::random)
                 return {point.x<sortButton(row,true).left-2?sortAsc:sortDesc,i};
-            if (popup_.options[i].action==Action::lyricSize) {
+            if (const auto setting=lyricControl(popup_.options[i].action);setting!=none) {
                 for (int change=-1;change<=1;++change)
-                    if (sizeButton(row,change).contains(point)) return {lyricSize,change};
+                    if (sizeButton(row,change).contains(point)) return {setting,change};
                 return {panelBody};
             }
             return {choice,i};
@@ -308,8 +315,8 @@ Hit App::popupHit(Point point) {
 void App::runOption(int index,bool descending) {
     if (index<0 || index>=static_cast<int>(popup_.options.size())) return;
     const auto action=popup_.options[index].action;
-    if (action==Action::lyricSize) {
-        setLyricSize(Session::defaultLyricSize);
+    if (const auto setting=lyricControl(action);setting!=Control::none) {
+        adjustLyricSetting(setting,0);
         return;
     }
     auto row=popup_.row;
@@ -441,8 +448,8 @@ void App::popupClick(Hit hit) {
     }
     case choice: runOption(hit.index);break;
     case sortAsc: case sortDesc: runOption(hit.index,hit.control==sortDesc);break;
-    case lyricSize:
-        setLyricSize(hit.index?lib_.session.lyricSize+hit.index:Session::defaultLyricSize);
+    case lyricSize: case lyricSpacing:
+        adjustLyricSetting(hit.control,hit.index);
         break;
     case cancel: cancelPopup();break;
     case retrySave: closePlayer();break;
@@ -500,9 +507,10 @@ void App::popupKey(UINT code) {
             if (popup_.highlight<0) popup_.highlight=code==VK_DOWN?0:count-1;
             else popup_.highlight=(popup_.highlight+count+(code==VK_DOWN?1:-1))%count;
         }
-        if (popup_.highlight>=0 && popup_.options[popup_.highlight].action==Action::lyricSize &&
-            (code==VK_LEFT || code==VK_RIGHT))
-            setLyricSize(lib_.session.lyricSize+(code==VK_RIGHT?1:-1));
+        if (popup_.highlight>=0 && (code==VK_LEFT || code==VK_RIGHT)) {
+            const auto setting=lyricControl(popup_.options[popup_.highlight].action);
+            if (setting!=Control::none) adjustLyricSetting(setting,code==VK_RIGHT?1:-1);
+        }
         if (code==VK_RETURN && popup_.highlight>=0) runOption(popup_.highlight,popup_.descending);
     } else if (panel_==Panel::picker) {
         if (code==VK_BACK) popupClick({Control::browseUp});
@@ -577,18 +585,21 @@ void App::drawPopup() {
                 continue;
             }
             bool hot=hover_==Hit{Control::choice,i} || (hover_.control!=Control::choice && popup_.highlight==i);
-            if (opt.action==Action::lyricSize) {
-                const auto size=lib_.session.lyricSize;
+            if (const auto setting=lyricControl(opt.action);setting!=Control::none) {
+                const bool spacing=setting==Control::lyricSpacing;
+                const auto value=spacing?lib_.session.lyricSpacing:lib_.session.lyricSize;
+                const int low=spacing?Session::minLyricSpacing:Session::minLyricSize;
+                const int high=spacing?Session::maxLyricSpacing:Session::maxLyricSize;
                 if (hot) g_.fill(b,t.hover,8);
                 g_.text(opt.label,{b.left+14,b.top,b.left+82,b.bottom},14,t.ink);
                 for (int change=-1;change<=1;++change) {
                     const auto slot=sizeButton(b,change);
-                    const bool over=hover_==Hit{Control::lyricSize,change};
-                    const bool disabled=size+change<Session::minLyricSize || size+change>Session::maxLyricSize;
+                    const bool over=hover_==Hit{setting,change};
+                    const bool disabled=value+change<low || value+change>high;
                     const auto ink=disabled?t.secondary:over?onAccent():t.accent;
                     const float x=slot.cx(),y=slot.cy();
                     if (change || over) g_.fill(box(x,y,28,26),disabled?t.hover:over?t.accent:t.light,7);
-                    if (!change) g_.text(std::to_wstring(size),slot,14,over?ink:t.ink,600,center);
+                    if (!change) g_.text(std::to_wstring(value),slot,14,over?ink:t.ink,600,center);
                     else {
                         g_.line({x-5,y},{x+5,y},ink);
                         if (change>0) g_.line({x,y-5},{x,y+5},ink);
@@ -672,15 +683,8 @@ void App::drawPopup() {
             g_.text(hint,{r.left+24,r.top+91,r.right-24,r.top+118},13,t.secondary);
         }
     }
-    if (folder || (picker && !picker_.lyricsOnly)) {
-        auto b=ui_.checkBox;
-        auto mark=box(b.left+9,b.cy(),17,17);
-        if (picker_.recursive) {
-            g_.fill(mark,t.accent,5);
-            g_.path({{mark.cx()-4,b.cy()},{mark.cx()-1,b.cy()+3},{mark.cx()+5,b.cy()-4}},onAccent(),1.7f);
-        } else g_.outline(mark,t.secondary,5,1.3f);
-        g_.text(L"包含子文件夹",{b.left+26,b.top,b.right,b.bottom},13,t.ink);
-    }
+    if (folder || (picker && !picker_.lyricsOnly))
+        drawCheckBox(ui_.checkBox,L"包含子文件夹",picker_.recursive,hover_.control==Control::recursive);
     auto ok=ui_.acceptBtn;
     auto danger=panel_==Panel::confirm && !folder;
     auto text=recovery?L"不保存并退出":picker?L"确认选择":folder?L"导入":danger?

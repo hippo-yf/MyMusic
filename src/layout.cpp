@@ -45,14 +45,14 @@ Rect Layout::frequencyBox(int index) const {
 Rect Layout::spectrumPlot(int bands,bool compact) const {
     const auto area=(*this)[Control::visualizer];
     if (area.width()<=0) return {};
-    float span=std::min(area.width()-12,29.f*bands);
+    float span=std::min(area.width()-12*playerScale,29.f*bands*playerScale);
     if (compact) {
         // Grow the plot faster at low band counts, then pack the columns
         // more tightly. The full gap stays clickable even at four bands.
         const float fraction=float(bands-spectrum::minimum)/(spectrum::maximum-spectrum::minimum);
         span=std::min(area.width()-8,std::lerp(64.f,128.f,std::sqrt(fraction)));
     }
-    return box(area.cx(),area.cy(),span*plotScale,compact?miniPlotHeight:area.height()-8);
+    return box(area.cx(),area.cy(),span*plotScale,compact?miniPlotHeight:area.height()-8*playerScale);
 }
 
 void Layout::arrange(float w, float h, int count, bool compact, Panel open, const Session& session,
@@ -64,6 +64,8 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     bounds = {};
     list = {};
     panel = {};
+    coverScale=playerScale=1;
+    minCoverBottom=maxCoverBottom=0;
     singleLyric=compact;
     plotScale=(compact?session.miniSpectrumWidth:session.spectrumWidth)/100.f;
     auto& b = *this;
@@ -153,32 +155,37 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     const bool solo=session.playlistHidden();
     split = solo?w:clampSplit(w,w*session.split);
     if (!solo) b[splitter]={split-6,5,split+6,h-5};
-    const float x = split/2;
-    const float maxCover=split-56;
-    const float lyricHeight=std::clamp(h-452.f,60.f,74.f);
-    const auto threeLines=[&](float font) {
-        return std::max(4.f*font,lyricHeight+3.f*(font-Session::defaultLyricSize));
+    // Enlarge the whole player as space permits on both axes. Below the
+    // default size the compact layout keeps labels and buttons readable.
+    constexpr float defaultPane=defaultWidth*Session::defaultSplit;
+    coverScale=std::max(1.f,std::min(split/defaultPane,h/defaultHeight));
+    const float paneWidth=split/coverScale,paneHeight=h/coverScale;
+    const float maxCover=paneWidth-56;
+    const float lyricHeight=std::clamp(paneHeight-452.f,60.f,74.f);
+    const auto threeLines=[&](float font,int spacing) {
+        const float base=std::max(4.f*font,lyricHeight+3.f*(font-Session::defaultLyricSize));
+        return std::max(3.6f*font,base+3.f*(spacing-Session::defaultLyricSpacing));
     };
-    const bool narrow=split<292;
-    const bool tightTop=narrow || h<490;
+    const bool tightTop=paneWidth<292 || paneHeight<490;
     const bool tightList=w-split<286;
     const float toolbar=solo?(tightTop?70.f:87.f):(tightTop?44.f:54.f);
-    constexpr float minCover=36.f, minFooter=158.f;
+    constexpr float minFooter=158.f;
     const float graphSpace=session.showSpectrum?session.spectrumHeight+20.f:12.f;
     // Keep the selected font and graph height even at the shortest size.
-    singleLyric=lyricRows==3 && toolbar+minCover+threeLines(size)+graphSpace+minFooter>h;
-    const auto lyricSpace=[&](float font) {
-        return singleLyric?std::ceil(font*1.34f)+2.f:threeLines(font);
+    singleLyric=lyricRows==3 && toolbar+36+threeLines(size,session.lyricSpacing)+graphSpace+minFooter>paneHeight;
+    const float minCover=singleLyric?28.f:36.f;
+    const auto lyricSpace=[&](float font,int spacing) {
+        return singleLyric?std::ceil(font*1.34f)+2.f:threeLines(font,spacing);
     };
-    const float space=lyricRows==3?lyricSpace(size):lyricRows==1?28.f:0.f;
+    const float space=lyricRows==3?lyricSpace(size,session.lyricSpacing):lyricRows==1?28.f:0.f;
     constexpr float controlsSpan=164.f;
-    const float lastRow=h-39; // Full-size play radius plus bottom margin.
+    const float lastRow=paneHeight-39; // Full-size play radius plus bottom margin.
     const float footer=lastRow-controlsSpan;
     const auto range=spectrum::mainHeight;
     // Anchor the adjustable rows at their reference sizes so changing
     // either one moves the content on both sides by half the difference.
     constexpr float referenceHeight=36.f;
-    const float lyricShift=lyricRows==3?(space-lyricSpace(Session::defaultLyricSize))*.5f:0.f;
+    const float lyricShift=lyricRows==3?(space-lyricSpace(Session::defaultLyricSize,Session::defaultLyricSpacing))*.5f:0.f;
     const float spectrumShift=session.showSpectrum?(session.spectrumHeight-referenceHeight)*.5f:0.f;
     const float shift=lyricShift+spectrumShift;
     const float gap=space+graphSpace;
@@ -186,17 +193,40 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     const float spare=std::max(0.f,footer-toolbar-maxCover-referenceGap);
     // When both ends are crowded, share the remaining space between
     // cover and controls. The center still stays fixed during adjustments.
-    const float balanced=(toolbar+minCover+referenceGap+h-minFooter)*.5f;
+    const float balanced=(toolbar+minCover+referenceGap+paneHeight-minFooter)*.5f;
     const float baseline=std::max(footer-spare/2,balanced);
-    artY=baseline+shift;
-    // Translate the artwork and the controls into the free margins first.
-    // Only compress a group once it reaches its edge of the window.
-    const float edge=std::clamp(artY-gap-toolbar,minCover,maxCover);
-    const float scale=std::min(1.f,(lastRow-artY)/controlsSpan);
-    art=box(x,artY-gap-edge/2,edge,edge);
+    const float autoY=std::min(baseline+shift,paneHeight-153);
+    const float autoBottom=autoY-gap;
+    const float coverLimit=std::max(defaultPane-56,h*.45f)/coverScale;
+    const float autoEdge=std::clamp(autoBottom-toolbar,minCover,std::min(maxCover,coverLimit));
+
+    // The divider owns the eight-unit gap under the artwork. Scale the
+    // lower group around the bottom edge without resizing the top toolbar.
+    const float bodyHeight=paneHeight-autoBottom-8;
+    const float minZoom=std::max(.75f,.82f/coverScale);
+    minCoverBottom=coverScale*std::max(toolbar+minCover,autoBottom-.6f*bodyHeight);
+    maxCoverBottom=coverScale*(autoBottom+std::min((1-minZoom)*bodyHeight,paneWidth-24-autoEdge));
+    const float bottom=session.coverSplit>0?
+        std::clamp(h*session.coverSplit,minCoverBottom,maxCoverBottom)/coverScale:autoBottom;
+    // When width limits the art, resize the top margin proportionally too.
+    const float edge=std::max(minCover,autoEdge*((bottom-toolbar)/(autoBottom-toolbar)));
+    art=box(paneWidth/2,bottom-edge/2,edge,edge).scaled(coverScale);
+    b[coverGrip]=box(split/2,art.bottom,std::max(art.width(),std::min(split-32,148*coverScale)),12*coverScale);
+
+    // On very narrow panes the width limits enlargement. Share any spare
+    // height above and below the controls to keep all buttons reachable.
+    const float available=paneHeight-bottom-8;
+    const float zoom=std::min(available/bodyHeight,paneWidth/minPlayerWidth);
+    playerScale=coverScale*zoom;
+    const float bodyWidth=split/playerScale;
+    const float bodyTop=(bottom+8)/zoom-8+std::max(0.f,available/zoom-bodyHeight)*.5f;
+    artY=bodyTop+gap;
+    const float scale=std::min(1.f,(lastRow-autoY)/controlsSpan);
+    const float x=bodyWidth/2;
+    const bool narrow=bodyWidth<292;
     if (lyricRows) {
-        const float y=art.bottom+8+space/2;
-        b[lyric]=box(x,y,std::min(split-72,540.f),space);
+        const float y=bodyTop+8+space/2;
+        b[lyric]=box(x,y,std::min(bodyWidth-72,540.f),space);
         b[lyricMenu]=box(b[lyric].right+13,y,26,std::min(space,26.f));
     }
     headerY = tightList?66.f:76.f;
@@ -205,7 +235,7 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     const bool tightCaption=solo?tightTop:tightList;
     const float actionsY=solo?(tightTop?52.f:61.f):21.f;
     const float captionStep=tightCaption?32.f:38.f;
-    const float toggleX=solo?w-(tightCaption?21:31):split+(tightList?22:29);
+    const float toggleX=solo?paneWidth-(tightCaption?21:31):split+(tightList?22:29);
     const float miniX=solo?toggleX-captionStep:w-(tightCaption?121:162);
     auto caption=[&](float cx) {return box(cx,actionsY,captionStep-2,tightCaption?30.f:34.f);};
     b[playlist]=caption(toggleX);
@@ -222,42 +252,54 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     }
     if (tightTop) {
         b[about]=box(54,solo?18.f:21.f,96,34);
-        const float start=solo?27.f:split-62, y=solo?actionsY:21.f;
+        const float start=solo?27.f:paneWidth-62, y=solo?actionsY:21.f;
         b[theme]=box(start,y,40,30);
         b[appearance]=box(start+37,y,30,30);
     } else {
         b[about]=solo?Rect{14,5,132,41}:Rect{20,10,136,50};
-        const float paletteX=solo?36.f:split-82;
+        const float paletteX=solo?36.f:paneWidth-82;
         const float paletteY=solo?actionsY:30.f;
         b[theme]=box(paletteX,paletteY,48,36);
         b[appearance]=box(paletteX+(solo?43:46),paletteY,34,36);
     }
+    for (auto id:{about,theme,appearance}) b[id]=b[id].scaled(coverScale);
+    if (solo) for (auto id:{playlist,pin,mini}) b[id]=b[id].scaled(coverScale);
     const float dx=std::min(x-13,std::clamp(x-36,115.f,230.f));
-    title=box(x,artY+16*scale,split-46,32*scale);
-    artist=box(x,artY+41*scale,split-(narrow?24:40),22*scale);
-    b[details]=box(x,artY+63*scale,split-32,20*scale);
+    title=box(x,artY+16*scale,bodyWidth-46,32*scale);
+    artist=box(x,artY+41*scale,bodyWidth-(narrow?24:40),22*scale);
+    b[details]=box(x,artY+63*scale,bodyWidth-32,20*scale);
     const float seekY=artY+90*scale;
     b[speed]=box(x+dx-(narrow?19:26),seekY,narrow?42.f:56.f,std::min(28.f,32*scale));
-    b[seek]={x-dx,seekY-12,b[speed].left-(narrow?8:14),seekY+12};
+    const float reach=std::min(12.f,16*scale);
+    b[seek]={x-dx,seekY-reach,b[speed].left-(narrow?8:14),seekY+reach};
     // Leave room on both sides for elapsed time and duration, including hours.
     const float buttonWidth=std::clamp((b[seek].width()-104)/3,20.f,30.f);
     const float offset=buttonWidth+(narrow?2:4);
     for (int i=-1;auto id:{spectrumToggle,lyricToggle,equalizer})
         b[id]=box(b[seek].cx()+i++*offset,seekY+24,buttonWidth,24);
     if (session.showSpectrum) {
-        const float half=std::clamp(std::min(maxCover,baseline-referenceGap-toolbar),std::min(212.f,split-24),292.f)/2;
-        b[visualizer]={x-half,art.bottom+space+8,x+half,artY-4};
+        const float span=std::clamp(std::min(maxCover,baseline-referenceGap-toolbar),212.f,292.f);
+        const float half=std::min(span,bodyWidth-24)/2;
+        b[visualizer]={x-half,lyricRows?b[lyric].bottom:bodyTop+8,x+half,artY-4};
     }
     const float diameter=std::round(std::min({58.f,58*scale,dx*.96f-38}));
     // At maximum font and graph height, use some of the bottom margin
     // to keep the switches clear of the play button.
-    const float controlsY=std::max(std::min(artY+controlsSpan,lastRow),b[lyricToggle].bottom+3+diameter/2);
+    const float controlsY=std::max(artY+std::min(controlsSpan,lastRow-autoY),b[lyricToggle].bottom+3+diameter/2);
     const float button=narrow?36.f:42.f;
     b[mode]=box(x-dx+12,controlsY,button,40);
     b[previous]=box(x-dx*.48f,controlsY,button,42);
     b[play]=box(x,controlsY,diameter,diameter);
     b[next]=box(x+dx*.48f,controlsY,button,42);
     b[sound]=box(x+dx-12,controlsY,button,40);
+    if (playerScale!=1.f) {
+        artY*=playerScale;
+        title=title.scaled(playerScale);
+        artist=artist.scaled(playerScale);
+        for (auto id:{lyric,lyricMenu,visualizer,details,seek,speed,
+                      spectrumToggle,lyricToggle,equalizer,mode,previous,play,next,sound})
+            b[id]=b[id].scaled(playerScale);
+    }
     if (!solo) {
         const bool narrowList=w-split<240;
         const float side=narrowList?28.f:tightList?32.f:36.f;
@@ -297,9 +339,9 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         constexpr float popupWidth=spectrumPanelWidth,popupHeight=spectrumPanelHeight;
         // Leave the entire graph visible and the slider stationary even
         // while the height changes. Short windows have room to the right.
-        const float bottom=baseline+lyricShift-(range.high+referenceHeight)*.5f-20;
-        if (solo || bottom>=popupHeight+53)
-            spectrumPopup(x,std::max(8.f,bottom-popupHeight)+popupHeight/2,std::min(popupWidth,split-24),popupHeight);
+        const float popupBottom=artY-(spectrumShift+(range.high+referenceHeight)*.5f+20)*playerScale;
+        if (solo || popupBottom>=popupHeight+53*coverScale)
+            spectrumPopup(split/2,std::max(8.f,popupBottom-popupHeight)+popupHeight/2,std::min(popupWidth,split-24),popupHeight);
         else {
             const float room=std::min(popupWidth,w-split-16);
             spectrumPopup(split+room/2+8,h/2,room,popupHeight);
@@ -320,7 +362,7 @@ void Layout::arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,
     eqBands=std::clamp(eqBands,Bands::minimum,Bands::maximum);
     const float desiredWidth=open==Panel::rate?370.f:open==Panel::eq?(curveMode?704.f:236.f+38.f*eqBands):
                              twoColumns?288.f:500.f;
-    const float desiredHeight=open==Panel::eq?486.f:open==Panel::rate?262.f:twoColumns?356.f:292.f;
+    const float desiredHeight=open==Panel::eq?486.f:open==Panel::rate?298.f:twoColumns?356.f:292.f;
     const float ph=detached?desiredHeight:std::min(height-16,desiredHeight);
     // Detached controls use panel-local coordinates. Only placePanel() fits
     // their native window to its monitor, independently of the player.
@@ -337,6 +379,7 @@ void Layout::arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,
     if (open == Panel::rate) {
         rateBar = box(panel.cx(),py+81,panel.width()-52,28);
         for (int i=0;i<static_cast<int>(speeds.size());++i) speeds[i] = card(i,py+148);
+        checkBox={panel.left+21,py+251,panel.right-21,py+285};
     } else if (open == Panel::eq) {
         // Keep the entire selector stationary as the panel changes width.
         const float shrink=std::max(0.f,450-ph);
