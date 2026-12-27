@@ -2,7 +2,6 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <cmath>
-#include <format>
 
 namespace fs=std::filesystem;
 namespace {constexpr auto center=Align::center;}
@@ -70,7 +69,7 @@ void App::navigate(fs::path path) {
                 auto dest=picker_.destination;
                 lib_.session.directory=path.parent_path();
                 openPanel(Panel::none);
-                add({path},false,false,dest);
+                add({path},dest);
                 return;
             }
         }
@@ -89,6 +88,7 @@ void App::navigate(fs::path path) {
         if (error) picker_.warning=L"无法访问此目录，请检查路径或换一个目录。";
         else if (!picker_.lyricsOnly) lib_.session.directory=picker_.folder;
         hover_=cursorHit();
+        refreshSurface(floating_.window!=nullptr);
     },picker_.lyricsOnly);
     refresh();
 }
@@ -133,7 +133,7 @@ void App::choosePaths(bool currentFolder) {
     int destination=picker_.destination;
     lib_.recursive=picker_.recursive;
     openPanel(Panel::none);
-    add(std::move(paths),false,false,destination);
+    add(std::move(paths),destination);
 }
 
 void App::drawPicker() {
@@ -186,18 +186,20 @@ void App::drawPicker() {
     if (!p.warning.empty()) summary=p.warning;
     else if (p.lyricsOnly) summary=p.selected.empty()?L"LRC · ELRC · YRC · SRT · TXT":p.entries[*p.selected.begin()].name;
     else if (p.selected.empty()) summary=p.destination>0?L"所选单曲和文件夹都会加入这张专辑。":
-        b.width()<280?L"单曲加入列表，文件夹新建专辑。":L"单曲直接加入列表，每个文件夹新建一张专辑。";
+        L"单曲加入"+defaultAlbumLabel()+(b.width()<280?L"，文件夹新建专辑。":L"，每个文件夹新建一张专辑。");
     else {
         int folders=0;
         for (auto i:p.selected) if (p.entries[i].folder) ++folders;
         auto songs=p.selected.size()-folders;
-        if (b.width()<250) summary=std::format(L"已选 {} 个文件、{} 个文件夹",songs,folders);
-        else if (auto list=lib_.find(p.destination))
-            summary=std::format(L"已选 {} 个文件、{} 个文件夹    加入「{}」",songs,folders,list->name);
-        else if (songs && folders)
-            summary=std::format(L"将添加 {} 首独立单曲，并按文件夹新建 {} 张专辑",songs,folders);
-        else if (folders) summary=std::format(L"将按文件夹新建 {} 张专辑",folders);
-        else summary=std::format(L"将添加 {} 首独立单曲",songs);
+        auto s=std::to_wstring(songs),f=std::to_wstring(folders);
+        auto list=lib_.find(p.destination);
+        if (b.width()<250 || list) {
+            summary=L"已选 "+s+L" 个文件、"+f+L" 个文件夹";
+            if (b.width()>=250 && list) summary+=L"    加入「"+list->name+L"」";
+        } else if (songs && folders)
+            summary=s+L" 首加入"+defaultAlbumLabel()+L"，按文件夹新建 "+f+L" 张专辑";
+        else if (folders) summary=L"将按文件夹新建 "+f+L" 张专辑";
+        else summary=L"将添加 "+s+L" 首单曲到"+defaultAlbumLabel();
     }
     g_.text(summary,{r.left+16,b.bottom+6,r.right-16,b.bottom+37},b.width()<250?12.f:13.f,t.secondary);
     if (!p.folder.empty() && !p.lyricsOnly) {

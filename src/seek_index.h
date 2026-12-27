@@ -9,6 +9,9 @@
 
 struct IMFSourceReader;
 
+// Upper bound (seconds) for starting a decoder before the final Ogg page.
+double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate);
+
 // Native ADTS and FLAC sources can report the requested timestamp even
 // when the first decoded frame is elsewhere. Keep compressed offsets only.
 class SeekIndex {

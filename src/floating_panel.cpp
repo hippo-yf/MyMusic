@@ -9,7 +9,7 @@ constexpr wchar_t panelClass[]=L"MyMusic.FloatingPanel";
 
 bool App::movablePanel() const {
     return panel_==Panel::colors || panel_==Panel::eq || panel_==Panel::rate ||
-           (panel_==Panel::spectrum && !mini_) || panel_>=Panel::confirm;
+           panel_==Panel::spectrum || panel_>=Panel::confirm;
 }
 
 bool App::panelTitle(Point p,Hit target) const {
@@ -58,6 +58,33 @@ void App::endPanelDrag() {
     refresh();
 }
 
+void App::openFloating() {
+    // Keep the previous location near the invoking control. Only the initial
+    // center comes from the player, never the size of the tool window.
+    POINT center{std::lround(ui_.panel.cx()*scale_),std::lround(ui_.panel.cy()*scale_)};
+    ClientToScreen(window_,&center);
+    if (mini_) {
+        RECT owner{};
+        MONITORINFO monitor{sizeof(monitor)};
+        if (GetWindowRect(window_,&owner) &&
+            GetMonitorInfoW(MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST),&monitor)) {
+            const auto& work=monitor.rcWork;
+            const auto above=owner.top-work.top,below=work.bottom-owner.bottom;
+            const auto gap=std::lround(8*scale_);
+            const auto height=std::lround((panel_==Panel::spectrum?Layout::spectrumPanelHeight:ui_.panel.height())*scale_);
+            center.x=(owner.left+owner.right)/2;
+            center.y=below>=height+gap || below>=above?owner.bottom+gap+height/2:owner.top-gap-height/2;
+            center.y=std::clamp(center.y,work.top,work.bottom-1);
+        }
+    }
+    if (!detachPanel(center) && mini_) {
+        // The full inline fallback needs the normal player area.
+        const auto requested=panel_;
+        toggleMini();
+        openPanel(requested);
+    }
+}
+
 bool App::detachPanel(POINT screen) {
     const auto instance=GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
@@ -79,19 +106,22 @@ bool App::detachPanel(POINT screen) {
             return false;
         }
     }
-    placePanel(&screen);
+    layout();
+    // layout() centers a new panel on the initial 1x1 window and fits it
+    // to the work area. Only a drag needs to preserve a specific grip.
+    if (floating_.dragSource) placePanel(&screen);
     // A new layered window has no backing image. Invalidating the hidden
     // HWND and calling UpdateWindow can leave it fully transparent until
     // the next input event. Publish the first frame before removing the inline one.
     if (!drawFloatingPanel()) {
         closeFloating();
+        layout();
         return false;
     }
     if (IsWindowVisible(window_)) {
         ShowWindow(host,SW_SHOWNOACTIVATE);
         if (edit_) positionEditor();
     }
-    positionSearch();
     InvalidateRect(window_,nullptr,FALSE);
     return true;
 }
@@ -169,7 +199,6 @@ void App::closeFloating() {
     // If rendering failed, keep the current panel and its editor usable inline.
     if (edit_ && GetParent(edit_)!=window_) SetParent(edit_,window_);
     DestroyWindow(floating_.window);
-    if (edit_ && IsWindow(edit_)) positionEditor();
 }
 
 LRESULT CALLBACK App::floatingProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
@@ -179,7 +208,7 @@ LRESULT CALLBACK App::floatingProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     auto* app=reinterpret_cast<App*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
     if (app && app->floating_.editWindow==hwnd) {
-        if (msg==WM_CTLCOLOREDIT || msg==editEnter || msg==editEsc || msg==WM_CLOSE)
+        if (msg==WM_COMMAND || msg==WM_CTLCOLOREDIT || msg==editEnter || msg==editEsc || msg==WM_CLOSE)
             return SendMessageW(app->floating_.window,msg,wp,lp);
         if (msg==WM_NCDESTROY) app->floating_.editWindow=nullptr;
         return DefWindowProcW(hwnd,msg,wp,lp);
@@ -193,7 +222,9 @@ LRESULT CALLBACK App::floatingProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         const bool drawn=app->drawFloatingPanel();
         EndPaint(hwnd,&ps);
         if (!drawn) {
+            if (app->mini_) app->toggleMini();
             app->closeFloating();
+            app->layout();
             app->refresh();
         }
         return 0;
@@ -218,7 +249,7 @@ LRESULT CALLBACK App::floatingProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_MOUSEMOVE: case WM_MOUSELEAVE: case WM_MOUSEWHEEL:
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
     case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_SETCURSOR:
-    case WM_CTLCOLOREDIT: case WM_KEYDOWN: case WM_APPCOMMAND:
+    case WM_COMMAND: case WM_CTLCOLOREDIT: case WM_KEYDOWN: case WM_APPCOMMAND:
     case editEnter: case editEsc:
         return app->handle(msg,wp,lp,hwnd);
     }

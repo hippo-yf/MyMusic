@@ -155,15 +155,15 @@ void run(const fs::path& dir) {
     check(load(file,manual,stop.get_token()).lines.empty(),"cancelled");
     Library lib,restored;
     auto playlist=dir/L"lyrics.playlist";
-    lib.singles.items.push_back({file,L"test"});
-    lib.singles.items.push_back({wav,L"riff"});
-    lib.singles.items[1].lyricSettings=std::make_shared<LyricSettings>(manual,-600);
+    lib.defaultAlbum().items.push_back({file,L"test"});
+    lib.defaultAlbum().items.push_back({wav,L"riff"});
+    lib.defaultAlbum().items[1].lyricSettings=std::make_shared<LyricSettings>(manual,-600);
     lib.create(L"group").items.push_back({flac,L"vorbis"});
-    lib.groups[0].items[0].lyricSettings=std::make_shared<LyricSettings>(fs::path{},300);
+    lib.groups[1].items[0].lyricSettings=std::make_shared<LyricSettings>(fs::path{},300);
     check(lib.save(playlist) && restored.load(playlist),"playlist with sparse settings");
-    auto& prefs=restored.singles.items.at(1).lyricSettings;
-    check(!restored.singles.items.at(0).lyricSettings && prefs && prefs->delay==-600 &&
-          prefs->file==manual && restored.groups.at(0).items.at(0).lyricSettings->delay==300,"settings round trip");
+    auto& prefs=restored.defaultAlbum().items.at(1).lyricSettings;
+    check(!restored.defaultAlbum().items.at(0).lyricSettings && prefs && prefs->delay==-600 &&
+          prefs->file==manual && restored.groups.at(1).items.at(0).lyricSettings->delay==300,"settings round trip");
 }
 }
 int main() {

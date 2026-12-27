@@ -84,7 +84,7 @@ void wave(const fs::path& path) {
     file<<"data";write(frames*4,4);
     for (unsigned i=0;i<frames;++i) {
         const double t=static_cast<double>(i)/rate;
-        const double hz=t<.8?120:t<1.6?6800:t<2.5?0:920;
+        const double hz=t<.8?120:t<1.6?6800:t<2.5?0:t<3.965?920:6800;
         const int sample=std::lround(14000*std::sin(2*std::numbers::pi*hz*t));
         write(sample,2);write(-sample,2);
     }
@@ -146,6 +146,16 @@ void playback(HWND hwnd,const fs::path& file) {
     wait([](auto s){return s.lastBlock && s.seconds>3.46;},"hidden seek to tail");
     p.enableSpectrum(true);
     wait([&](auto s){return s.seconds<4 && dominant(p.spectrumAtPlayback(8))==3;},"reopen after last decode");
+    winrt::check_hresult(p.play(false));
+    auto curve=presets[3].gains;
+    curve.mode=EqMode::minimumPhaseFir;
+    winrt::check_hresult(p.setBands(curve));
+    winrt::check_hresult(p.setRate(minRate));
+    winrt::check_hresult(p.seek(3.9));
+    wait([](auto s){return s.lastBlock && s.queuedBytes;},"prefetch a final 100 ms block");
+    winrt::check_hresult(p.play(true));
+    wait([&](auto s){return s.seconds<4 && dominant(p.spectrumAtPlayback(8))==6;},
+         "last treble window remains available with FIR, slow playback and aligned EOF");
     p.close();
 }
 
@@ -196,18 +206,19 @@ void settings(const fs::path& file) {
     std::ofstream(file,std::ios::binary).close();
     require(saved.load(file) && saved.theme==Session::defaultTheme && saved.session.darkTheme==saved.theme,
             "empty portable playlist uses the default dark theme");
-    require(saved.session.spectrumBands==16 && saved.session.spectrumStyle==spectrum::Style::mirror &&
+    require(saved.session.spectrumBands==16 && saved.session.spectrumStyle==spectrum::Style::mirror && !saved.session.flatSpectrum &&
             saved.session.showSpectrum && saved.session.spectrumHeight==50 &&
             saved.session.miniSpectrumHeight==24,"default spectrum");
     saved.session.spectrumBands=23;
     saved.session.spectrumStyle=spectrum::Style::fall;
+    saved.session.flatSpectrum=true;
     saved.session.spectrumHeight=72;
     saved.session.miniSpectrumHeight=19;
     saved.session.showSpectrum=false;
     require(saved.save(file),"save settings");
     Library restored;
     restored.load(file);
-    require(restored.session.spectrumBands==23 && restored.session.spectrumStyle==spectrum::Style::fall &&
+    require(restored.session.spectrumBands==23 && restored.session.spectrumStyle==spectrum::Style::fall && restored.session.flatSpectrum &&
             !restored.session.showSpectrum && restored.session.spectrumHeight==72 &&
             restored.session.miniSpectrumHeight==19,"restore spectrum");
     using enum spectrum::Style;
@@ -221,7 +232,7 @@ void settings(const fs::path& file) {
         std::ofstream(file)<<"MyMusic3 -1 -1 0 1.25 0.25 4 1\n"
                           <<"W 1 2 840 580 96 0 0 0 0 0 0.45 0 0 0 0.65 \"\" 1 4"<<extra<<'\n';
         require(restored.load(file) && restored.theme==4 && restored.session.darkTheme==4 &&
-                restored.session.spectrumBands==bands && restored.session.spectrumStyle==style &&
+                restored.session.spectrumBands==bands && restored.session.spectrumStyle==style && !restored.session.flatSpectrum &&
                 restored.session.lightTheme==1 && restored.session.showSpectrum==(extra!=" 8 0") &&
                 restored.session.spectrumHeight==spectrum::mainHeight.initial &&
                 restored.session.miniSpectrumHeight==spectrum::miniHeight.initial,"legacy or invalid settings");

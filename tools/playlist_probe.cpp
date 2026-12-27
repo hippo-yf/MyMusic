@@ -36,7 +36,7 @@ static void populate(Library& lib,int count) {
         char key[65]{};
         for (int j=0;j<8;++j)
             std::snprintf(key+8*j,9,"%08x",((i/250+1)*8277891u)^(0x471ed789u*(j+1)));
-        t.coverKey=key;
+        t.setCoverKey(key,i%250?&group.items[group.items.size()-2]:nullptr);
         if (i%4==0) t.level={.025+(i*391u%17000)*1e-5,.86,true};
     }
     lib.activeId=lib.groups.back().id;
@@ -54,6 +54,7 @@ int main(int argc,char** argv) {
     populate(lib,count);
     std::vector<double> write,read;
     for (int i=0;i<runs;++i) {
+        lib.session.position=18.225+i; // Always measure a real write, even on a warm cache.
         auto start=Clock::now();
         if (!lib.save(file)) return 4;
         write.push_back(elapsed(start));
@@ -66,7 +67,7 @@ int main(int argc,char** argv) {
         for (size_t j=0;j<lib.groups.size();++j) {
             const auto& a=lib.groups[j];
             const auto& b=copy.groups[j];
-            if (a.size()!=b.size() || a.items.back().coverKey!=b.items.back().coverKey ||
+            if (a.size()!=b.size() || a.items.back().coverKey()!=b.items.back().coverKey() ||
                 a.items.back().path!=b.items.back().path) return 6;
         }
     }

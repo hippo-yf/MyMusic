@@ -64,7 +64,8 @@ void App::updateSearch() {
 void App::positionSearch() {
     if (!searchEdit_) return;
     const auto field=ui_[Control::searchBox];
-    if (field.width()<=0 || drag_.active() || (panel_!=Panel::none && !floating_.window)) {
+    if (field.width()<=0 || drag_.active() || panel_==Panel::confirm || panel_==Panel::edit ||
+        (panel_!=Panel::none && !floating_.window)) {
         if (GetFocus()==searchEdit_) SetFocus(window_);
         ShowWindow(searchEdit_,SW_HIDE);
         return;

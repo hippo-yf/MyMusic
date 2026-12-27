@@ -9,8 +9,20 @@ float Layout::clampSplit(float width,float x) {
     return x>=maximum-.5f?maximum:std::clamp(std::round(x),minimum,maximum);
 }
 
+Rect Layout::scrollArea() const {
+    auto area=list;
+    if (hasFrozenAlbum()) area.top+=rowHeight;
+    return area;
+}
+
+int Layout::rowAt(float y,float offset) const {
+    if (hasFrozenAlbum() && y<list.top+rowHeight) return 0;
+    return static_cast<int>((y-list.top+offset)/rowHeight);
+}
+
 Rect Layout::row(int index, float offset) const {
-    float y = list.top + index * rowHeight - offset;
+    if (!index && hasFrozenAlbum()) offset=0;
+    const float y = list.top + index * rowHeight - offset;
     return {list.left, y, list.right, y + rowHeight - 2};
 }
 
@@ -21,6 +33,13 @@ Rect Layout::groupButton(Control control,int index,float offset) const {
                    control==Control::groupAdd?2:3;
     if (stackedRows()) return box(r.right-22-slot*36,r.top+rowHeight*.75f,36,rowHeight*.5f);
     return box(r.right-24-slot*step,r.cy(),step,38);
+}
+
+Rect Layout::frequencyBox(int index) const {
+    const auto b=sliders[index];
+    // In narrow layouts alternate rows so adjacent labels remain clickable.
+    if (b.width()<32) return box(b.cx(),b.bottom+13+15*(index%2),2*b.width(),15);
+    return box(b.cx(),b.bottom+20,b.width(),24);
 }
 
 Rect Layout::spectrumPlot(int bands,bool compact) const {
@@ -37,7 +56,8 @@ Rect Layout::spectrumPlot(int bands,bool compact) const {
 }
 
 void Layout::arrange(float w, float h, int count, bool compact, Panel open, const Session& session,
-                     int eqBands,int presetCount,int lyricRows,bool searching) {
+                     int eqBands,int presetCount,int lyricRows,bool searching,const Playlist* playingAlbum,bool curveMode,
+                     bool detached) {
     using enum Control;
     width = w;
     height = h;
@@ -58,17 +78,18 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         b[matchVolume]=box(panel.left+34,cy,66,compact?76.f:84.f);
     };
     auto spectrumPopup=[&](float cx,float cy,float width,float height) {
+        const bool miniPanel=compact && !detached;
         panel=box(cx,cy,width,height);
-        panelClose=box(panel.right-(compact?18.f:23.f),panel.top+(compact?21.f:19.f),28,28);
-        const int columns=compact?6:3;
-        const float margin=compact?8.f:13.f;
-        const float card=(width-2*margin-(compact?28.f:0.f))/columns;
+        panelClose=box(panel.right-(miniPanel?18.f:23.f),panel.top+(miniPanel?21.f:19.f),28,28);
+        const int columns=miniPanel?6:3;
+        const float margin=miniPanel?8.f:13.f;
+        const float card=(width-2*margin-(miniPanel?28.f:0.f))/columns;
         for (int i=0;i<static_cast<int>(spectrumStyles.size());++i) {
             auto x=panel.left+margin+(i%columns+.5f)*card;
-            auto y=panel.top+(compact?28.f:58.f)+(i/columns)*46;
-            spectrumStyles[i]=box(x,y,card-(compact?4.f:6.f),compact?40.f:42.f);
+            auto y=panel.top+(miniPanel?28.f:58.f)+(i/columns)*46;
+            spectrumStyles[i]=box(x,y,card-(miniPanel?4.f:6.f),miniPanel?40.f:42.f);
         }
-        if (compact) {
+        if (miniPanel) {
             const float step=(width-16)/3;
             auto slider=[&](int i) {
                 const float x=panel.left+8+i*step;
@@ -82,10 +103,18 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
             spectrumHeightBar={panel.left+56,panel.top+157,panel.right-48,panel.top+175};
             spectrumWidthBar={panel.left+56,panel.top+183,panel.right-48,panel.top+201};
         }
-        float step=(width-2*margin)/static_cast<float>(spectrumChoices.size());
+        // The mini panel shares its bottom row with the band presets.
+        const float shapeWidth=miniPanel?98.f:std::min(120.f,width-(width<230?106.f:142.f));
+        const float shapeRight=miniPanel?panel.right-margin-3:panelClose.left-8;
+        const float shapeY=miniPanel?panel.bottom-21:panel.top+20;
+        for (int i=0;i<2;++i)
+            spectrumShapes[i]=box(shapeRight-shapeWidth*(.75f-.5f*i),shapeY,shapeWidth/2,miniPanel?25.f:22.f);
+        const float step=(width-2*margin-(miniPanel?shapeWidth+8:0))/spectrumChoices.size();
         for (int i=0;i<static_cast<int>(spectrumChoices.size());++i)
-            spectrumChoices[i]=box(panel.left+margin+(i+.5f)*step,panel.bottom-(compact?21.f:23.f),step-6,compact?25.f:27.f);
+            spectrumChoices[i]=box(panel.left+margin+(i+.5f)*step,panel.bottom-(miniPanel?21.f:23.f),step-6,miniPanel?25.f:27.f);
     };
+    if (open==Panel::spectrum && detached)
+        spectrumPopup(spectrumPanelWidth/2,spectrumPanelHeight/2,spectrumPanelWidth,spectrumPanelHeight);
     if (compact) {
         split = w;
         const bool hasLine=lyricRows==3;
@@ -114,8 +143,10 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
             const float bottom=hasLine?std::min(buttons+half,b[lyric].top-1):buttons+half;
             b[visualizer]={b[next].right+4,top,b[sound].left-4,bottom};
         }
-        if (open==Panel::spectrum) spectrumPopup(w/2,h/2,w-16,116);
+        if (open==Panel::spectrum && !detached) spectrumPopup(w/2,h/2,w-16,116);
         if (open==Panel::volume) volumePopup(w-77,h/2,h-16);
+        if (open==Panel::eq || open==Panel::rate || open==Panel::colors)
+            arrangeTools(open,eqBands,presetCount,curveMode,true);
         b[seek] = {b[equalizer].right+12,bar-12,w-116,bar+12};
         return;
     }
@@ -246,19 +277,32 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
             }
             b[searchClear]=box(b[searchBox].right-17,b[searchBox].cy(),30,30);
         }
-        if (count*rowHeight>list.height()) b[scrollbar]={w-(tightList?12:15),list.top,w-3,list.bottom};
+        if (playingAlbum) {
+            // The numerator is a text link within the normal album count.
+            const auto r=this->row(0,0);
+            const auto playButton=groupButton(groupPlay,0,0);
+            const float right=stackedRows()?r.right-10:playButton.left-6;
+            const float y=stackedRows()?r.top+rowHeight/4:r.cy();
+            const float font=countSize(playingAlbum->size());
+            const float digit=font*.6f;
+            const float suffix=font*.45f+digit*std::to_wstring(playingAlbum->size()).size();
+            const float number=2+digit*std::to_wstring(playingAlbum->current+1).size();
+            b[locateTrack]={right-suffix-number,y-11,right-suffix,y+11};
+        }
+        if (count*rowHeight>list.height()) b[scrollbar]={w-(tightList?12:15),scrollArea().top,w-3,list.bottom};
     }
     if (open==Panel::none || open>=Panel::commands) return;
     if (open==Panel::spectrum) {
+        if (detached) return;
+        constexpr float popupWidth=spectrumPanelWidth,popupHeight=spectrumPanelHeight;
         // Leave the entire graph visible and the slider stationary even
         // while the height changes. Short windows have room to the right.
         const float bottom=baseline+lyricShift-(range.high+referenceHeight)*.5f-20;
-        constexpr float popupHeight=244;
         if (solo || bottom>=popupHeight+53)
-            spectrumPopup(x,std::max(8.f,bottom-popupHeight)+popupHeight/2,std::min(318.f,split-24),popupHeight);
+            spectrumPopup(x,std::max(8.f,bottom-popupHeight)+popupHeight/2,std::min(popupWidth,split-24),popupHeight);
         else {
-            const float popupWidth=std::min(318.f,w-split-16);
-            spectrumPopup(split+popupWidth/2+8,h/2,popupWidth,popupHeight);
+            const float room=std::min(popupWidth,w-split-16);
+            spectrumPopup(split+room/2+8,h/2,room,popupHeight);
         }
         return;
     }
@@ -267,46 +311,97 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         volumePopup(cx,cy,190);
         return;
     }
-    const float available=w-(w<400?16:44);
-    const bool twoColumns=available<400;
-    const float ph=std::min(h-16,open==Panel::eq?450.f:open==Panel::rate?262.f:twoColumns?356.f:292.f);
-    float py=open==Panel::rate?std::max(8.f,b[speed].top-ph-10):54;
-    panel=box(x,py+ph/2,std::min(split-26,370.f),ph);
-    if (open==Panel::eq || open==Panel::colors) {
-        eqBands=std::clamp(eqBands,Bands::minimum,Bands::maximum);
-        const float desired=open==Panel::eq?236.f+38.f*eqBands:twoColumns?288.f:500.f;
-        panel=box(w/2,h/2,std::min(available,desired),ph);
-        py=panel.top;
-    }
+    arrangeTools(open,eqBands,presetCount,curveMode,detached);
+}
+
+void Layout::arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,bool detached) {
+    const float available=width-(width<400?16:44);
+    const bool twoColumns=!detached && available<400;
+    eqBands=std::clamp(eqBands,Bands::minimum,Bands::maximum);
+    const float desiredWidth=open==Panel::rate?370.f:open==Panel::eq?(curveMode?704.f:236.f+38.f*eqBands):
+                             twoColumns?288.f:500.f;
+    const float desiredHeight=open==Panel::eq?486.f:open==Panel::rate?262.f:twoColumns?356.f:292.f;
+    const float ph=detached?desiredHeight:std::min(height-16,desiredHeight);
+    // Detached controls use panel-local coordinates. Only placePanel() fits
+    // their native window to its monitor, independently of the player.
+    if (detached) panel={0,0,desiredWidth,ph};
+    else if (open==Panel::rate)
+        panel=box(split/2,std::max(8.f,(*this)[Control::speed].top-ph-10)+ph/2,std::min(split-26,desiredWidth),ph);
+    else panel=box(width/2,height/2,std::min(available,desiredWidth),ph);
+    const float py=panel.top;
     panelClose=box(panel.right-26,py+26,32,32);
     const float column = (panel.width()-32)/3;
     auto card = [&](int i, float y) {
         return box(panel.left+16+column*(.5f+i%3),y+39.f*(i/3),column-7,32);
     };
     if (open == Panel::rate) {
-        rateBar = box(x,py+81,panel.width()-52,28);
+        rateBar = box(panel.cx(),py+81,panel.width()-52,28);
         for (int i=0;i<static_cast<int>(speeds.size());++i) speeds[i] = card(i,py+148);
     } else if (open == Panel::eq) {
         // Keep the entire selector stationary as the panel changes width.
-        const float shrink=450-ph;
+        const float shrink=std::max(0.f,450-ph);
+        const float compact=std::min(1.f,(486-ph)/36);
         const bool slim=panel.width()<280;
+        const float tab=slim?36.f:panel.width()<360?44.f:54.f;
+        for (int i=0;i<2;++i) eqModes[i]=box(panel.right-54-tab*(1.5f-i),py+27,tab,28);
+        const bool extraRow=!curveMode && eqModes[0].left-panel.left<194;
         const float selectorStep=std::min(28.f,(panel.width()-(slim?20:64))/eqCounts.size());
+        const float countY=py+(extraRow?78.f:68-shrink*.1f);
         for (int i=0;i<static_cast<int>(eqCounts.size());++i)
-            eqCounts[i]=box(panel.cx()+(slim?0:18)+selectorStep*(i-4.5f),py+68-shrink*.1f,selectorStep,30);
+            eqCounts[i]=box(panel.cx()+(slim?0:18)+selectorStep*(i-4.5f),countY,selectorStep,extraRow?22.f:30.f);
         const bool wrap=panel.width()<450;
         sliders.resize(eqBands);
         const float step=std::min(77.f,(panel.width()-(slim?20:68))/eqBands);
-        const float top=py+119-shrink*.15f;
+        const float top=py+119-shrink*.15f+(extraRow?8.f:0.f);
         const float bottom=py+(wrap?219:254)-shrink*.8f;
         for (int i=0;i<eqBands;++i)
             sliders[i]=box(panel.cx()+(slim?0:8)+step*(i+.5f-eqBands*.5f),(top+bottom)/2,
                            step-(step<34?1:5),bottom-top);
         const int columns=wrap?4:static_cast<int>(eqChoices.size());
         const float pw=(panel.width()-34)/columns;
-        for (int i=0;i<static_cast<int>(eqChoices.size());++i)
-            eqChoices[i]=box(panel.left+17+pw*(i%columns+.5f),py+311-shrink*.8f-(wrap && i<4?36:0),pw-6,31);
+        const float row=py+295.5f-shrink*.8f-(wrap?36:0);
+        const float filterWidth=std::min(304.f,panel.width()-(slim?20:96));
+        const float filterX=panel.cx()+(slim?0:28)-filterWidth/2;
+        const float filterY=row+14-4*compact;
+        constexpr float cuts[]{0,.3f,.69f,1};
+        for (int i=0;i<3;++i)
+            eqFilterTabs[i]=box(filterX+filterWidth*(cuts[i]+cuts[i+1])/2,filterY,
+                                filterWidth*(cuts[i+1]-cuts[i]),28-8*compact);
+        const float presetHeight=31-9*compact;
+        for (int i=0;i<static_cast<int>(eqChoices.size());++i) {
+            const float y=row+36-12*compact+presetHeight/2+(i/columns)*(36-10*compact);
+            eqChoices[i]=box(panel.left+17+pw*(i%columns+.5f),y,pw-6,presetHeight);
+        }
+        const bool wide=wideCurve();
+        const float side=124.f;
+        const float base=row-11;
+        if (wide) {
+            const float cx=panel.right-20-side/2;
+            eqPlot={panel.left+43,py+62,panel.right-side-(panel.width()>=540?94.f:64.f),base-24};
+            eqBack=box(cx-side/2+14,py+69,28,28);
+            eqForward=box(cx+side/2-14,py+69,28,28);
+        } else {
+            eqPlot={panel.left+(slim?28.f:38.f),py+94,panel.right-(slim?35.f:42.f),base-17};
+            eqBack=box(panel.left+17,py+59,22,24);
+            eqForward=box(panel.right-17,py+59,22,24);
+        }
+        Rect selector;
+        if (curveMode) {
+            const float span=wide?side:slim?80.f:108.f;
+            const float right=wide?eqForward.right:panel.right-8;
+            selector=box(right-span/2,wide?base-18:py+82,span,wide?28.f:20.f);
+        } else if (extraRow) {
+            selector=box(panel.cx()+28,py+54,120,20);
+        } else {
+            const float right=eqModes[0].left-12;
+            const float span=std::min(side,right-panel.left-86);
+            selector=box(right-span/2,py+27,span,28);
+        }
+        const float divider=selector.left+selector.width()*.39f;
+        eqInterpolationTabs[0]={selector.left,selector.top,divider,selector.bottom};
+        eqInterpolationTabs[1]={divider,selector.top,selector.right,selector.bottom};
         const float margin=slim?10.f:20.f;
-        const float right=panel.right-margin, actionY=panel.bottom-84+shrink*.1f;
+        const float right=panel.right-margin, actionY=panel.bottom-84+shrink*.1f+5*compact;
         if (slim) {
             eqSaveBtn=box(right-21,actionY,42,32);
             eqSaveAsBtn=box(right-72,actionY,52,32);
@@ -353,7 +448,9 @@ void App::layout() {
     if (r.right <= 0 || r.bottom <= 0) return;
     const int previousSize=ui_.eqPageSize;
     ui_.arrange(r.right/scale_, r.bottom/scale_, static_cast<int>(rows_.size()), mini_, panel_,lib_.session,
-                lib_.gains.size(),static_cast<int>(lib_.userPresets.size()),lyricRows(),searchEdit_!=nullptr);
+                lib_.gains.size(),static_cast<int>(lib_.userPresets.size()),lyricRows(),searchEdit_!=nullptr,
+                frozenAlbum(),eqCurveMode_,floating_.window!=nullptr);
+    if (editingFrequency() && !floating_.window) positionEditor();
     if (panel_==Panel::eq && previousSize!=ui_.eqPageSize) {
         const int first=lib_.currentPreset()?lib_.selectedPreset:eqPage_*previousSize;
         eqPage_=std::min(first/ui_.eqPageSize,lastEqPage());
@@ -362,7 +459,7 @@ void App::layout() {
     if (floating_.window && !floating_.dragSource) placePanel();
     if (ui_.hasList()) scroll_ = std::clamp(scroll_, 0.f, maxScroll());
     positionSearch();
-    if (!lib_.session.showSpectrum && playback_.playing) syncSpectrumTimer(IsIconic(window_)!=FALSE);
+    if (!lib_.session.showSpectrum && playback_.playing) syncPlaybackTimers(IsIconic(window_)!=FALSE);
 }
 
 void App::rebuild(bool watch) {
@@ -374,9 +471,31 @@ void App::rebuild(bool watch) {
     refresh();
 }
 
+const Playlist* App::frozenAlbum() {
+    // While reordering albums show the actual saved order, including the
+    // playing album's real insertion slot.
+    if ((drag_.active() && drag_.source.track<0) || rows_.empty() || rows_.front()!=Row{lib_.activeId})
+        return nullptr;
+    const auto album=lib_.active();
+    return album && album->valid(album->current)?album:nullptr;
+}
+
 void App::updateRows() {
     searchDirty_=false;
     rows_=lib_.rows(false,&filter_);
+    if (lib_.current()) {
+        // Move the album and its visible children together in the view only.
+        // Filtering can omit all children, but the header is still reachable.
+        const Row header{lib_.activeId};
+        auto first=std::find(rows_.begin(),rows_.end(),header);
+        if (first==rows_.end()) rows_.insert(rows_.begin(),header);
+        else if (first!=rows_.begin()) {
+            auto end=std::find_if(first,rows_.end(),[&](Row r){return r.group!=header.group;});
+            std::rotate(rows_.begin(),first,end);
+        }
+    }
+    if (!filter_.active() && lib_.defaultId && lib_.targetId==lib_.defaultId && rowIndex({lib_.defaultId})<0)
+        lib_.targetId=rows_.empty()?0:rows_.front().group;
     // A background directory refresh should not interrupt a slider drag.
     if (focus_.control>=Control::row && focus_.control<=Control::groupAdd) focus_={};
     if (pressed_.control>=Control::row && pressed_.control<=Control::groupAdd) pressed_={};
@@ -405,14 +524,28 @@ void App::scrollTo(float offset) {
     offset=std::clamp(offset,0.f,maxScroll());
     if (scroll_==offset) return;
     scroll_=offset;
-    if (!lib_.session.showSpectrum && playback_.playing) syncSpectrumTimer(IsIconic(window_)!=FALSE);
+    if (!lib_.session.showSpectrum && playback_.playing) syncPlaybackTimers(IsIconic(window_)!=FALSE);
     hover_ = cursorHit();
     refreshList();
 }
 
 void App::reveal(int index) {
     if (!ui_.hasList() || index < 0 || index >= static_cast<int>(rows_.size())) return;
-    float y = index*ui_.rowHeight;
+    if (!index && ui_.hasFrozenAlbum()) return;
+    const auto area=ui_.scrollArea();
+    float y = ui_.row(index,0).top-area.top;
     if (y < scroll_) scrollTo(y);
-    else if (y+ui_.rowHeight > scroll_+ui_.list.height()) scrollTo(y+ui_.rowHeight-ui_.list.height());
+    else if (y+ui_.rowHeight > scroll_+area.height()) scrollTo(y+ui_.rowHeight-area.height());
+}
+
+void App::locateCurrentTrack() {
+    auto album=lib_.active();
+    if (!album || !album->valid(album->current)) return;
+    lib_.targetId=album->id;
+    const bool expand=!album->expanded;
+    album->expanded=true;
+    if (filter_.active()) closeSearch();
+    else if (expand) updateRows();
+    const int index=rowIndex({album->id,album->current});
+    if (index>=0) scrollTo(ui_.row(index,0).cy()-ui_.scrollArea().cy());
 }

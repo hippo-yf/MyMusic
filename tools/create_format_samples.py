@@ -1,7 +1,7 @@
 """Generate and independently decode MyMusic's twelve stereo test files.
 
 Run with Python 3 and an FFmpeg executable supporting libvorbis and libopus.
-Only creates files that do not yet exist. The player never loads FFmpeg.
+Only creates files that do not yet exist. The player does not bundle FFmpeg.
 """
 from array import array
 from math import pi, sin, cos, exp, sqrt

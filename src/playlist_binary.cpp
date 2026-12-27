@@ -3,6 +3,7 @@
 #include "cover_cache.h"
 #include <windows.h>
 #include <compressapi.h>
+#include <bcrypt.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -36,18 +37,30 @@ void check(bool ok) { if (!ok) throw Invalid{}; }
 // CRC covers the block lengths as well as the stored bytes. Validate before
 // asking Windows to decompress. A block that does not shrink is stored raw.
 uint32_t crc32(const void* data,size_t length,uint32_t crc=0) {
-    static constexpr auto table=[] {
-        std::array<uint32_t,256> values{};
-        for (uint32_t i=0;i<values.size();++i) {
+    // Slicing by four preserves the original CRC on disk and permits
+    // independent table lookups for four consecutive bytes.
+    static const auto table=[] {
+        std::array<std::array<uint32_t,256>,4> values{};
+        for (uint32_t i=0;i<256;++i) {
             uint32_t x=i;
-            for (int j=0;j<8;++j) x=(x>>1)^((x&1)?0xedb88320u:0u);
-            values[i]=x;
+            for (auto& slice:values) {
+                for (int j=0;j<8;++j) x=(x>>1)^((x&1)?0xedb88320u:0u);
+                slice[i]=x;
+            }
         }
         return values;
     }();
     auto p=static_cast<const uint8_t*>(data);
     crc=~crc;
-    while (length--) crc=(crc>>8)^table[(crc^*p++)&255];
+    while (length>=4) {
+        uint32_t word;
+        std::memcpy(&word,p,sizeof(word));
+        word^=crc;
+        crc=table[3][word&255]^table[2][(word>>8)&255]^table[1][(word>>16)&255]^table[0][word>>24];
+        p+=4;
+        length-=4;
+    }
+    while (length--) crc=(crc>>8)^table[0][(crc^*p++)&255];
     return ~crc;
 }
 
@@ -56,19 +69,56 @@ struct Block {
     uint32_t lengths[2]{},checksum{};
     uint32_t crc() const { return crc32(packed.get(),lengths[1],crc32(lengths,sizeof(lengths))); }
     size_t pos{};
+    bool recording=true;
+    bool fingerprint(size_t n,Fingerprints::value_type& hash) const {
+        return BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,raw.get(),static_cast<ULONG>(n),
+                          hash.data(),static_cast<ULONG>(hash.size()))>=0;
+    }
+    void remember(Fingerprints& blocks,size_t n) {
+        // Keep the optimization bounded even for an unusually large file.
+        // Invalidate the whole cache rather than accepting a partial match.
+        if (!recording) return;
+        if (blocks.size()>=4096 || !fingerprint(n,blocks.emplace_back())) {
+            blocks.clear();
+            recording=false;
+        }
+    }
 };
 
 class Output : private Block {
-    std::ostream& file;
+    std::ostream* file{};
+    covers::Writer* artwork{};
     COMPRESSOR_HANDLE codec{};
+    Fingerprints* saved{};
+    const Fingerprints* compare{};
+    size_t checked{};
 public:
-    explicit Output(std::ostream& out):file(out) {
+    Output(std::ostream& out,covers::Writer& writer,Fingerprints& blocks):file(&out),artwork(&writer),saved(&blocks) {
         check(CreateCompressor(algorithm,nullptr,&codec)!=FALSE);
-        file.write(magic.data(),magic.size());
+        file->write(magic.data(),magic.size());
     }
-    ~Output() { CloseCompressor(codec); }
+    explicit Output(const Fingerprints& blocks):compare(&blocks) {}
+    ~Output() { if (codec) CloseCompressor(codec); }
+    bool complete() const {return compare?checked==compare->size():file->good();}
+    std::string_view cover(Track& t) {
+        if (compare) {
+            check(!t.storedCover.length);
+            return t.coverKey();
+        }
+        const auto key=artwork->keyFor(*file,t);
+        check(file->good());
+        return key;
+    }
     void flush() {
         if (!pos) return;
+        if (compare) {
+            Fingerprints::value_type hash;
+            check(checked<compare->size() && fingerprint(pos,hash) && hash==(*compare)[checked]);
+            ++checked;
+            pos=0;
+            return;
+        }
+        remember(*saved,pos);
         SIZE_T size{};
         if (!Compress(codec,raw.get(),pos,packed.get(),blockSize,&size)) {
             check(GetLastError()==ERROR_INSUFFICIENT_BUFFER);
@@ -81,10 +131,10 @@ public:
         lengths[0]=static_cast<uint32_t>(pos);
         lengths[1]=static_cast<uint32_t>(size);
         checksum=crc();
-        file.write(reinterpret_cast<const char*>(lengths),sizeof(lengths));
-        file.write(reinterpret_cast<const char*>(&checksum),sizeof(checksum));
-        file.write(reinterpret_cast<const char*>(packed.get()),size);
-        check(file.good());
+        file->write(reinterpret_cast<const char*>(lengths),sizeof(lengths));
+        file->write(reinterpret_cast<const char*>(&checksum),sizeof(checksum));
+        file->write(reinterpret_cast<const char*>(packed.get()),size);
+        check(file->good());
         pos=0;
     }
     void bytes(const void* src,size_t n) {
@@ -119,6 +169,7 @@ public:
 class Input : private Block {
     std::istream& file;
     DECOMPRESSOR_HANDLE codec{};
+    Fingerprints& blocks;
     void next() {
         file.read(reinterpret_cast<char*>(lengths),sizeof(lengths));
         file.read(reinterpret_cast<char*>(&checksum),sizeof(checksum));
@@ -130,10 +181,11 @@ class Input : private Block {
             SIZE_T n{};
             check(Decompress(codec,packed.get(),lengths[1],raw.get(),lengths[0],&n) && n==lengths[0]);
         }
+        remember(blocks,lengths[0]);
         pos=0;
     }
 public:
-    explicit Input(std::istream& in):file(in) {
+    Input(std::istream& in,Fingerprints& cache):file(in),blocks(cache) {
         check(CreateDecompressor(algorithm,nullptr,&codec)!=FALSE);
     }
     ~Input() { CloseDecompressor(codec); }
@@ -183,20 +235,37 @@ public:
     }
 };
 
+// The low nibble holds the band count (3..12). Older headers have both
+// filter bits clear, selecting the default fitted IIR without a migration.
+constexpr uint8_t customCenters=0x80,cubicSpline=0x40,minimumPhase=0x10,cascade=0x20;
 void writeCurve(Output& out,const Bands& curve) {
-    out.value(static_cast<uint8_t>(curve.size()));
+    const int filter=curve.mode==EqMode::minimumPhaseFir?minimumPhase:curve.mode==EqMode::cascade?cascade:0;
+    out.value(static_cast<uint8_t>(curve.size() | filter | (curve.customFrequencies()?customCenters:0) |
+                                   (curve.cubicSpline?cubicSpline:0)));
     for (int db:curve) {
         check(db>=-12 && db<=12);
         out.value(static_cast<int8_t>(db));
     }
+    if (curve.customFrequencies())
+        for (int i=0;i<curve.size();++i) out.value(static_cast<uint16_t>(curve.frequency(i)));
 }
 Bands readCurve(Input& in) {
-    const int n=in.value<uint8_t>();
+    const auto header=in.value<uint8_t>();
+    const int n=header & 0x0f;
+    check(!(header&minimumPhase) || !(header&cascade));
     check(n>=Bands::minimum && n<=Bands::maximum);
     auto curve=Bands::flat(n);
+    curve.cubicSpline=(header&cubicSpline)!=0;
+    if (header&minimumPhase) curve.mode=EqMode::minimumPhaseFir;
+    if (header&cascade) curve.mode=EqMode::cascade;
     for (int& db:curve) {
         db=in.value<int8_t>();
         check(db>=-12 && db<=12);
+    }
+    if (header & customCenters) {
+        Bands::Frequencies hz{};
+        for (int i=0;i<n;++i) hz[i]=in.value<uint16_t>();
+        check(curve.setFrequencies(hz));
     }
     return curve;
 }
@@ -223,9 +292,9 @@ void writeTrack(Output& out,const Track& t,const Track* prev,std::string_view ke
     const auto prefix=last.empty()?0:std::mismatch(path.begin(),path.end(),last.begin(),last.end()).first-path.begin();
     const uint8_t flags=(t.cached?cached:0) | (t.coverKnown || !key.empty()?coverKnown:0) |
         (t.unavailable?unavailable:0) | (t.level.measured()?measured:0) | (t.level.sampled?sampled:0) |
-        (!t.title.empty() && t.title==file.stem().native()?stemTitle:0) |
+        ((t.filenameTitle && t.title.empty()) || (!t.title.empty() && t.title==t.nameView())?stemTitle:0) |
         (prev && t.artist==prev->artist?sameArtist:0) |
-        (prev && key==prev->coverKey && !prev->storedCover.length?sameKey:0);
+        (prev && key==prev->coverKey() && !prev->storedCover.length?sameKey:0);
     const auto* lastAlbum=prev?prev->album.get():nullptr;
     const bool changed=t.album.get()!=lastAlbum && (!t.album || !lastAlbum || *t.album!=*lastAlbum);
     out.fields(flags,static_cast<uint16_t>(prefix | (changed?albumChange:0)));
@@ -255,21 +324,23 @@ void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
     check(prefix<=maxPath && prefix<=last.size() && (prev || !(flags&(sameArtist|sameKey))));
     t.path=in.path(last.substr(0,prefix));
     check(t.path.is_absolute() && isAudio(t.path));
-    t.title=(flags&stemTitle)?t.path.stem().wstring():in.text();
+    if (flags&stemTitle) t.useFilename();
+    else t.title=in.text();
     t.artist=(flags&sameArtist)?prev->artist:in.text();
     if (packed&albumChange) {
         const auto known=in.value<uint8_t>();
         check(known<=1);
         if (known) t.setAlbum(in.text());
     } else if (prev) t.album=prev->album;
-    if (flags&sameKey) t.coverKey=prev->coverKey;
+    if (flags&sameKey) t.coverId=prev->coverId;
     else {
         const auto n=in.value<uint8_t>();
         if (n) {
             check(n==64);
-            t.coverKey.resize(n);
-            in.bytes(t.coverKey.data(),n);
-            check(covers::validKey(t.coverKey));
+            std::string key(n,'\0');
+            in.bytes(key.data(),n);
+            check(covers::validKey(key));
+            t.setCoverKey(std::move(key));
         }
     }
     auto& a=t.info;
@@ -293,7 +364,11 @@ void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
     }
 }
 
-void writeList(Output& out,Playlist& list,covers::Writer& artwork,std::ostream& file,size_t presetCount) {
+// The old "singles before this header" field was -1 or nonnegative.
+// Older readers treat any negative value as an ordinary album at the end.
+constexpr int defaultAlbumMarker=-2;
+void writeList(Output& out,Playlist& list,size_t presetCount,
+               int placement=-1) {
     // Keep the normal record layout unchanged. Only customized tracks need a
     // path and a delay, and the text itself never belongs in the playlist.
     std::vector<uint32_t> customized;
@@ -304,7 +379,7 @@ void writeList(Output& out,Playlist& list,covers::Writer& artwork,std::ostream& 
     const uint8_t flags=int(list.expanded) | (list.manualOrder<<1) | (list.folderName<<2) |
                         (!customized.empty()<<3) | (bookmark<<4) | (customOrder<<5) |
                         (list.savedPlayback.has_value()<<6) | (list.eqSource.has_value()<<7);
-    out.fields(flags,list.current,list.singlesBefore);
+    out.fields(flags,list.current,placement);
     if (bookmark) {
         check(std::isfinite(*list.resumeSeconds) && *list.resumeSeconds>=0);
         out.value(*list.resumeSeconds);
@@ -332,9 +407,7 @@ void writeList(Output& out,Playlist& list,covers::Writer& artwork,std::ostream& 
     out.count(list.items.size());
     const Track* prev=nullptr;
     for (auto& t:list.items) {
-        const auto key=artwork.keyFor(file,t);
-        check(file.good());
-        writeTrack(out,t,prev,key);
+        writeTrack(out,t,prev,out.cover(t));
         prev=&t;
     }
     if (!customized.empty()) {
@@ -346,9 +419,10 @@ void writeList(Output& out,Playlist& list,covers::Writer& artwork,std::ostream& 
         }
     }
 }
-void readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
+int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
     uint8_t flags;
-    in.fields(flags,list.current,list.singlesBefore);
+    int placement;
+    in.fields(flags,list.current,placement);
     list.expanded=(flags&1)!=0;
     list.manualOrder=(flags&2)!=0;
     list.folderName=(flags&4)!=0;
@@ -402,6 +476,7 @@ void readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
         list.current=list.first();
         list.resumeSeconds.reset();
     }
+    return placement;
 }
 
 void writeSession(Output& out,const Session& s) {
@@ -454,13 +529,13 @@ void readSession(Input& in,Session& s) {
 }
 }
 
-bool write(std::ostream& file,Library& lib,covers::Writer& artwork) try {
-    Output out(file);
+static bool serialize(Output& out,Library& lib) {
     out.fields(schema,AudioLevel::revision,seekRevision);
     const bool customSize=lib.session.lyricSize!=Session::defaultLyricSize;
     const auto widths=spectrum::widthPercent;
     const bool customWidth=lib.session.spectrumWidth!=widths.initial || lib.session.miniSpectrumWidth!=widths.initial;
-    const uint8_t flags=int(lib.recursive) | (lib.match.enabled<<1) | (customSize<<2) | (customWidth<<3);
+    const uint8_t flags=int(lib.recursive) | (lib.match.enabled<<1) | (customSize<<2) | (customWidth<<3)
+                        | (lib.session.flatSpectrum<<4);
     out.fields(flags,static_cast<uint8_t>(lib.mode),lib.rate,lib.volume,lib.theme,lib.match.reference);
     writeSession(out,lib.session);
     if (customSize) {
@@ -480,33 +555,47 @@ bool write(std::ostream& file,Library& lib,covers::Writer& artwork) try {
         out.text(p.name);
         writeCurve(out,p.gains);
     }
-    // IDs are process-local. Store 1-based group ordinals, 0 for none and
-    // -1 for singles, so deleted or rearranged groups cannot shift selection.
+    // IDs are process-local. Store 1-based album ordinals, 0 for none.
     auto ordinal=[&](int id) {
-        if (id==Library::singlesId) return id;
         for (size_t i=0;i<lib.groups.size();++i)
             if (lib.groups[i].id==id) return static_cast<int>(i)+1;
         return 0;
     };
     out.fields(ordinal(lib.activeId),ordinal(lib.targetId));
     out.count(lib.groups.size());
-    writeList(out,lib.singles,artwork,file,lib.userPresets.size());
+    // Preserve the MyMusic4 record layout, including its now empty loose queue.
+    Playlist empty;
+    writeList(out,empty,lib.userPresets.size());
     for (auto& group:lib.groups) {
         out.text(group.name);
-        writeList(out,group,artwork,file,lib.userPresets.size());
+        writeList(out,group,lib.userPresets.size(),group.id==lib.defaultId?defaultAlbumMarker:-1);
     }
     out.flush();
-    return file.good();
+    return out.complete();
+}
+
+bool unchanged(Library& lib,const Fingerprints& blocks) try {
+    if (blocks.empty()) return false;
+    // Comparison stops at the first differing block, normally the session
+    // header. No output file, compression or artwork migration is needed.
+    Output out(blocks);
+    return serialize(out,lib);
 } catch (const Invalid&) { return false; }
   catch (const std::bad_alloc&) { return false; }
 
-bool read(std::istream& file,Library& lib) try {
-    Input in(file);
+bool write(std::ostream& file,Library& lib,covers::Writer& artwork,Fingerprints& blocks) try {
+    Output out(file,artwork,blocks);
+    return serialize(out,lib);
+} catch (const Invalid&) { return false; }
+  catch (const std::bad_alloc&) { return false; }
+
+bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
+    Input in(file,blocks);
     check(in.value<uint32_t>()==schema);
     Revisions current{in.value<unsigned>()==AudioLevel::revision,in.value<unsigned>()==seekRevision};
     uint8_t flags,mode;
     in.fields(flags,mode,lib.rate,lib.volume,lib.theme,lib.match.reference);
-    check(flags<16 && mode<modeNames.size());
+    check(flags<32 && mode<modeNames.size());
     lib.recursive=(flags&1)!=0;
     lib.match.enabled=(flags&2)!=0;
     if (!current.levels || lib.match.reference<0) lib.match.reference=0;
@@ -514,6 +603,7 @@ bool read(std::istream& file,Library& lib) try {
     lib.volume=std::clamp(lib.volume,0.,1.);
     lib.setMode(static_cast<Mode>(mode));
     readSession(in,lib.session);
+    lib.session.flatSpectrum=(flags&16)!=0;
     if (flags&4) {
         lib.session.lyricSize=in.value<uint8_t>();
         check(lib.session.lyricSize>=Session::minLyricSize && lib.session.lyricSize<=Session::maxLyricSize);
@@ -536,16 +626,28 @@ bool read(std::istream& file,Library& lib) try {
     in.fields(active,target);
     const auto count=in.count();
     lib.groups.reserve(std::min(count,4096u));
-    readList(in,lib.singles,current,lib.userPresets.size());
-    for (uint32_t i=0;i<count;++i) readList(in,lib.create(in.text()),current,lib.userPresets.size());
+    Playlist singles;
+    singles.mode=lib.mode;
+    readList(in,singles,current,lib.userPresets.size());
+    size_t preceding=0;
+    for (uint32_t i=0;i<count;++i) {
+        auto& group=lib.create(in.text());
+        int placement=readList(in,group,current,lib.userPresets.size());
+        if (placement==defaultAlbumMarker) lib.defaultId=group.id;
+        if (placement==0) ++preceding;
+    }
+    // Resolve ordinals before inserting the migrated album. -1 selected the
+    // loose queue in previous versions.
     auto id=[&](int ordinal) {
-        check(ordinal>=Library::singlesId && ordinal<=static_cast<int>(count));
-        return ordinal>0?lib.groups[ordinal-1].id:ordinal;
+        check(ordinal>=-1 && ordinal<=static_cast<int>(count));
+        return ordinal>0?lib.groups[ordinal-1].id:0;
     };
     lib.activeId=id(active);
-    // The active album uses the original header, including on older files.
-    if (auto playing=lib.active()) playing->savedPlayback.reset();
     lib.targetId=id(target);
+    lib.restoreSingles(std::move(singles),preceding);
+    if (active==-1) lib.activeId=lib.defaultId;
+    if (target==-1) lib.targetId=lib.defaultId;
+    if (auto playing=lib.active()) playing->savedPlayback.reset();
     return in.finished();
 } catch (const Invalid&) { return false; }
   catch (const std::bad_alloc&) { return false; }

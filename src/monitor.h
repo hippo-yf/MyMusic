@@ -36,6 +36,7 @@ private:
     std::mutex mutex_;
     std::condition_variable_any signal_;
     unsigned revision_{};
+    bool notified_{};
     std::set<int> requested_;
     std::vector<Source> sources_;
     std::vector<Snapshot> ready_;

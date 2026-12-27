@@ -20,9 +20,12 @@ void exercise(const std::filesystem::path& path) {
     PcmReader reader(path);
     const auto rate=reader.rate(),channels=reader.channels();
     const auto total=static_cast<uint64_t>(std::llround(reader.duration()*rate));
-    require(total>rate*4 && channels<=8,"expected at least four seconds");
-    auto index=SeekIndex::open(path);
-    require(index && index->supports(rate) && index->duration()==reader.duration(),"missing frame index");
+    require(total>2117 && channels<=8,"clip too short or unsupported channel count");
+    if (!isOggAudio(path)) {
+        require(total>rate*4,"expected at least four seconds");
+        auto index=SeekIndex::open(path);
+        require(index && index->supports(rate) && index->duration()==reader.duration(),"missing frame index");
+    }
     std::array<float,PcmReader::blockBytes/sizeof(float)> block;
     const uint64_t step=block.size()/channels;
 
@@ -30,9 +33,10 @@ void exercise(const std::filesystem::path& path) {
         uint64_t frame;
         std::vector<float> pcm{};
     };
-    Probe probes[]={{rate*4ull},{1},{total-1},{total/8},{total/2+37},{rate/3},
-                    {total-2117},{total/3},{rate*2ull},{total-1-rate/2},{0},{total},
-                    {total*5/8},{rate*4ull},{total*7/8+3},{total-37},{0}};
+    const auto unit=std::min<uint64_t>(rate,total/4);
+    Probe probes[]={{unit*4},{1},{total-1},{total/8},{total/2+37},{unit/3},
+                    {total-2117},{total/3},{unit*2},{total-1-unit/2},{0},{total},
+                    {total*5/8},{unit*4},{total*7/8+3},{total-37},{total-unit/4},{0}};
 
     // Sequential decoding is the independent reference for every position.
     uint64_t count=0;
@@ -53,6 +57,7 @@ void exercise(const std::filesystem::path& path) {
         const double time=static_cast<double>(probe.frame)/rate;
         reader.seek(time);
         auto samples=reader.read(std::span(block).first(2048*channels),{});
+        if (samples!=probe.pcm.size()) std::cerr<<"target="<<time<<" samples="<<samples<<" expected="<<probe.pcm.size()<<'\n';
         require(samples==probe.pcm.size(),"short read or extra tail after seek");
         double energy=0.,difference=0.;
         for (size_t i=0;i<samples;++i) {

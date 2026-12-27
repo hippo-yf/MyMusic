@@ -1,6 +1,8 @@
 // Optional Windows probe. Each run uses an isolated playlist and muted output.
-// Arguments: "play <audio file> [hidden]", "library", "paint", or "folders <parent>".
+// Arguments: "play <audio file> [hidden]", "library", "paint", "dsp", "catalog", or "folders <parent>".
 #include "app.h"
+#include "fir.h"
+#include <cmath>
 #include <psapi.h>
 #include <wincodec.h>
 #include <winrt/base.h>
@@ -12,7 +14,7 @@ namespace fs=std::filesystem;
 using Clock=std::chrono::steady_clock;
 struct Sample {
     Clock::time_point wall=Clock::now();
-    ULONGLONG cpu{};
+    ULONGLONG cpu{},cycles{};
     IO_COUNTERS io{};
     PROCESS_MEMORY_COUNTERS_EX mem{};
     Sample(){
@@ -21,25 +23,56 @@ struct Sample {
         GetProcessTimes(p,&c,&e,&k,&u);
         auto value=[](FILETIME t){return (uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
         cpu=value(k)+value(u);
+        QueryProcessCycleTime(p,&cycles);
         GetProcessIoCounters(p,&io);
         GetProcessMemoryInfo(p,reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),sizeof(mem));
     }
-    void end(const char* label,int clocks=0,int plots=0) {
+    void end(const char* label,int clocks=0,int plots=0,int draws=0) {
         Sample after;
         std::cout<<std::fixed<<std::setprecision(2)<<label
           <<" wall_ms="<<std::chrono::duration<double,std::milli>(after.wall-wall).count()
           <<" cpu_ms="<<(after.cpu-cpu)/10000.
+          <<" cycles_m="<<(after.cycles-cycles)/1e6
           <<" private_mib="<<after.mem.PrivateUsage/1048576.
+          <<" delta_mib="<<(double(after.mem.PrivateUsage)-mem.PrivateUsage)/1048576.
           <<" peak_ws_mib="<<after.mem.PeakWorkingSetSize/1048576.
           <<" read_bytes="<<after.io.ReadTransferCount-io.ReadTransferCount
           <<" written_bytes="<<after.io.WriteTransferCount-io.WriteTransferCount
-          <<" clock="<<clocks<<" spectrum="<<plots<<std::endl;
+          <<" clock="<<clocks<<" spectrum="<<plots<<" draws="<<draws<<std::endl;
     }
 };
+// Deterministic, non-musical PCM for timing the DSP separately from Windows audio.
+static void dsp() {
+    constexpr int frames=960,rate=48000;
+    std::array<float,frames*2> input;
+    for (size_t i=0;i<input.size();++i) input[i]=.05f*std::sin(.031f*i)+.13f*std::cos(.087f*i);
+    double checksum{};
+    for (auto speed:{1,3}) {
+        auto curve=presets[2].gains;
+        curve.mode=EqMode::minimumPhaseFir;
+        const auto kernel=designFir(curve,rate*speed);
+        FirConvolver filter;
+        auto data=input;
+        filter.process(data,2,kernel);
+        Sample start;
+        for (int i=0;i<1000;++i) {
+            data=input;
+            filter.process(data,2,kernel);
+            checksum+=data[i%data.size()];
+        }
+        start.end(speed==1?"fir_48k":"fir_144k");
+    }
+    spectrum::Analyzer analyzer(rate,2);
+    Sample start;
+    for (int i=0;i<5000;++i)
+        for (const auto& slice:analyzer.push(input,false)) checksum+=slice.power[20];
+    start.end("spectrum_100s");
+    std::cout<<"signal_sum="<<checksum<<std::endl;
+}
 class ViewTest {
     HWND w;
     App a;
-    int clocks{},plots{};
+    int clocks{},plots{},draws{};
     void pump(unsigned ms,bool draw=true) {
         auto end=GetTickCount64()+ms;
         do {
@@ -49,14 +82,19 @@ class ViewTest {
                     clocks+=m.wParam==a.clockTimer;
                     plots+=m.wParam==a.spectrumTimer;
                 }
-                if(m.message==WM_PAINT){ValidateRect(w,nullptr);continue;}
+                if(m.message==WM_PAINT) {
+                    RECT dirty{};
+                    if(draw && GetUpdateRect(w,&dirty,FALSE)) {a.draw(dirty);++draws;}
+                    ValidateRect(w,nullptr);
+                    continue;
+                }
                 a.handle(m.message,m.wParam,m.lParam);
             }
             if(a.error_)throw std::runtime_error("playback");
             RECT dirty{};
             if(GetUpdateRect(w,&dirty,FALSE)){
                 ValidateRect(w,nullptr);
-                if(draw) a.draw(dirty);
+                if(draw) {a.draw(dirty);++draws;}
             }
             MsgWaitForMultipleObjects(0,nullptr,FALSE,10,QS_ALLINPUT);
         } while(GetTickCount64()<end);
@@ -70,8 +108,8 @@ public:
     void play(const fs::path& path,bool shown){
         auto& lib=a.lib_;
         lib.session.showSpectrum=shown;
-        lib.singles.append({path});
-        lib.activeId=Library::singlesId;
+        lib.defaultAlbum().append({path});
+        lib.activeId=lib.defaultId;
         auto& item=*lib.current();
         item.cached=item.coverKnown=true;
         item.duration=60;
@@ -80,17 +118,18 @@ public:
         for(int i=0;i<160 && (a.opening_||!a.player_.active());++i)pump(25);
         pump(550);
         if(!a.playing() || a.player_.state().gain!=0)throw std::runtime_error("muted playback");
-        clocks=plots=0;
+        clocks=plots=draws=0;
         Sample start;
         pump(4400);
-        start.end(shown?"playing_on":"playing_off",clocks,plots);
+        start.end(shown?"playing_on":"playing_off",clocks,plots,draws);
+        if (draws<5) throw std::runtime_error("window did not repaint during playback");
         if(a.player_.state().seconds<4.5)throw std::runtime_error("no progress");
         a.toggle();
         pump(90);
-        clocks=plots=0;
+        clocks=plots=draws=0;
         Sample pause;
         pump(1200);
-        pause.end("paused",clocks,plots);
+        pause.end("paused",clocks,plots,draws);
         a.stop();
     }
     void folders(const fs::path& root) {
@@ -170,6 +209,48 @@ public:
         run(640,true);
         partial.end("progress_640");
     }
+    void catalog() {
+        const auto dir=fs::temp_directory_path()/(L"MyMusic-catalog-"+std::to_wstring(GetCurrentProcessId()));
+        if (!fs::create_directory(dir)) throw std::runtime_error("temporary directory exists");
+        const auto file=dir/L"catalog.playlist";
+        auto& lib=a.lib_;
+        std::cout<<"track_size="<<sizeof(Track)<<std::endl;
+        lib.groups.reserve(400);
+        for (int n=0;n<400;++n) {
+            auto& group=lib.create(L"测试专辑 "+std::to_wstring(n));
+            group.items.reserve(250);
+            const auto root=fs::path(L"J:\\Music")/group.name;
+            for (int i=0;i<250;++i) {
+                auto& t=group.items.emplace_back();
+                t.title=L"测试章节 第 "+std::to_wstring(i)+L" 集 - 正文";
+                t.path=root/(t.title+L".flac");
+                t.artist=L"演播者";
+                t.modified=120000000000000000ULL+i*498315ULL;
+                t.duration=83.25+i*.015;
+                t.cached=t.coverKnown=true;
+                t.setCoverKey(std::string(64,"0123456789abcdef"[n%16]),i?&group.items[i-1]:nullptr);
+            }
+        }
+        Sample start;
+        if (!lib.save(file)) throw std::runtime_error("save");
+        start.end("save_100k");
+        Sample repeat;
+        for (int i=0;i<5;++i) if (!lib.save(file)) throw std::runtime_error("repeat save");
+        repeat.end("save_unchanged_5");
+        Library loaded;
+        Sample read;
+        if (!loaded.load(file) || loaded.groups.size()!=400 ||
+            loaded.groups.back().items.back().coverKey()!=lib.groups.back().items.back().coverKey())
+            throw std::runtime_error("load");
+        read.end("read_100k");
+        PlaylistFilter filter;
+        filter.query=L"xyz";
+        Sample search;
+        for (int i=0;i<20;++i) if (!loaded.rows(false,&filter).empty()) throw std::runtime_error("search");
+        search.end("search_100k_20");
+        fs::remove(file);
+        fs::remove(dir);
+    }
     void library() {
         auto& lib=a.lib_;
         const auto temp=fs::temp_directory_path()/(L"MyMusic-profile-"+std::to_wstring(GetCurrentProcessId())+L".playlist");
@@ -214,17 +295,36 @@ public:
 int wmain(int argc,wchar_t** argv) {
     if(argc<2) return 2;
     winrt::init_apartment(winrt::apartment_type::single_threaded);
-    HWND w=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,856,584,nullptr,nullptr,nullptr,nullptr);
-    if(!w)return 2;
+    // Windows suppresses invalidations for a hidden HWND. Give playback
+    // a paintable tool window outside the virtual screen with zero opacity.
+    // Do not steal focus or expose a taskbar button during measurement.
+    const bool playback=argc>=3 && std::wstring_view(argv[1])==L"play";
+    const DWORD style=WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT;
+    HWND w=CreateWindowExW(playback?style:0,L"STATIC",L"",WS_POPUP,
+                            GetSystemMetrics(SM_XVIRTUALSCREEN)-1000,0,856,584,nullptr,nullptr,nullptr,nullptr);
+    if (!w) return 2;
+    if (playback && (!SetLayeredWindowAttributes(w,0,0,LWA_ALPHA) ||
+                     !SetWindowPos(w,HWND_BOTTOM,0,0,0,0,SWP_SHOWWINDOW|SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE))) {
+        DestroyWindow(w);
+        return 2;
+    }
     int rc=0;
     try{
         ViewTest probe(w);
         if(std::wstring_view(argv[1])==L"library")probe.library();
         else if(std::wstring_view(argv[1])==L"paint")probe.paint();
+        else if(std::wstring_view(argv[1])==L"dsp")dsp();
+        else if(std::wstring_view(argv[1])==L"catalog")probe.catalog();
         else if(argc==3 && std::wstring_view(argv[1])==L"folders")probe.folders(fs::absolute(argv[2]));
         else if(argc>=3 && std::wstring_view(argv[1])==L"play")probe.play(fs::absolute(argv[2]),argc<4);
         else rc=2;
-    }catch(...){rc=1;}
+    } catch (const winrt::hresult_error& e) {
+        std::cerr<<winrt::to_string(e.message())<<'\n';
+        rc=1;
+    } catch (const std::exception& e) {
+        std::cerr<<e.what()<<'\n';
+        rc=1;
+    } catch (...) {rc=1;}
     DestroyWindow(w);
     winrt::uninit_apartment();
     return rc;

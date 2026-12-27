@@ -6,7 +6,26 @@
 #include <dwmapi.h>
 #include <winrt/base.h>
 
-static int run(HINSTANCE instance, int show) {
+static constexpr wchar_t playerClass[]=L"MyMusic.LocalPlayer";
+
+static Paths arguments() {
+    Paths files;
+    int argc{};
+    auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if (argv) {
+        for (int i=1;i<argc;++i) {
+            if (!*argv[i]) continue;
+            std::error_code ec;
+            // A running player may have a different working directory.
+            auto path=std::filesystem::absolute(argv[i],ec);
+            if (!ec) files.push_back(path.lexically_normal());
+        }
+        LocalFree(argv);
+    }
+    return files;
+}
+
+static int run(HINSTANCE instance, int show, Paths files) {
     WNDCLASSEXW wc{sizeof(wc)};
     wc.hInstance = instance;
     wc.lpfnWndProc = playerWindowProc;
@@ -14,7 +33,7 @@ static int run(HINSTANCE instance, int show) {
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     wc.hIconSm=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,
                                            GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED));
-    wc.lpszClassName = L"MyMusic.LocalPlayer";
+    wc.lpszClassName = playerClass;
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     if (!RegisterClassExW(&wc)) return 1;
     RECT area{};
@@ -32,17 +51,6 @@ static int run(HINSTANCE instance, int show) {
     SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
     SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE |
                  SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE);
-    Paths files;
-    int argc{};
-    auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv) {
-        for (int i = 1; i < argc; ++i) {
-            std::error_code ec;
-            auto path = std::filesystem::absolute(argv[i], ec);
-            if (!ec) files.push_back(std::move(path));
-        }
-        LocalFree(argv);
-    }
     app.start(std::move(files));
     ShowWindow(window, app.initialShow(show));
     UpdateWindow(window);
@@ -57,9 +65,36 @@ static int run(HINSTANCE instance, int show) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
+        auto files=arguments();
+        winrt::handle lock{CreateMutexW(nullptr,FALSE,L"Local\\MyMusic.LocalPlayer")};
+        if (!lock) return 1;
+        std::wstring payload;
+        for (const auto& file:files) {
+            payload+=file.native();
+            payload.push_back(L'\0');
+        }
+        COPYDATASTRUCT data{App::launchTag,static_cast<DWORD>(payload.size()*sizeof(wchar_t)),payload.data()};
+        // Wait for the first instance to finish initializing, or take over
+        // ownership if it exits while we are waiting for its window.
+        const auto deadline=GetTickCount64()+10000;
+        for (;;) {
+            DWORD state=WaitForSingleObject(lock.get(),30);
+            if (state==WAIT_OBJECT_0 || state==WAIT_ABANDONED) break;
+            if (state!=WAIT_TIMEOUT || GetTickCount64()>=deadline) return 1;
+            auto window=FindWindowW(playerClass,nullptr);
+            if (!window) continue;
+            DWORD pid{};
+            GetWindowThreadProcessId(window,&pid);
+            if (pid) AllowSetForegroundWindow(pid);
+            DWORD_PTR accepted{};
+            if (SendMessageTimeoutW(window,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),
+                                    SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT,10000,&accepted) && accepted)
+                return 0;
+        }
         winrt::init_apartment(winrt::apartment_type::single_threaded);
-        int result = run(instance, show);
+        int result = run(instance,show,std::move(files));
         winrt::uninit_apartment();
+        ReleaseMutex(lock.get());
         return result;
     } catch (const winrt::hresult_error& e) {
         MessageBoxW(nullptr, e.message().c_str(), L"MyMusic", MB_OK | MB_ICONERROR);

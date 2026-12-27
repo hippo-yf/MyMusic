@@ -22,10 +22,9 @@ int wmain(int argc,wchar_t** argv) {
     auto count=[&](const Playlist& list) {
         for (const auto& t:list.items) {
             ++tracks;
-            if (t.storedCover.length || !t.coverKey.empty()) ++images;
+            if (t.storedCover.length || !t.coverKey().empty()) ++images;
         }
     };
-    count(original.singles);
     for (const auto& group:original.groups) count(group);
     if (!tracks || !original.hasInlineCovers() || !original.save(dest)) {
         std::cerr<<"No inline covers or conversion failed. Source unchanged.\n";
@@ -40,15 +39,14 @@ int wmain(int argc,wchar_t** argv) {
         for (size_t i=0;i<a.items.size();++i) {
             const auto& t=a.items[i];
             const auto& u=b.items[i];
-            if (t.path!=u.path || t.coverKey!=u.coverKey || t.level!=u.level || t.modified!=u.modified) return false;
-            if (u.coverKey.empty()) continue;
-            if (keys.insert(u.coverKey).second && check.coverFor(u).empty()) return false;
+            if (t.path!=u.path || t.coverKey()!=u.coverKey() || t.level!=u.level || t.modified!=u.modified) return false;
+            if (u.coverKey().empty()) continue;
+            if (keys.insert(u.coverKey()).second && check.coverFor(u).empty()) return false;
             ++verified;
         }
         return true;
     };
-    if (check.hasInlineCovers() || original.groups.size()!=check.groups.size() ||
-        !compare(original.singles,check.singles)) return 1;
+    if (check.hasInlineCovers() || original.groups.size()!=check.groups.size()) return 1;
     for (size_t i=0;i<original.groups.size();++i)
         if (!compare(original.groups[i],check.groups[i])) return 1;
     if (fileStamp(src)!=before || verified!=images) return 1;

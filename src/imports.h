@@ -29,8 +29,10 @@ public:
     static constexpr UINT ready = WM_APP + 4;
     explicit Imports(HWND window);
     void details(std::filesystem::path path, FileStamp cached, std::function<void(Details)> done);
-    void cover(std::filesystem::path path, std::filesystem::path playlist,
+    void cover(std::filesystem::path path, std::filesystem::path playlist,std::string cachedKey,
                std::function<void(ImageBytes,std::string)> done);
+    void cancelCover() {coverRequest_.request_stop();}
+    void cancelBrowse() {browseRequest_.request_stop();}
     void deliver();
     void browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done,
                 bool lyricsOnly=false);
@@ -48,6 +50,6 @@ private:
     std::condition_variable_any signal_;
     std::deque<Job> pending_;
     std::deque<Completion> results_;
-    std::stop_source lyricRequest_;
+    std::stop_source lyricRequest_,coverRequest_,browseRequest_;
     std::jthread thread_; // Must join before the queues are destroyed.
 };

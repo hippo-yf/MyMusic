@@ -21,6 +21,37 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (!onFloating && ui_.hasList() && searchEdit_ && !filter_.active()) closeSearch();
     };
     switch (message) {
+    case WM_COPYDATA: {
+        auto data=reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+        if (onFloating || !started_ || closing_ || !data || data->dwData!=launchTag ||
+            data->cbData>1024*1024 || data->cbData%sizeof(wchar_t) || (data->cbData && !data->lpData))
+            return FALSE;
+        // Copy the sender's buffer before returning. File access and playback
+        // happen on the normal message loop, outside the synchronous send.
+        Paths files;
+        if (data->cbData) {
+            std::wstring_view paths(static_cast<const wchar_t*>(data->lpData),data->cbData/sizeof(wchar_t));
+            while (!paths.empty()) {
+                const auto end=paths.find(L'\0');
+                if (!end || end>32767) return FALSE;
+                if (!files.emplace_back(paths.substr(0,end)).is_absolute()) return FALSE;
+                paths.remove_prefix(end+1);
+            }
+        }
+        launches_.push_back(std::move(files));
+        if (PostMessageW(window_,openLaunch,0,0)) return TRUE;
+        launches_.pop_back();
+        return FALSE;
+    }
+    case openLaunch: {
+        if (closing_ || launches_.empty()) return 0;
+        auto files=std::move(launches_.front());
+        launches_.pop_front();
+        if (IsIconic(window_)) ShowWindow(window_,SW_RESTORE);
+        if (IsWindowVisible(window_)) SetForegroundWindow(window_);
+        if (!files.empty()) add(std::move(files),0,ImportSource::open);
+        return 0;
+    }
     case WM_NCHITTEST: return nonClient(lParam);
     case WM_NCLBUTTONDOWN:
         // Empty header space doubles as the window's drag area.
@@ -84,6 +115,8 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             const auto target=hit(location,onFloating);
             auto h=target.control;
             SetCursor(LoadCursorW(nullptr,panelTitle(location,target)?IDC_SIZEALL:
+                      h==Control::eqPoint || eqGesture_?IDC_SIZEALL:
+                      h==Control::eqInsert?IDC_CROSS:
                       h==Control::infoLine?IDC_IBEAM:
                       h==Control::splitter || pressed_.control==Control::splitter?IDC_SIZEWE:
                       h==Control::none || h==Control::panelBody?IDC_ARROW:IDC_HAND));
@@ -98,7 +131,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     }
     case WM_MOUSELEAVE:
-        volumeWheelRemainder_=0;
+        wheelRemainder_=0;
         if (drag_.active() || floating_.dragSource || onFloating!=floating_.cursorInside) return 0;
         floating_.cursorInside=false;
         hover_ = {};
@@ -109,6 +142,10 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     case WM_LBUTTONDBLCLK: {
         auto target=targetAt();
+        // The first click can pin a different album or remove the row. Never
+        // reinterpret the second click at the same list coordinates.
+        if (!onFloating && ui_.list.contains(point()) &&
+            (floating_.window || panel_==Panel::none || !ui_.panel.contains(point()))) return 0;
         if (target.control==Control::browseEntry) {
             auto& entry=picker_.entries[target.index];
             if (entry.folder) navigate(entry.path);
@@ -125,6 +162,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return handle(WM_LBUTTONDOWN,wParam,lParam,source);
     }
     case WM_LBUTTONDOWN: {
+        if (editingFrequency()) finishFrequency(false);
         if (panelTitle(point(),targetAt())) {
             beginPanelDrag(source,pixel,point());
             return 0;
@@ -157,6 +195,8 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         SetCapture(source);
+        if (pressed_.control==Control::eqPoint || pressed_.control==Control::eqInsert)
+            beginEqGesture(pressed_,point());
         if (pressed_.control==Control::browseScroll) {
             auto thumb=picker_.thumb(ui_.browser);
             picker_.grab=thumb.contains(point())?point().y-thumb.top:thumb.height()/2;
@@ -170,9 +210,20 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (eqGesture_) {
+            moveEqGesture(point());
+            finishEqGesture(false);
+            mouseMove(point(),onFloating);
+            return 0;
+        }
         if (floating_.dragSource==source) {
             movePanel(source,pixel);
             endPanelDrag();
+            return 0;
+        }
+        if (!drag_.active() && pressed_==Hit{Control::group,0} && ui_.hasFrozenAlbum() &&
+            std::abs(point().y-drag_.origin.y)<5 && std::abs(point().x-drag_.origin.x)>=5) {
+            cancelPress();
             return 0;
         }
         if (drag_.active() || pressed_.control==Control::row || pressed_.control==Control::group) {
@@ -195,10 +246,12 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     }
     case WM_CANCELMODE:
+        if (eqGesture_) finishEqGesture(true);
         if (floating_.dragSource==source) endPanelDrag();
         if (drag_.active()) endDrag(false);
         break;
     case WM_CAPTURECHANGED:
+        if (eqGesture_) finishEqGesture(true);
         if (floating_.dragSource==source) endPanelDrag();
         if (drag_.active()) endDrag(false);
         pressed_ = {};
@@ -207,7 +260,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case WM_MOUSEWHEEL: {
         const int ticks=GET_WHEEL_DELTA_WPARAM(wParam);
         const float delta=ticks/float(WHEEL_DELTA);
-        if (floating_.dragSource) return 0;
+        if (floating_.dragSource || eqGesture_) return 0;
         POINT p=pixel;
         ScreenToClient(source,&p);
         const auto pos=inputPoint(source,p);
@@ -219,12 +272,20 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         const bool timing=(keys&MK_CONTROL) && control.control==Control::lyric;
         const bool overPanel=panelInput && panel_!=Panel::none && ui_.panel.contains(pos);
         const bool left=pos.x>=0 && pos.x<ui_.split && pos.y>=0 && pos.y<ui_.height;
-        if (!drag_.active() && (!panelInput || panel_<Panel::commands) && !shifted && !timing &&
-            (overPanel?panel_==Panel::volume:left)) {
-            // Precision wheels and touchpads can deliver a notch in fragments.
-            volumeWheelRemainder_+=ticks;
-            const int steps=volumeWheelRemainder_/WHEEL_DELTA;
-            volumeWheelRemainder_%=WHEEL_DELTA;
+        const bool volumeInput=!drag_.active() && (!panelInput || panel_<Panel::commands) && !shifted && !timing &&
+            (overPanel?panel_==Panel::volume:left);
+        // Accumulate fragments for discrete edits only within the same control.
+        // Scrolling lists and adjusting the rate still use the fractional delta.
+        const Hit target=volumeInput?Hit{Control::volume}:control;
+        if (target!=wheelTarget_ || timing!=wheelTiming_) {
+            wheelTarget_=target;
+            wheelTiming_=timing;
+            wheelRemainder_=0;
+        }
+        wheelRemainder_+=ticks;
+        const int steps=wheelRemainder_/WHEEL_DELTA;
+        wheelRemainder_%=WHEEL_DELTA;
+        if (volumeInput) {
             if (steps) {
                 if (!mini_ && (panel_==Panel::none || !panelInput)) {
                     showTip_=false;
@@ -236,7 +297,6 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             }
             return 0;
         }
-        volumeWheelRemainder_=0;
         if (drag_.active()) {
             scrollTo(scroll_-delta*ui_.rowHeight*2);
             mouseMove(pos);
@@ -255,48 +315,53 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         if (panelInput && panel_>=Panel::commands) {
-            if (control.control==Control::lyricSize && delta && pressed_.control==Control::none)
-                setLyricSize(lib_.session.lyricSize+(delta>0?1:-1));
+            if (control.control==Control::lyricSize && steps && pressed_.control==Control::none)
+                setLyricSize(lib_.session.lyricSize+steps);
             return 0;
         }
         if (control.control==Control::lyric) {
-            if (delta && lyrics_.timed && (GET_KEYSTATE_WPARAM(wParam)&MK_CONTROL))
-                adjustLyrics(lyricDelay_+(delta>0?-100:100));
-            else if (delta) scrollLyrics(delta>0?-1:1);
+            if (steps && lyrics_.timed && timing) adjustLyrics(lyricDelay_-steps*100);
+            else if (steps) scrollLyrics(-steps);
             return 0;
         }
         if (control.control==Control::eqCount) {
-            if (delta && pressed_.control==Control::none)
-                changeEqCount(lib_.gains.size()+(delta>0?1:-1));
+            if (steps && pressed_.control==Control::none) {
+                if (editingFrequency()) finishFrequency(false);
+                changeEqCount(std::clamp(lib_.gains.size()+steps,Bands::minimum,Bands::maximum));
+            }
+            return 0;
+        }
+        if (control.control==Control::eqPoint || control.control==Control::band) {
+            if (!steps || pressed_.control!=Control::none) return 0;
+            if (editingFrequency()) finishFrequency(false);
+            eqSelected_=control.index;
+            auto curve=lib_.gains;
+            curve[eqSelected_]=std::clamp(curve[eqSelected_]+steps,-12,12);
+            setBands(curve);
             return 0;
         }
         if (control.control==Control::spectrumWidth) {
             auto& s=lib_.session;
-            if (delta) setSpectrumWidth((mini_?s.miniSpectrumWidth:s.spectrumWidth)+(delta>0?1:-1));
+            if (steps) setSpectrumWidth((mini_?s.miniSpectrumWidth:s.spectrumWidth)+steps);
             return 0;
         }
         if (control.control==Control::spectrumHeight) {
             auto& s=lib_.session;
-            if (delta) setSpectrumHeight((mini_?s.miniSpectrumHeight:s.spectrumHeight)+(delta>0?1:-1));
+            if (steps) setSpectrumHeight((mini_?s.miniSpectrumHeight:s.spectrumHeight)+steps);
             return 0;
         }
         if (control.control==Control::visualizer || (panel_==Panel::spectrum && overPanel)) {
-            if (delta) setSpectrum(lib_.session.spectrumBands+(delta>0?1:-1));
+            if (steps) setSpectrum(lib_.session.spectrumBands+steps);
             return 0;
         }
-        if (panelInput && panel_==Panel::eq && control.control!=Control::band) {
-            if (overPanel && pos.y>=ui_.eqTags[0].top-8)
-                changeEqPage(delta>0?-1:1);
+        if (panelInput && panel_==Panel::eq) {
+            if (steps && overPanel && pos.y>=ui_.eqTags[0].top-8)
+                changeEqPage(-steps);
             return 0;
         }
         if (control.control == Control::rateSlider || control.control == Control::speed)
             setRate(lib_.rate + delta*.01);
-        else if (control.control == Control::band) {
-            auto gains=lib_.gains;
-            auto& value=gains[control.index];
-            value=std::clamp(value+(delta>0?1:-1),-12,12);
-            setBands(gains);
-        } else if (ui_.hasList() && !overPanel && pos.x>=ui_.split) scrollTo(scroll_ - delta * ui_.rowHeight * 2);
+        else if (ui_.hasList() && !overPanel && pos.x>=ui_.split) scrollTo(scroll_ - delta * ui_.rowHeight * 2);
         return 0;
     }
     case WM_CONTEXTMENU: {
@@ -325,6 +390,14 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             openPanel(Panel::none);
         break;
     case WM_COMMAND:
+        if (edit_ && reinterpret_cast<HWND>(lParam)==edit_ && editingFrequency()) {
+            if (HIWORD(wParam)==EN_CHANGE) {
+                updateFrequency();
+                InvalidateRect(edit_,nullptr,FALSE);
+                refreshSurface(onFloating);
+            } else if (HIWORD(wParam)==EN_KILLFOCUS) PostMessageW(window_,editBlur,0,lParam);
+            return 0;
+        }
         if (searchEdit_ && reinterpret_cast<HWND>(lParam)==searchEdit_) {
             if (HIWORD(wParam)==EN_CHANGE) updateSearch();
             if (HIWORD(wParam)==EN_SETFOCUS || HIWORD(wParam)==EN_KILLFOCUS) refreshList();
@@ -335,13 +408,26 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (lParam && (reinterpret_cast<HWND>(lParam)==edit_ || reinterpret_cast<HWND>(lParam)==searchEdit_)) {
             auto rgb=[](Color c){return RGB((c>>16)&255,(c>>8)&255,c&255);};
             auto dc=reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc,rgb(palette().ink));
+            const bool error=reinterpret_cast<HWND>(lParam)==edit_ && invalidFrequency();
+            SetTextColor(dc,rgb(error?palette().error():palette().ink));
             SetBkColor(dc,rgb(palette().hover));
             SetDCBrushColor(dc,rgb(palette().hover));
             return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
         }
         break;
+    case editBlur:
+        if (editingFrequency() && reinterpret_cast<HWND>(lParam)==edit_ && GetFocus()!=edit_) finishFrequency(false);
+        return 0;
+    case editEsc:
     case editEnter:
+        if (lParam && reinterpret_cast<HWND>(lParam)!=edit_) return 0;
+        if (editingFrequency()) {
+            if (message==editEnter && invalidFrequency()) {SetFocus(edit_);return 0;}
+            finishFrequency(message==editEsc);
+            if (IsWindowVisible(panelHost())) SetFocus(panelHost());
+            return 0;
+        }
+        if (message==editEsc) {cancelPopup();return 0;}
         if (panel_==Panel::picker) {
             auto path=editorText();
             if (path==L"此电脑") navigate({});
@@ -349,9 +435,8 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             else navigate(path);
         } else if (panel_==Panel::edit) acceptPopup();
         return 0;
-    case editEsc: cancelPopup();return 0;
     case WM_KEYDOWN:
-        key(static_cast<UINT>(wParam), (lParam & (1 << 30)) != 0);
+        key(static_cast<UINT>(wParam), (lParam & (1 << 30)) != 0,source);
         return 0;
     case WM_APPCOMMAND:
         switch (GET_APPCOMMAND_LPARAM(lParam)) {
@@ -366,7 +451,8 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         int destination=0;
         if (DragQueryPoint(drop,&dropPoint) && ui_.hasList()) {
             auto target=hit({dropPoint.x/scale_,dropPoint.y/scale_});
-            if (target.control>=Control::row && target.control<=Control::groupAdd && target.index>=0)
+            if (target.control==Control::locateTrack) destination=lib_.activeId;
+            else if (target.control>=Control::row && target.control<=Control::groupAdd && target.index>=0)
                 destination=std::max(0,rows_[target.index].group);
         }
         UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
@@ -384,7 +470,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (paths.size()==1 && lyrics::supported(paths.front()) && !std::filesystem::is_directory(paths.front(),ec)) {
             if (!lib_.current()) toast(L"请先选择一首曲目");
             else loadLyrics(paths.front());
-        } else add(std::move(paths), false, true, destination);
+        } else add(std::move(paths),destination,ImportSource::drop);
         return 0;
     }
     case updates::finished:
@@ -395,7 +481,6 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     case Imports::ready:
         imports_.deliver();
-        refresh();
         return 0;
     case Meter::ready:
         if (!closing_) levelReady();
@@ -403,11 +488,29 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case Player::opened:
         if (player_.accepts(wParam)) finishOpen();
         return 0;
+    case Player::previewReady:
+        if (player_.accepts(wParam)) {
+            const auto hr=player_.applyPreview();
+            if (FAILED(hr)) failure(hr);
+            else if (hr==S_OK && panel_==Panel::eq && eqCurveMode_) refreshSurface(floating_.window!=nullptr);
+        }
+        return 0;
     case Player::buffered:
         if (player_.accepts(wParam)) scheduleLevels();
         return 0;
     case Player::ended:
         if (player_.acceptsEnd(wParam,lParam)) step(1, true);
+        return 0;
+    case skipFailed:
+        if (opening_ && wParam==player_.requestId() && skipsLeft_>0) {
+            const int remaining=skipsLeft_-1;
+            skipsLeft_=0;
+            const auto group=lib_.active();
+            if (playOnOpen_ && group && group->mode!=Mode::repeat && group->advance(1,true)) {
+                toast(L"已跳过无法播放的曲目");
+                openCurrent(true,0,remaining);
+            } else failure(static_cast<HRESULT>(lParam));
+        }
         return 0;
     case Player::failed:
         if (player_.accepts(wParam)) failure(static_cast<HRESULT>(lParam));
@@ -421,7 +524,13 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         }
         if (wParam==dragTimer) {scrollDrag();return 0;}
         if (wParam==sortTimer) {finishMetadataSorts();return 0;}
-        if (wParam==spectrumTimer) {updateSpectrum();return 0;}
+        if (wParam==spectrumTimer) {
+            if (!spectrumRunning_) return 0;
+            updateSpectrum();
+            const auto now=GetTickCount64();
+            if (!lyrics_.timed && now-clockTick_<125) return 0;
+            clockTick_=now;
+        }
         if (wParam==lyricTimer) {
             KillTimer(window_,lyricTimer);
             lyricBrowse_=-1;
@@ -429,15 +538,17 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         if (wParam==cacheTimer) {
+            // Keep live previews out of the playlist until the edit is settled.
+            if (eqGesture_ || editingFrequency()) return 0;
             KillTimer(window_,cacheTimer);
             if (!closing_ && !pendingTags_) saveSession();
-        } else if (wParam == clockTimer && player_.active() && !opening_) {
+        } else if ((wParam==spectrumTimer || (wParam==clockTimer && clockPeriod_)) && player_.active() && !opening_) {
             const auto last = playback_;
             playback_ = player_.state();
             if (playback_.playing != last.playing || playback_.duration != last.duration) {
                 syncSpectrum();
                 if (!IsIconic(window_)) refresh();
-            } else if (!IsIconic(window_) && (playback_.playing || playback_.seconds != last.seconds)) {
+            } else if (!IsIconic(window_) && (playback_.playing?progressChanged():playback_.seconds!=last.seconds)) {
                 auto area=pixelBounds(progressBounds());
                 InvalidateRect(window_,&area,FALSE);
             }
@@ -452,14 +563,9 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             }
         }
         return 0;
-    case WM_QUERYENDSESSION: saveSession(); return TRUE;
+    case WM_QUERYENDSESSION: saveSession(true); return TRUE;
     case WM_CLOSE:
-        if (drag_.active()) endDrag(false);
-        closing_=true;
-        saveSession();
-        closeEditor();
-        closeFloating();
-        DestroyWindow(window_);
+        closePlayer();
         return 0;
     case WM_DESTROY:
         if (!closing_) saveSession();

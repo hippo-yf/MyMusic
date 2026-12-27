@@ -62,12 +62,12 @@ static void run(const fs::path& dir) {
     const auto oldSize=fs::file_size(state);
     Library lib;
     lib.load(state);
-    require(lib.hasInlineCovers() && lib.singles.size()==6 && lib.current(),"older playlist first load");
+    require(lib.hasInlineCovers() && lib.defaultAlbum().size()==6 && lib.current(),"older playlist first load");
     require(lib.match.enabled && !lib.match.reference && !lib.current()->level.measured() && lib.volume==.55,
             "forget earlier RMS and reference while retaining matching and manual volume");
     for (int i=0;i<6;++i) {
-        auto& t=lib.singles.items[i];
-        require(t.storedCover.length && t.coverKey.empty() && lib.coverFor(t)==(i==4?alternate:bitmap),
+        auto& t=lib.defaultAlbum().items[i];
+        require(t.storedCover.length && t.coverKey().empty() && lib.coverFor(t)==(i==4?alternate:bitmap),
                 "read inline covers, CRLF and optional lengths");
     }
     const auto blocked=dir/L"occupied";
@@ -75,7 +75,7 @@ static void run(const fs::path& dir) {
     require(!lib.save(blocked) && fs::file_size(state)==oldSize && lib.coverFor(*lib.current())==bitmap,
             "failed replace preserves source");
     require(lib.save(state) && !lib.hasInlineCovers(),"migrate inline cover ranges");
-    auto key=lib.current()->coverKey;
+    auto key=lib.current()->coverKey();
     require(covers::validKey(key) && !lib.current()->storedCover.length,"keep only content address");
     require(fs::file_size(state)<4096 && oldSize>10000000,"bounded playlist size");
     int files=0;
@@ -85,8 +85,8 @@ static void run(const fs::path& dir) {
     }
     require(files==2,"six tracks share two covers");
     for (int i=0;i<6;++i) {
-        const auto& t=lib.singles.items[i];
-        require((t.coverKey==key)==(i!=4),"different cover gets separate key");
+        const auto& t=lib.defaultAlbum().items[i];
+        require((t.coverKey()==key)==(i!=4),"different cover gets separate key");
         checkImage(lib.coverFor(t),640,320);
     }
     const auto jpg=cache/(key+".jpg");
@@ -94,17 +94,17 @@ static void run(const fs::path& dir) {
     auto compressed=covers::thumbnail(bitmap);
     require(covers::store(state,compressed)==key && fs::last_write_time(jpg)==stamp,"duplicate does not rewrite");
     auto id=lib.create(L"新专辑").id;
-    lib.move({Library::singlesId,0},{id,0});
-    lib.move({Library::singlesId,3},{Library::singlesId,0});
+    lib.move({lib.defaultId,0},{id,0});
+    lib.move({lib.defaultId,3},{lib.defaultId,0});
     require(lib.activeId==id && lib.save(state),"save moved cover references");
     Library restored;
     restored.load(state);
-    require(!restored.hasInlineCovers() && restored.current() && restored.current()->coverKey==key &&
+    require(!restored.hasInlineCovers() && restored.current() && restored.current()->coverKey()==key &&
             restored.coverFor(*restored.current())==compressed && !restored.current()->level.measured() &&
             restored.match.enabled && !restored.match.reference,"restore artwork without stale 3.7 level");
-    auto& changed=restored.singles.items.front();
+    auto& changed=restored.defaultAlbum().items.front();
     changed.updateStamp({33,999});
-    require(changed.coverKey.empty() && !changed.coverKnown && restored.coverFor(changed).empty(),
+    require(changed.coverKey().empty() && !changed.coverKnown && restored.coverFor(changed).empty(),
             "file replacement invalidates index");
     require(!covers::validKey(std::string(64,'z')) && covers::load(state,"../other.jpg").empty(),"safe cache key");
     std::ofstream(jpg,std::ios::binary)<<"corrupt";

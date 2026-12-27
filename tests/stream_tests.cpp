@@ -1,11 +1,13 @@
 #include "player.h"
 #include "pcm_reader.h"
+#include "seek_index.h"
 #include "levels.h"
 #include <winrt/base.h>
 #include <winioctl.h>
 #include <psapi.h>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 
@@ -16,6 +18,35 @@ constexpr double duration=double(dataBytes)/(4*rate);
 
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+// Exercise the tail lookup even on hosts without Web Media Extensions.
+void oggPages(const fs::path& file) {
+    auto page=[](uint64_t granule,uint32_t serial,uint32_t index,bool last) {
+        std::string bytes(27,0);
+        bytes.replace(0,4,"OggS");
+        bytes[5]=last?4:0;
+        std::memcpy(bytes.data()+6,&granule,8);
+        std::memcpy(bytes.data()+14,&serial,4);
+        std::memcpy(bytes.data()+18,&index,4);
+        bytes[26]=static_cast<char>(255);
+        bytes.append(254,static_cast<char>(255));
+        bytes.push_back(1);
+        bytes.append(254*255+1,'X');
+        return bytes;
+    };
+    const auto prior=page(6*rate+312,9,18,false);
+    auto last=page(10*rate+312,9,19,true);
+    auto limit=[&] {
+        std::ofstream(file,std::ios::binary)<<prior<<last;
+        return oggSeekLimit(file,10,rate);
+    };
+    require(limit()==6,"two large Ogg pages with Opus pre-skip");
+    last[14]=2;
+    require(limit()==8,"ignore a different logical stream");
+    last[14]=9;
+    last.resize(42);
+    require(limit()==8,"reject truncated Ogg segment table");
 }
 
 // 23 minutes of stereo audio. Only the last MiB contains a signal, so a
@@ -151,6 +182,7 @@ int main() {
     int result=0;
     try {
         require(hwnd!=nullptr,"message window");
+        oggPages(temp/L"pages.ogg");
         auto path=temp/L"long stereo.wav";
         fixture(path);
         exercise(hwnd,path);

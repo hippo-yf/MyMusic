@@ -1,6 +1,7 @@
 #include "app.h"
 #include <algorithm>
-#include <format>
+#include <shobjidl.h>
+#include <winrt/base.h>
 #include <cmath>
 
 namespace {
@@ -33,7 +34,7 @@ void App::placeMini(int x,int y) {
 
 void App::togglePlaylist() {
     if (mini_ || drag_.active()) return;
-    openPanel(Panel::none);
+    if (!floating_.window) openPanel(Panel::none);
     hover_=focus_=pressed_={};
     if (GetCapture()==window_) ReleaseCapture();
 
@@ -92,7 +93,61 @@ void App::restoreSession() {
     }
 }
 
-bool App::saveSession() {
+void App::closePlayer(bool discard) {
+    if (closing_) return;
+    if (drag_.active()) endDrag(false);
+    if (eqGesture_) finishEqGesture(true);
+    if (editingFrequency()) finishFrequency(false);
+    closing_=true;
+    if (!discard && !saveSession()) {
+        closing_=false;
+        if (IsIconic(window_)) ShowWindow(window_,SW_RESTORE);
+        // Closing may have finished pending sorts without refreshing the view.
+        updateRows();
+        popup_={};
+        popup_.action=Action::discardExit;
+        popup_.title=L"播放列表未保存";
+        popup_.message=statePath_.empty()?L"原列表受保护，请另存副本。":L"文件可能正被占用，或目录不可写。";
+        openPanel(Panel::confirm);
+        return;
+    }
+    closeEditor();
+    closeFloating();
+    DestroyWindow(window_);
+}
+
+void App::saveCopyAndClose() {
+    winrt::com_ptr<IFileSaveDialog> dialog;
+    const COMDLG_FILTERSPEC filter{L"MyMusic 播放列表",L"*.playlist"};
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(dialog.put()))) ||
+        FAILED(dialog->SetOptions(FOS_FORCEFILESYSTEM|FOS_STRICTFILETYPES|FOS_OVERWRITEPROMPT|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR)) ||
+        FAILED(dialog->SetFileTypes(1,&filter)) || FAILED(dialog->SetDefaultExtension(L"playlist")) ||
+        FAILED(dialog->SetFileName(L"MyMusic-恢复.playlist"))) {
+        toast(L"无法打开另存窗口");
+        return;
+    }
+    const auto hr=dialog->Show(panelHost());
+    if (hr==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+    winrt::com_ptr<IShellItem> result;
+    PWSTR path{};
+    if (FAILED(hr) || FAILED(dialog->GetResult(result.put())) ||
+        FAILED(result->GetDisplayName(SIGDN_FILESYSPATH,&path))) {
+        toast(L"无法选择保存位置");
+        return;
+    }
+    const std::filesystem::path copy=path;
+    CoTaskMemFree(path);
+    if (_wcsicmp(copy.extension().c_str(),L".playlist")!=0) {
+        toast(L"请将副本保存为 .playlist 文件");
+        return;
+    }
+    const auto original=statePath_;
+    statePath_=copy;
+    if (saveSession()) closePlayer(true);
+    else statePath_=original;
+}
+
+bool App::saveSession(bool endingSession) {
     if (statePath_.empty()) return false;
     if (!pendingSorts_.empty()) finishMetadataSorts();
     auto& s=lib_.session;
@@ -117,8 +172,8 @@ bool App::saveSession() {
     s.scroll=filter_.active()?unfilteredScroll_:scroll_;
     s.playing=playing() && lib_.current();
     s.position=rememberPosition();
-    if (lib_.save(statePath_)) return true;
-    if (!closing_) toast(L"无法保存列表，请检查目录写入权限");
+    if (lib_.save(statePath_,endingSession)) return true;
+    if (!closing_ && !endingSession) toast(L"无法保存列表，请检查目录写入权限");
     return false;
 }
 
@@ -153,7 +208,8 @@ void App::requestDetails(int id,int index,bool showInfo) {
                         // A replacement can be detected by a tag request
                         // before the directory monitor reports the new stamp.
                         if (track.cached) track.updateStamp({info.modified,info.info.bytes});
-                        track.title=info.title.empty()?track.displayName():std::move(info.title);
+                        if (info.title.empty()) track.useFilename();
+                        else track.setTitle(std::move(info.title));
                         track.artist=std::move(info.artist);
                         track.info=info.info;
                         track.modified=info.modified;
@@ -168,6 +224,20 @@ void App::requestDetails(int id,int index,bool showInfo) {
                     warming_=true;
                     if (!info.albumOnly || group->sorting.field==SortField::album) queueMetadataSort(*group);
                 }
+                // Tag reads complete in batches. Off-screen tracks should not
+                // repaint the player or interrupt an unrelated floating tool.
+                if (&track==lib_.current()) refreshSurface(false);
+                else if (ui_.hasList()) {
+                    const auto area=ui_.scrollArea();
+                    const int first=std::max(0,ui_.rowAt(area.top,scroll_));
+                    const int last=std::min(int(rows_.size()),ui_.rowAt(area.bottom,scroll_)+1);
+                    const Row row{id,static_cast<int>(it-group->items.begin())};
+                    for (int i=first;i<last;++i) {
+                        if (rows_[i]==row) {refreshList();break;}
+                    }
+                }
+                if (panel_==Panel::info && popup_.row.group==id && samePath(popup_.trackPath,path))
+                    refreshSurface(floating_.window!=nullptr);
             }
         }
         warmCache();
@@ -180,8 +250,8 @@ void App::warmCache(bool reset) {
         warming_=false;
     }
     // Keep the queue short so an explicitly selected song can always jump ahead.
-    while (pendingTags_<6 && warmGroup_<=lib_.groups.size()) {
-        auto& list=warmGroup_?lib_.groups[warmGroup_-1]:lib_.singles;
+    while (pendingTags_<6 && warmGroup_<lib_.groups.size()) {
+        auto& list=lib_.groups[warmGroup_];
         if (warmTrack_>=list.items.size()) {++warmGroup_;warmTrack_=0;continue;}
         size_t index=warmTrack_++;
         auto& track=list.items[index];
@@ -226,7 +296,11 @@ void App::finishMetadataSorts() {
         refreshList();
     }
     if (changed && !closing_) {
-        // Unfiltered rows retain their geometry after a metadata sort.
+        // A sort can change the digit count of the pinned ordinal.
+        if (!filter_.active()) {
+            layout();
+            hover_=cursorHit();
+        }
         if (focus_.control==Control::row) focus_={};
         if (!opening_) scheduleLevels();
         SetTimer(window_,cacheTimer,900,nullptr);
@@ -241,48 +315,61 @@ void App::updateCaption() {
 }
 
 void App::updateCover() {
+    imports_.cancelCover();
     updateCaption();
     loadLyrics();
     auto item=lib_.current();
-    auto image=item?lib_.coverFor(*item):ImageBytes{};
-    if (item && (item->storedCover.length || !item->coverKey.empty()) && image.empty()) {
-        item->coverKnown=false;
-        item->coverKey.clear();
+    if (!item) {
+        g_.changeCover({});
+        return;
     }
-    g_.changeCover(std::move(image));
-    if (!item || item->unavailable) return;
-    requestDetails(lib_.activeId,lib_.active()->current,true);
-    if (item->coverKnown) return;
-    auto path=item->path;
-    imports_.cover(path,statePath_,[this,path,id=lib_.activeId,stamp=FileStamp{item->modified,item->info.bytes}](ImageBytes jpeg,std::string key) {
-        auto group=lib_.find(id);
-        if (!group) return;
-        auto it=std::find_if(group->items.begin(),group->items.end(),[&](auto& track){return samePath(track.path,path);});
-        if (it==group->items.end() || &*it!=lib_.current() ||
-            (stamp.modified && stamp!=FileStamp{it->modified,it->info.bytes})) return;
-        it->storedCover={};
-        it->coverKey=std::move(key);
-        it->coverKnown=jpeg.empty() || !it->coverKey.empty();
-        g_.changeCover(std::move(jpeg));
-        SetTimer(window_,cacheTimer,1800,nullptr);
+    const int id=lib_.activeId;
+    if (!item->unavailable) requestDetails(id,lib_.active()->current,true);
+    // Keep the same album's decoded artwork. Read other cache files on
+    // the worker, except for legacy inline data tied to the migration.
+    if (g_.showingCover(item->coverKey())) return;
+    if (item->storedCover.length) {
+        auto image=lib_.coverFor(*item);
+        if (image.empty()) item->coverKnown=false;
+        g_.changeCover(std::move(image));
+    } else g_.changeCover({});
+    if (item->coverKey().empty() && (item->coverKnown || item->unavailable)) return;
+    const auto path=item->path;
+    const FileStamp stamp{item->modified,item->info.bytes};
+    imports_.cover(item->unavailable?std::filesystem::path{}:path,statePath_,item->coverKey(),
+                   [this,path,id,stamp](ImageBytes jpeg,std::string key) {
+        auto group=lib_.active();
+        auto current=lib_.current();
+        if (!current || group->id!=id || !samePath(current->path,path) ||
+            (stamp.modified && stamp!=FileStamp{current->modified,current->info.bytes})) return;
+        const bool hit=!key.empty() && key==current->coverKey();
+        if (!hit) {
+            current->storedCover={};
+            const auto previous=group->current?&group->items[group->current-1]:nullptr;
+            current->setCoverKey(std::move(key),previous);
+            SetTimer(window_,cacheTimer,1800,nullptr);
+        }
+        current->coverKnown=!current->coverKey().empty() || (jpeg.empty() && !current->unavailable);
+        g_.changeCover(std::move(jpeg),current->coverKey());
+        refreshSurface(false);
     });
 }
 
 void App::refreshGroup(int id) {
     auto group=lib_.find(id);
     if (!group || refreshing_.contains(id)) return;
-    if (group->folders.empty() && group->items.empty()) {
-        toast(id==Library::singlesId?L"列表中没有独立单曲":L"这张专辑还没有文件或文件夹");
+    if (!group->hasSources()) {
+        toast(L"这张专辑还没有文件或文件夹");
         return;
     }
     refreshing_.insert(id);
     monitor_.refresh(id);
-    toast(id==Library::singlesId?L"正在刷新单曲…":L"正在刷新「"+group->name+L"」…");
+    toast(L"正在刷新「"+group->name+L"」…");
 }
 
 void App::changed() {
     bool update=false, watch=false;
-    int start=0,paused=0;
+    Row start;
     for (auto& data:monitor_.drain()) {
         auto list=lib_.find(data.id);
         if (!list) continue;
@@ -295,13 +382,21 @@ void App::changed() {
         const bool resume=playing();
         const auto result=lib_.reconcile(data);
         watch|=result.renamed;
-        if (auto pending=adding_.find(list->id);pending!=adding_.end()) {
-            if (list->size()) {
-                if (pending->second==ImportPlay::paused) {
-                    if (!paused && !player_.active()) paused=list->id;
-                } else if (pending->second==ImportPlay::always || (!start && !lib_.current())) start=list->id;
+        if (adding_.erase(list->id)) {
+            // Adding a folder to an existing album starts a song from that
+            // folder, even if the album already has a playback bookmark.
+            if (auto awaiting=pendingPlay_.extract(list->id)) {
+                const auto& folders=awaiting.mapped();
+                int step=list->mode==Mode::reverse?-1:1;
+                for (int i=list->first();list->valid(i);i+=step) {
+                    const auto& item=list->items[i];
+                    if (item.unavailable || !std::any_of(folders.begin(),folders.end(),
+                            [&](const auto& folder){return folder.contains(item.path);})) continue;
+                    start={list->id,i};
+                    pendingPlay_.clear();
+                    break;
+                }
             }
-            adding_.erase(pending);
             if (data.inaccessible) toast(L"部分路径暂时无法访问，已保留关联");
             else if (!list->size()) toast(L"文件夹已关联，暂未找到音频");
             else if (!result.added) toast(L"文件夹已关联，没有新增曲目");
@@ -311,7 +406,8 @@ void App::changed() {
             if (active && !result) loadLyrics();
             refreshing_.erase(list->id);
             watch|=!data.deleted.empty();
-            auto message=std::format(L"新增 {}  ·  更新 {}  ·  移除 {}",result.added,result.updated,result.removed);
+            auto message=L"新增 "+std::to_wstring(result.added)+L"  ·  更新 "+std::to_wstring(result.updated)+
+                         L"  ·  移除 "+std::to_wstring(result.removed);
             if (data.inaccessible) message+=L"  ·  部分路径离线";
             toast(std::move(message));
         }
@@ -336,6 +432,5 @@ void App::changed() {
         updateCaption();
         SetTimer(window_,cacheTimer,1800,nullptr);
     }
-    if (start) playGroup(start);
-    else if (paused && (!lib_.current() || lib_.targetId==paused)) selectPaused(paused,lib_.find(paused)->first());
+    if (start.group) playGroup(start.group,start.track);
 }

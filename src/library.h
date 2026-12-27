@@ -2,6 +2,7 @@
 #include "sound.h"
 #include "spectrum.h"
 #include "levels.h"
+#include "playlist_binary.h"
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
@@ -63,13 +64,18 @@ struct Track {
     std::wstring title;
     std::wstring artist;
     double duration{};
-    bool requested{};
     AudioInfo info{};
     uint64_t modified{};
-    bool cached{}, coverKnown{}, unavailable{};
-    std::string coverKey;
     AudioLevel level{};
-    bool levelFailed{};
+    bool requested{}, cached{}, coverKnown{}, unavailable{}, levelFailed{}, filenameTitle{};
+    // Adjacent tracks commonly share the same cover. Keep the same immutable
+    // key when decoding a run of references in the portable playlist.
+    std::shared_ptr<const std::string> coverId;
+    const std::string& coverKey() const {
+        static const std::string empty;
+        return coverId?*coverId:empty;
+    }
+    void setCoverKey(std::string key,const Track* previous=nullptr);
     uint64_t fileId{};
     CoverRef storedCover{};
     std::shared_ptr<const LyricSettings> lyricSettings;
@@ -79,7 +85,28 @@ struct Track {
     bool hasAlbum() const { return album && !album->empty(); }
     void setAlbum(std::wstring name,const Track* previous=nullptr);
     bool updateStamp(FileStamp stamp);
-    std::wstring displayName() const {return path.empty()?title:path.stem().wstring();}
+    std::wstring_view nameView() const {
+        if (path.empty()) return title;
+        std::wstring_view name=path.native();
+        name.remove_prefix(name.find_last_of(L"\\/")+1);
+        const auto dot=name.rfind(L'.');
+        return dot && name!=L".."?name.substr(0,dot):name;
+    }
+    std::wstring displayName() const {return std::wstring(nameView());}
+    // Preserve the distinction between an empty tag and a title derived
+    // from the path, without allocating a second copy of every filename.
+    std::wstring_view titleView() const {
+        if (filenameTitle && title.empty()) return nameView();
+        return title;
+    }
+    void useFilename() {
+        std::wstring{}.swap(title);
+        filenameTitle=true;
+    }
+    void setTitle(std::wstring value) {
+        if (!value.empty() && value==nameView()) useFilename();
+        else { title=std::move(value); filenameTitle=false; }
+    }
 };
 
 FileStamp fileStamp(const std::filesystem::path& path);
@@ -125,8 +152,6 @@ public:
     bool expanded = true;
     bool manualOrder{},folderName{};
     TrackSort sorting{};
-    // Number of top-level songs before this header. -1 follows all singles.
-    int singlesBefore=-1;
     std::vector<FolderSource> folders;
     std::set<std::filesystem::path,PathLess> excluded;
     std::vector<Track> items;
@@ -142,6 +167,7 @@ public:
     Mode mode = Mode::order;
 
     int size() const { return static_cast<int>(items.size()); }
+    bool hasSources() const { return !items.empty() || !folders.empty(); }
     bool valid(int index) const { return index >= 0 && index < size(); }
     bool needsDetails(const Track& item,bool showInfo=false) const {
         const bool needAlbum=showInfo || (!manualOrder && sorting.field==SortField::album);
@@ -186,7 +212,7 @@ struct PlaylistFilter {
     }
 };
 
-// An insertion gap in the top-level rows (group 0) or a named collection.
+// Group 0 is an insertion gap between albums. Tracks always belong to an album.
 struct DropSlot {
     int group{}, index=-1;
     bool valid() const { return index>=0; }
@@ -215,7 +241,7 @@ struct Session {
     int lightTheme{}, darkTheme{defaultTheme};
     int spectrumBands{spectrum::initial};
     spectrum::Style spectrumStyle{spectrum::Style::mirror};
-    bool showSpectrum{true},showLyrics{true};
+    bool showSpectrum{true},showLyrics{true},flatSpectrum{};
     static constexpr int minLyricSize=12,defaultLyricSize=16,maxLyricSize=24;
     int lyricSize{defaultLyricSize};
     int spectrumHeight{spectrum::mainHeight.initial};
@@ -225,13 +251,9 @@ struct Session {
 
 class Library {
 public:
-    // Zero means no active playback, positive IDs identify named collections.
-    static constexpr int singlesId=-1;
-    Library();
-    Playlist singles;
     std::vector<Playlist> groups;
-    // Selecting or collapsing a header never changes playback.
-    int activeId{}, targetId{};
+    // The default album keeps its identity through a rename or reorder.
+    int activeId{}, targetId{}, defaultId{};
     Mode mode = Mode::order;
     double rate = 1., volume = .65;
     VolumeMatch match;
@@ -245,6 +267,11 @@ public:
     Session session;
 
     Playlist& create(std::wstring name);
+    // Only committed file imports and drops may create the default album.
+    Playlist& defaultAlbum();
+    // Return the first requested song's album and leave only new files in paths.
+    Row matchOpenFiles(Paths& paths) const;
+    void restoreSingles(Playlist singles,size_t preceding);
     Playlist* find(int id);
     Playlist* active() { return find(activeId); }
     void activate(int id);
@@ -260,13 +287,17 @@ public:
     ImageBytes coverFor(const Track& track) const;
     bool hasInlineCovers() const { return hasInline_; }
     bool load(const std::filesystem::path& file);
-    bool save(const std::filesystem::path& file);
+    bool save(const std::filesystem::path& file,bool keepRecovery=false);
 private:
-    void singleRemoved(int index);
+    Playlist& insertDefault(Playlist list,size_t preceding);
     bool loadText(std::istream& in,const std::filesystem::path& file);
+    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter };
+    PlaylistEncoding playlistEncoding() const;
     int nextId_ = 1;
     std::optional<Bands> initialEqSource_;
     std::filesystem::path legacyFile_,backupFile_,coverFile_,protectedFile_;
     FileStamp coverStamp_{};
+    playlist_file::Fingerprints savedBlocks_;
     bool hasInline_{};
+    std::optional<PlaylistEncoding> loadedEncoding_;
 };

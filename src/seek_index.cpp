@@ -9,6 +9,7 @@
 #include <winrt/base.h>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -143,6 +144,47 @@ uint64_t flacSample(const BYTE* p,unsigned block) {
     if (crc!=p[end]) return UINT64_MAX;
     return (p[1]&1)?number:number*block;
 }
+}
+
+double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate) {
+    // Web Media Extensions can timestamp the final page relative to the
+    // requested position. Find its real start from two adjacent granules.
+    // Each page fits in one 64 KiB window, regardless of track length.
+    if (!rate || duration<=0) return 0;
+    File file(path);
+    Window bytes(file.handle.get(),file.size);
+    struct Page {uint64_t granule; uint32_t serial,sequence;};
+    uint64_t end=file.size;
+    auto previous=[&](Page& page,bool last) {
+        const auto size=static_cast<unsigned>(std::min<uint64_t>(end,blockSize));
+        if (size<27) return false;
+        const auto data=bytes.get(end-size,size);
+        if (!data) return false;
+        for (unsigned i=size-26;i--;) {
+            const auto p=data+i;
+            // Ignore the continuation bit. The last page must have EOS.
+            if (*p!='O' || std::memcmp(p,"OggS",4) || p[4] || (p[5]&0xfe)!=(last?4:0)) continue;
+            unsigned length=27+p[26];
+            if (length>size-i) continue;
+            for (unsigned j=0;j<p[26];++j) length+=p[27+j];
+            if (length!=size-i) continue;
+            // Little-endian fields, possibly unaligned.
+            std::memcpy(&page.granule,p+6,8);
+            std::memcpy(&page.serial,p+14,4);
+            std::memcpy(&page.sequence,p+18,4);
+            end-=length;
+            return true;
+        }
+        return false;
+    };
+    Page last{},prior{};
+    if (!previous(last,true) || !previous(prior,false) || last.serial!=prior.serial ||
+        last.sequence!=prior.sequence+1 || last.granule<=prior.granule ||
+        std::abs(static_cast<double>(last.granule)-duration*rate)>65536 ||
+        last.granule-prior.granule>255ull*std::max(4096u,rate/8))
+        return std::max(0.,duration-2.); // Unknown layout or inconsistent timestamps.
+    const double tail=static_cast<double>(last.granule-prior.granule)/rate;
+    return std::max(0.,duration-tail);
 }
 
 std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& path,std::stop_token stop) {

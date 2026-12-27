@@ -1,8 +1,10 @@
 #include "player.h"
 #include "effect.h"
+#include "fir.h"
 #include "pcm_reader.h"
 #include "audio_frames.h"
 #include <winrt/Windows.Media.Render.h>
+#include <roapi.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -20,20 +22,76 @@ struct Player::Media {
     AudioDeviceOutputNode output{nullptr};
     AudioFrameInputNode input{nullptr};
     effects::Chain eq;
+    FirKernel firKernel;
     std::atomic<bool> ready{};
     std::mutex mutex;
     std::condition_variable_any wake;
-    unsigned sampleRate{},channels{};
+    unsigned sampleRate{},channels{},mixRate{};
     double duration{};
-    uint64_t submitted{},generation{};
+    uint64_t decoded{},submitted{},generation{},queueRevision{};
     bool playing{},lastBlock{},analyzeSpectrum{true};
     double speed{1};
     spectrum::Timeline visual;
-    std::jthread worker;
+    std::stop_source cancel;
+
+    // Only high-rate FIR drags need a separate designer. One active job,
+    // one replaceable request, and one completed result per stream.
+    std::condition_variable_any previewWake;
+    std::optional<Bands> pending;
+    std::optional<FirKernel> completedFir;
+    uint64_t previewEpoch{};
+    std::jthread designer;
+
+    void cancelPreview() {
+        ++previewEpoch;
+        pending.reset();
+        completedFir.reset();
+    }
+
+    void queuePreview(const Bands& target,HWND hwnd,WPARAM id) {
+        if (!designer.joinable()) designer=std::jthread([this,hwnd,id](std::stop_token stop) {
+            std::unique_lock lock(mutex);
+            while (previewWake.wait(lock,stop,[&]{return pending.has_value();})) {
+                if (stop.stop_requested()) break;
+                const auto curve=*pending;
+                const auto epoch=previewEpoch;
+                const auto rate=firRate(speed);
+                pending.reset();
+                lock.unlock();
+                FirKernel kernel;
+                HRESULT hr=S_OK;
+                try {kernel=designFir(curve,rate);}
+                catch (...) {hr=winrt::to_hresult();}
+                lock.lock();
+                if (stop.stop_requested() || epoch!=previewEpoch) continue;
+                if (FAILED(hr)) {
+                    PostMessageW(hwnd,failed,id,hr);
+                    continue;
+                }
+                const bool notify=!completedFir;
+                completedFir=std::move(kernel);
+                if (notify) PostMessageW(hwnd,previewReady,id,0);
+            }
+        });
+        pending=target;
+        eq.current=target; // FIR to FIR keeps all native sections disabled.
+        previewWake.notify_one();
+    }
+
+    // FIR processing precedes AudioGraph's pitch-changing resampler.
+    unsigned firRate(double factor) const {
+        return std::max(1u,static_cast<unsigned>(std::llround(sampleRate*factor)));
+    }
+
+    void requeue() {
+        const auto queued=input.QueuedSampleCount();
+        input.DiscardQueuedFrames();
+        submitted-=std::min(submitted,queued);
+        ++queueRevision;
+        wake.notify_one();
+    }
 
     ~Media() {
-        worker.request_stop();
-        if (worker.joinable()) worker.join();
         try { if (graph) graph.Close(); }
         catch (const winrt::hresult_error&) {}
     }
@@ -50,14 +108,16 @@ struct Player::Media {
         if (graphResult.Status()!=AudioGraphCreationStatus::Success)
             throw winrt::hresult_error(graphResult.ExtendedError());
         graph=graphResult.Graph();
+        mixRate=graph.EncodingProperties().SampleRate();
         if (stop.stop_requested()) return;
         auto device=graph.CreateDeviceOutputNodeAsync().get();
         if (device.Status()!=AudioDeviceNodeCreationStatus::Success)
             throw winrt::hresult_error(device.ExtendedError());
+        if (stop.stop_requested()) return;
         output=device.DeviceOutputNode();
         input=frames::createInput(graph,sampleRate,channels);
         eq=effects::attach(graph,input);
-        input.OutgoingGain(std::clamp(volume,0.,1.));
+        effects::setVolume(eq,std::clamp(volume,0.,1.));
         input.AddOutgoingConnection(output);
         graph.UnrecoverableErrorOccurred([hwnd,id](auto&&,auto&&) {
             PostMessageW(hwnd,failed,id,E_FAIL);
@@ -67,136 +127,230 @@ struct Player::Media {
         // Bound both bytes and time, including while paused or awaiting a level result.
         std::array<float,PcmReader::blockBytes/sizeof(float)> scratch;
         const size_t framesPerBlock=std::min<size_t>(std::max(1u,sampleRate/10),scratch.size()/channels);
-        const size_t limit=std::min<size_t>(16*framesPerBlock,maxQueueBytes/(channels*sizeof(float)));
+        // Budget for up to five device blocks and one partially consumed
+        // dry block in addition to the unplayed samples. A decoded block
+        // is at most 64 KiB, so even the largest layout fits the budget.
+        const size_t budget=maxQueueBytes/(channels*sizeof(float));
+        const size_t limit=std::min(16*framesPerBlock,budget-6*framesPerBlock);
         const auto block=std::span<float>(scratch).first(framesPerBlock*channels);
-        // A hidden graph skips FFT work. Keep only the latest half-queue
-        // of decoded samples to catch up on reopening, without seeking.
-        // Split the same byte budget between the device and this history.
-        constexpr size_t deferredBlocks=8;
-        struct Block {uint64_t first; std::vector<float> pcm; bool last;};
-        std::deque<Block> deferred;
-        std::optional<spectrum::Analyzer> analyzer;
-        auto analyze=[&](uint64_t first,std::span<const float> samples,bool last) {
-            if (!analyzer) {
-                analyzer.emplace(sampleRate,channels);
-                analyzer->reset(first);
-            }
-            return analyzer->push(samples,last);
+        // Retain dry PCM until the graph consumes it. This lets us move the
+        // processing boundary on a mode switch without seeking the decoder.
+        struct Block {
+            uint64_t first;
+            std::vector<float> pcm;
+            bool last,analyzed;
         };
+        std::deque<Block> dry;
+        // Decode into the next dry block directly. The most recently
+        // consumed allocation becomes the next decoder buffer.
+        std::vector<float> recycled;
+        std::optional<spectrum::Analyzer> analyzer;
+        FirConvolver convolver;
         bool completed=false;
-        uint64_t serial=0;
+        uint64_t serial=0,revision=0;
         std::unique_lock lock(mutex);
         while (!stop.stop_requested()) {
             if (serial!=generation) {
                 serial=generation;
                 completed=false;
-                deferred.clear();
+                dry.clear();
                 analyzer.reset();
+                convolver={};
                 // Some Windows decoders reject seeks to the exact duration.
-                // At the right edge the next graph start should finish immediately.
                 if (duration>0 && submitted==static_cast<uint64_t>(std::llround(duration*sampleRate))) {
                     lastBlock=true;
                     PostMessageW(hwnd,buffered,id,0);
                     continue;
                 }
-                const auto first=submitted;
-                const double target=static_cast<double>(first)/sampleRate;
+                const double target=static_cast<double>(submitted)/sampleRate;
                 lock.unlock();
                 file.seek(target);
                 lock.lock();
                 continue;
             }
+            if (revision!=queueRevision) {
+                revision=queueRevision;
+                convolver={};
+            }
             const bool visible=analyzeSpectrum;
-            if (!visible) analyzer.reset();
-            else if (!deferred.empty()) {
-                auto prior=std::move(deferred.front());
-                deferred.pop_front();
+            const auto queued=input.QueuedSampleCount();
+            const auto position=submitted-std::min(queued,submitted);
+            const auto ahead=decoded-position;
+            while (!dry.empty() && dry.front().first+dry.front().pcm.size()/channels<=position) {
+                recycled=std::move(dry.front().pcm);
+                dry.pop_front();
+            }
+
+            // Only the short device queue has already gone through the FIR.
+            // Keep the rest of the normal read-ahead available for live edits.
+            const bool fir=eq.current.mode==EqMode::minimumPhaseFir;
+            // Below 1x, shrinking the queue with speed can starve the
+            // resampler, even while Windows keeps accepting more frames.
+            const auto chunk=fir?std::max<size_t>(1,static_cast<size_t>(sampleRate*std::max(1.,speed)*.020)):framesPerBlock;
+            const auto target=fir?std::min(3*chunk,4*framesPerBlock):2*framesPerBlock;
+            if (submitted<decoded && queued<target && (!fir || playing)) {
+                auto it=std::find_if(dry.begin(),dry.end(),[&](const Block& b) {
+                    return submitted<b.first+b.pcm.size()/channels;
+                });
+                if (it==dry.end() || submitted<it->first) winrt::throw_hresult(E_UNEXPECTED);
+                const auto offset=static_cast<size_t>(submitted-it->first)*channels;
+                auto data=std::span(it->pcm).subspan(offset);
+                data=data.first(std::min(data.size(),chunk*channels));
+                const auto kernel=firKernel;
                 lock.unlock();
-                auto slices=analyze(prior.first,prior.pcm,prior.last);
+                std::span<const float> samples=data;
+                if (kernel) {
+                    auto filtered=block.first(data.size());
+                    std::copy(data.begin(),data.end(),filtered.begin());
+                    convolver.process(filtered,channels,kernel);
+                    samples=filtered;
+                } else if (fir) convolver={};
+                auto frame=frames::makeFrame(samples);
                 lock.lock();
-                if (serial==generation) visual.add(slices);
+                if (stop.stop_requested() || serial!=generation || revision!=queueRevision) continue;
+                input.AddFrame(frame);
+                submitted+=data.size()/channels;
+                if (!ready) {
+                    ready=true;
+                    PostMessageW(hwnd,opened,id,0);
+                    if (lastBlock) PostMessageW(hwnd,buffered,id,0);
+                }
                 continue;
             }
-            const auto queued=input.QueuedSampleCount();
-            const auto capacity=visible?limit:limit/2;
-            if (!lastBlock && queued<=capacity-framesPerBlock) {
-                // Disk I/O and decoding must never hold the UI's state lock.
-                const auto first=submitted;
+            // Analyze the original samples. When reopening a hidden spectrum,
+            // catch up from the same dry queue without another file read.
+            if (!visible) analyzer.reset();
+            else {
+                auto it=std::find_if(dry.begin(),dry.end(),[](const Block& b){return !b.analyzed;});
+                if (it!=dry.end()) {
+                    lock.unlock();
+                    if (!analyzer) {
+                        analyzer.emplace(sampleRate,channels);
+                        analyzer->reset(it->first);
+                    }
+                    auto slices=analyzer->push(it->pcm,it->last);
+                    it->analyzed=true;
+                    lock.lock();
+                    if (serial==generation) visual.add(slices);
+                    continue;
+                }
+            }
+            const auto capacity=visible?limit:std::min(8*framesPerBlock,budget/2);
+            if (!lastBlock && ahead<=capacity-framesPerBlock) {
                 lock.unlock();
-                const size_t count=file.read(block,stop);
-                auto frame=count?frames::makeFrame(block.first(count)):AudioFrame{nullptr};
-                std::span<const spectrum::Slice> slices;
-                if (visible) slices=analyze(first,block.first(count),file.atEnd());
-                else if (count) {
-                    if (deferred.size()==deferredBlocks) deferred.pop_front();
-                    auto data=block.first(count);
-                    deferred.push_back({first,{data.begin(),data.end()},file.atEnd()});
-                } else if (!deferred.empty()) deferred.back().last=true;
+                recycled.resize(block.size());
+                const size_t count=file.read(recycled,stop);
+                recycled.resize(count);
+                const bool last=file.atEnd();
+                // A block-aligned stream may only report EOF on an empty
+                // read. Finish the final spectrum window in that case too.
+                std::span<const spectrum::Slice> tail;
+                if (!count && last && analyzer) tail=analyzer->push({},true);
                 lock.lock();
                 if (stop.stop_requested() || serial!=generation) continue;
-                visual.add(slices);
                 if (count) {
-                    input.AddFrame(frame);
-                    submitted+=count/channels;
-                    if (!ready) {
-                        ready=true;
-                        PostMessageW(hwnd,opened,id,0);
-                    }
+                    dry.push_back({decoded,std::move(recycled),last,false});
+                    decoded+=count/channels;
+                } else if (last) {
+                    if (!dry.empty()) dry.back().last=true;
+                    visual.add(tail);
                 }
-                if (file.atEnd()) {
-                    if (!ready) winrt::throw_hresult(E_FAIL);
+                if (last) {
+                    if (dry.empty() && !ready) winrt::throw_hresult(E_FAIL);
                     lastBlock=true;
-                    PostMessageW(hwnd,buffered,id,0);
+                    if (ready) PostMessageW(hwnd,buffered,id,0);
                 }
                 continue;
             }
-            if (playing && lastBlock && !queued && !completed) {
+            if (playing && lastBlock && !ahead && !completed) {
                 completed=true;
                 PostMessageW(hwnd,ended,id,static_cast<LPARAM>(serial));
             }
             const bool wasPlaying=playing;
             const double rate=speed;
-            auto changed=[&]{return serial!=generation || playing!=wasPlaying || visible!=analyzeSpectrum || speed!=rate;};
+            auto changed=[&]{return serial!=generation || revision!=queueRevision ||
+                                    playing!=wasPlaying || visible!=analyzeSpectrum || speed!=rate;};
             if (!playing || completed) wake.wait(lock,stop,changed);
             else {
-                // Wake when another block should fit, or close to the end.
-                // Commands, including seeks and speed changes, interrupt this wait.
-                const auto remaining=lastBlock?queued:queued-(capacity-framesPerBlock);
+                const auto refill=submitted<decoded?queued-target+1:queued;
+                const auto remaining=lastBlock?refill:std::min(refill,ahead-(capacity-framesPerBlock));
                 const int delay=static_cast<int>(std::clamp(1000.*remaining/(sampleRate*rate)-3.,5.,90.));
                 wake.wait_for(lock,stop,std::chrono::milliseconds(delay),changed);
             }
         }
     }
 
-    void prepare(std::wstring path,double volume,HWND hwnd,WPARAM id) {
-        worker=std::jthread([this,path=std::move(path),volume,hwnd,id](std::stop_token stop) {
+};
+
+// Only the latest pending open matters. One worker owns all decoder lifetimes,
+// so rapid skips neither join the old decoder on the UI thread nor create an
+// unbounded number of audio graphs. Explicit stop still releases the file.
+struct Player::Worker {
+    struct Request {
+        std::shared_ptr<Media> media;
+        std::wstring path;
+        double volume;
+        HWND window;
+        WPARAM id;
+    };
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::optional<Request> pending;
+    std::jthread thread{[this](std::stop_token quit){run(quit);}};
+
+    void submit(Request request) {
+        std::lock_guard lock(mutex);
+        pending=std::move(request);
+        wake.notify_one();
+    }
+
+    void run(std::stop_token quit) {
+        const auto initialized=RoInitialize(RO_INIT_MULTITHREADED);
+        while (!quit.stop_requested()) {
+            std::unique_lock lock(mutex);
+            if (!wake.wait(lock,quit,[&]{return pending.has_value();})) break;
+            auto job=std::move(*pending);
+            pending.reset();
+            lock.unlock();
+            const auto stop=job.media->cancel.get_token();
+            if (stop.stop_requested()) continue;
             try {
-                winrt::init_apartment();
-                struct Uninit { ~Uninit(){winrt::uninit_apartment();} } uninit;
-                stream(stop,path,volume,hwnd,id);
+                winrt::check_hresult(initialized);
+                job.media->stream(stop,job.path,job.volume,job.window,job.id);
             } catch (...) {
-                if (!stop.stop_requested()) PostMessageW(hwnd,failed,id,winrt::to_hresult().value);
+                if (!stop.stop_requested())
+                    PostMessageW(job.window,failed,job.id,winrt::to_hresult().value);
             }
-        });
+        }
+        if (SUCCEEDED(initialized)) RoUninitialize();
     }
 };
 
 Player::Player(HWND window) : window_(window) {}
 Player::~Player() { close(); }
 
-void Player::close() noexcept {
+void Player::close(bool waitForRelease) noexcept {
     ++request_;
-    media_.reset();
+    // Silence the old graph immediately. Give up the UI reference before
+    // waking the worker so the graph is normally released in its apartment.
+    if (media_) {
+        if (media_->ready && media_->playing) play(false);
+        auto cancel=media_->cancel;
+        media_.reset();
+        cancel.request_stop();
+    }
+    if (waitForRelease) worker_.reset();
 }
 
 HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum) noexcept {
-    close();
+    close(false);
     try {
         if (GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES)
             return HRESULT_FROM_WIN32(GetLastError());
-        media_=std::make_unique<Media>();
+        if (!worker_) worker_=std::make_unique<Worker>();
+        media_=std::make_shared<Media>();
         media_->analyzeSpectrum=analyzeSpectrum;
-        media_->prepare(path,volume,window_,request_);
+        worker_->submit({media_,path,volume,window_,request_});
         return S_OK;
     } catch (...) {
         auto hr=winrt::to_hresult();
@@ -238,7 +392,7 @@ HRESULT Player::seek(double seconds) noexcept {
         std::lock_guard lock(m.mutex);
         m.input.DiscardQueuedFrames();
         m.visual.clear();
-        m.submitted=std::llround(std::clamp(seconds,0.,m.duration)*m.sampleRate);
+        m.decoded=m.submitted=std::llround(std::clamp(seconds,0.,m.duration)*m.sampleRate);
         m.lastBlock=false;
         ++m.generation;
         m.wake.notify_one();
@@ -250,18 +404,68 @@ HRESULT Player::setRate(double rate) noexcept {
     if (!media_ || !media_->ready) return E_UNEXPECTED;
     try {
         const auto next=std::clamp(rate,minRate,maxRate);
-        std::lock_guard lock(media_->mutex);
-        media_->input.PlaybackSpeedFactor(next);
-        media_->speed=next;
-        media_->wake.notify_one();
+        auto& m=*media_;
+        if (m.speed==next) return S_OK;
+        auto kernel=designFir(m.eq.current,m.firRate(next));
+        std::lock_guard lock(m.mutex);
+        m.input.PlaybackSpeedFactor(next);
+        m.cancelPreview();
+        if (!m.playing && m.firKernel!=kernel) m.requeue();
+        m.firKernel=std::move(kernel);
+        m.speed=next;
+        m.wake.notify_one();
         return S_OK;
     } catch (...) { return winrt::to_hresult(); }
 }
 
-HRESULT Player::setBands(const Bands& db) noexcept {
+unsigned Player::eqSampleRate() const noexcept {
+    if (!media_ || !media_->ready) return 48000;
+    return media_->eq.current.mode==EqMode::minimumPhaseFir?media_->firRate(media_->speed):media_->mixRate;
+}
+
+EqResponse Player::response(const Bands& target) const {
+    // During a drag the handles can lead the audio by one design. Draw the
+    // actual response of the kernel submitted to the stream, including bypass.
+    if (target.mode==EqMode::minimumPhaseFir && media_ && media_->ready && media_->eq.current==target)
+        return EqResponse(media_->firKernel);
+    return EqResponse(target,eqSampleRate());
+}
+
+HRESULT Player::applyPreview() noexcept {
+    if (!media_ || !media_->ready) return S_FALSE;
+    try {
+        auto& m=*media_;
+        std::lock_guard lock(m.mutex);
+        if (!m.completedFir) return S_FALSE;
+        if (!m.playing && m.firKernel!=*m.completedFir) m.requeue();
+        m.firKernel=std::move(*m.completedFir);
+        m.completedFir.reset();
+        return S_OK;
+    } catch (...) {return winrt::to_hresult();}
+}
+
+HRESULT Player::setBands(const Bands& db,bool dragging) noexcept {
     if (!media_ || !media_->ready) return E_UNEXPECTED;
     try {
-        effects::adjust(media_->eq, db);
+        auto& m=*media_;
+        // Playback commands are serialized by the UI. Design the new
+        // kernel before taking the queue lock so the worker can keep feeding.
+        if (db==m.eq.current) return S_OK;
+        const auto rate=m.firRate(m.speed);
+        if (dragging && rate>96000 && db.mode==EqMode::minimumPhaseFir && m.eq.current.mode==db.mode) {
+            std::lock_guard lock(m.mutex);
+            m.queuePreview(db,window_,request_);
+            return S_OK;
+        }
+        auto kernel=designFir(db,rate);
+        std::lock_guard lock(m.mutex);
+        const bool changePath=(db.mode==EqMode::minimumPhaseFir)!=(m.eq.current.mode==EqMode::minimumPhaseFir);
+        // A buffer must pass through exactly one of the native and software
+        // paths. Re-submit only on path changes or to update a paused start.
+        if (changePath || (!m.playing && kernel!=m.firKernel)) m.requeue();
+        effects::adjust(m.eq,db);
+        m.cancelPreview();
+        m.firKernel=std::move(kernel);
         return S_OK;
     } catch (...) { return winrt::to_hresult(); }
 }
@@ -270,7 +474,8 @@ HRESULT Player::setVolume(double volume) noexcept {
     if (!media_ || !media_->ready) return E_UNEXPECTED;
     try {
         // The UI master is 0..1, but a peak-checked track correction can boost quiet material.
-        media_->input.OutgoingGain(std::max(volume,0.));
+        std::lock_guard lock(media_->mutex);
+        effects::setVolume(media_->eq,std::max(volume,0.));
         return S_OK;
     } catch (...) { return winrt::to_hresult(); }
 }
@@ -296,6 +501,6 @@ Player::State Player::state() const noexcept {
         auto queued=m.input.QueuedSampleCount();
         auto seconds=static_cast<double>(m.submitted-std::min(m.submitted,queued))/m.sampleRate;
         return {seconds,m.duration,m.input.PlaybackSpeedFactor(),m.playing,m.duration>0,
-                m.input.OutgoingGain(),m.lastBlock,queued*m.channels*sizeof(float)};
+                m.eq.volume,m.lastBlock,(m.decoded-m.submitted+queued)*m.channels*sizeof(float)};
     } catch (...) { return {}; }
 }

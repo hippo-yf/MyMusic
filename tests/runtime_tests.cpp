@@ -1,5 +1,7 @@
 // Exercise the real portable player in isolated folders, without showing it.
 #include <windows.h>
+#include "library.h"
+#include "wave.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -47,6 +49,14 @@ static DWORD player(const fs::path& exe,bool close=false) {
 
 int wmain(int argc,wchar_t** argv) try {
     if (argc!=5) return 2;
+    // Another desktop in this session can hold the single-instance mutex
+    // without exposing a window to FindWindow. Leave that player alone too.
+    if (FindWindowW(L"MyMusic.LocalPlayer",nullptr)) return 77;
+    if (auto instance=OpenMutexW(SYNCHRONIZE,FALSE,L"Local\\MyMusic.LocalPlayer")) {
+        CloseHandle(instance);
+        return 77;
+    }
+    if (GetLastError()==ERROR_ACCESS_DENIED) return 77;
     const auto temp=fs::canonical(fs::temp_directory_path());
     const auto root=temp/(L"MyMusic 更新 "+std::to_wstring(GetCurrentProcessId()));
     require(fs::create_directory(root),"unique update test directory");
@@ -67,10 +77,44 @@ int wmain(int argc,wchar_t** argv) try {
         std::ofstream(other.parent_path()/L"MyMusic.playlist").close();
         // A trailing byte distinguishes this test build without changing its code.
         std::ofstream(exe,std::ios::binary|std::ios::app).put('1');
-        auto unrelated=launch(other),original=launch(exe);
-        require(WaitForInputIdle(original.get(),5000)==0 && WaitForInputIdle(unrelated.get(),5000)==0 &&
-                player(exe)==GetProcessId(original.get()) && player(other)==GetProcessId(unrelated.get()),
-                "two independent players ready");
+        const auto song=other.parent_path()/L"双击 文件 #1.WAV",next=root/L"另一首.wav";
+        makeWave(song);
+        makeWave(next);
+        Library initial;
+        initial.create(L"第一张").append({next});
+        initial.groups.front().expanded=false;
+        initial.create(L"第二张").append({next});
+        initial.activeId=initial.groups.back().id;
+        require(initial.save(playlist),"seed a file in two albums");
+        auto original=launch(exe,L"\""+next.wstring()+L"\"");
+        require(WaitForInputIdle(original.get(),5000)==0 && player(exe)==GetProcessId(original.get()),
+                "primary player ready");
+        auto forward=[&](const fs::path& path,const std::wstring& args) {
+            auto secondary=launch(path,args);
+            DWORD result{};
+            require(WaitForSingleObject(secondary.get(),5000)==WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(secondary.get(),&result) && !result &&
+                    player(exe)==GetProcessId(original.get()) && !player(other),
+                    "secondary exits without creating a second player");
+        };
+        auto opened=[&](const fs::path& file) {
+            const auto title=file.stem().wstring()+L" - MyMusic";
+            for (int i=0;i<200;++i) {
+                auto window=FindWindowW(L"MyMusic.LocalPlayer",title.c_str());
+                DWORD id{};
+                if (window && GetWindowThreadProcessId(window,&id) && id==GetProcessId(original.get())) return true;
+                Sleep(25);
+            }
+            return false;
+        };
+        require(opened(next),"cold launch opens a file");
+        forward(exe,{});
+        require(opened(next),"activation without arguments keeps the selection");
+        forward(other,L"\""+song.filename().wstring()+L"\" \""+next.wstring()+L"\"");
+        require(opened(song),"open relative Unicode path in sender's directory");
+        forward(exe,L"\""+next.wstring()+L"\"");
+        require(opened(next) && fs::file_size(other.parent_path()/L"MyMusic.playlist")==0,
+                "open another file in primary player only");
         sync();
         DWORD current{};
         for (int i=0;i<200 && !current;++i) {
@@ -85,14 +129,23 @@ int wmain(int argc,wchar_t** argv) try {
         sync();
         require(player(exe)==current && fs::file_size(exe.parent_path()/L"README.md")>4,
                 "documentation-only sync keeps the player running");
-        require(player(other)==GetProcessId(unrelated.get()),"other MyMusic.exe was not touched");
         player(exe,true);
+        Library loaded;
+        require(loaded.load(playlist) && loaded.groups.size()==3 && loaded.current() &&
+                loaded.current()->path==next && loaded.active()->name==L"第一张" && loaded.active()->expanded &&
+                loaded.groups.back().items.at(0).path==next && loaded.defaultId==loaded.groups.front().id &&
+                loaded.groups.front().size()==1 && loaded.groups.front().items.front().path==song,
+                "forwarded files reuse the first matching album and only import unknown paths");
+        auto unrelated=launch(other);
+        require(WaitForInputIdle(unrelated.get(),5000)==0 && player(other)==GetProcessId(unrelated.get()),
+                "other portable copy starts after primary exits");
         const auto saved=fs::last_write_time(playlist);
         std::ofstream(exe,std::ios::binary|std::ios::app).put('2');
         require(fs::file_size(exe)>fs::file_size(argv[4]),"changed executable while closed");
         sync();
         require(!player(exe) && fs::file_size(exe)==fs::file_size(argv[4]) &&
                 fs::last_write_time(playlist)==saved,"closed player updates without launch or playlist writes");
+        require(player(other)==GetProcessId(unrelated.get()),"other MyMusic.exe was not touched");
     } catch (...) {
         player(exe,true);
         player(other,true);

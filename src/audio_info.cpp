@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <format>
 
 namespace {
 bool putText(HWND owner,std::wstring_view text) {
@@ -100,14 +99,17 @@ void App::prepareInfo() {
         line(formatInfo(item,narrow?InfoLevel::encoding:InfoLevel::player),t.ink);
         auto duration=L"时长  "+timeLabel(item.duration,true);
         std::wstring details;
-        if (data.bits) details=std::format(L"位深  {} bit",data.bits);
-        if (data.channels) details+=std::format(L"{}声道  {}",details.empty()?L"":L"     ",data.channels);
+        if (data.bits) details=L"位深  "+std::to_wstring(data.bits)+L" bit";
+        if (data.channels) {
+            if (!details.empty()) details+=L"     ";
+            details+=L"声道  "+std::to_wstring(data.channels);
+        }
         if (narrow) {line(duration,t.ink);line(details,t.ink);}
         else line(details.empty()?duration:duration+L"     "+details,t.ink);
-        auto bytes=std::format(L"文件大小  {} 字节",data.bytes);
+        auto bytes=L"文件大小  "+std::to_wstring(data.bytes)+L" 字节";
         std::wstring level;
         if (item.level.audible())
-            level=std::format(L"{} RMS  {:.1f} dBFS",item.level.sampled?L"抽样":L"整曲",20*std::log10(item.level.rms));
+            level=(item.level.sampled?L"抽样 RMS  ":L"整曲 RMS  ")+decimalLabel(20*std::log10(item.level.rms),1)+L" dBFS";
         line(bytes,t.secondary);
         line(level,t.secondary);
         if (!item.title.empty() && item.title!=name) line(L"标签标题  "+item.title,t.secondary);

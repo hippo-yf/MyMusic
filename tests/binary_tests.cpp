@@ -34,9 +34,9 @@ void upgrade(const fs::path& dir) {
     store(file,{});
     require(lib.load(file) && lib.volume==0 && lib.save(file) && lib.load(file) && !fs::exists(backup),
             "empty portable marker and binary without backup");
-    lib.singles.append({L"relative file.mp3",L"relative file 2.flac"});
-    require(lib.save(file) && lib.load(file) && lib.singles.size()==2 &&
-            lib.singles.items[0].path.is_absolute() && lib.singles.items[1].path.is_absolute(),
+    lib.defaultAlbum().append({L"relative file.mp3",L"relative file 2.flac"});
+    require(lib.save(file) && lib.load(file) && lib.defaultAlbum().size()==2 &&
+            lib.defaultAlbum().items[0].path.is_absolute() && lib.defaultAlbum().items[1].path.is_absolute(),
             "relative inputs survive a change of working directory");
     std::ostringstream text;
     text<<"\xEF\xBB\xBFMyMusic3 -2 -2 4 1.5 0.65 5 1 0 0 0 0 0 0 0 0 0 0 0 0 EQ 3 1 -2 3\r\n"
@@ -48,7 +48,7 @@ void upgrade(const fs::path& dir) {
     }
     store(backup,"earlier backup");
     store(file,text.str());
-    require(lib.load(file) && lib.current() && lib.singles.current==1,"migrate text order");
+    require(lib.load(file) && lib.current() && lib.defaultAlbum().current==1,"migrate text order");
     require(lib.save(file) && lib.save(file),"upgrade v3 in place");
     require(contents(backup)=="earlier backup" && contents(backup+L".1")==text.str() &&
             !fs::exists(backup+L".2"),"keep original backups and upgrade once");
@@ -66,15 +66,55 @@ void upgrade(const fs::path& dir) {
     require(!check.save(file) && contents(file)==changed,"do not upgrade over a newer text file");
 }
 
+void migrateBinary(const fs::path& dir) {
+    // Written by the previous 1.3.0 serializer. One album precedes two
+    // manually ordered loose tracks. A different, empty album is targeted.
+    const auto file=dir/L"legacy.playlist";
+    const auto original=contents(fs::path(__FILE__).parent_path()/L"legacy_playlist.bin");
+    require(original.starts_with(playlist_file::magic),"original binary fixture");
+    store(file,original);
+    Library lib;
+    require(lib.load(file) && !lib.session.flatSpectrum && lib.groups.size()==3 && lib.defaultId==lib.groups[1].id &&
+            lib.targetId==lib.groups[2].id && lib.activeId==lib.defaultId &&
+            lib.active()->manualOrder && lib.active()->name==L"默认专辑" &&
+            lib.active()->size()==2 && lib.active()->current==1 && lib.current()->path==L"C:\\test\\曲目二.wav",
+            "legacy loose queue, placement and album selection");
+    require(lib.session.position==8.75 && lib.rate==1.75 && lib.gains==Bands{3,4,5} &&
+            lib.groups[0].resumeSeconds==12.5 &&
+            lib.groups[0].savedPlayback==PlaybackSettings{.75,Bands{2,0,-1},-1},
+            "legacy position and album sound");
+    lib.defaultAlbum().name=L"重命名";
+    lib.groups[2].name=L"默认专辑";
+    require(lib.move({lib.defaultId},{0,3}).group==lib.defaultId && lib.save(file) &&
+            contents(file.native()+L".bak")==original,"preserve the exact pre-migration file");
+    Library restored;
+    require(restored.load(file) && restored.groups.size()==3 && restored.defaultId==restored.groups[2].id &&
+            restored.activeId==restored.defaultId && restored.defaultAlbum().name==L"重命名" &&
+            restored.targetId==restored.defaultId && restored.save(file) && !fs::exists(file.native()+L".bak.1"),
+            "renaming, moving and saving again keep the default album identity");
+    restored.remove(restored.defaultId);
+    require(!restored.defaultId && !restored.activeId && restored.groups.size()==2 &&
+            restored.rows(true).size()==2,"deleting the default leaves ordinary empty albums visible");
+    const int other=restored.groups[1].id;
+    auto& fresh=restored.defaultAlbum();
+    fresh.append({dir/L"single.wav"});
+    require(restored.move({fresh.id,0},{other,0})==Row{other,0} &&
+            restored.rows(true).size()==2 && restored.rows().front().group!=fresh.id,
+            "moving out the last single hides only the default album");
+    fresh.addFolder(dir,false);
+    require(restored.rows(true).size()==3 && restored.rows().front()==Row{fresh.id},
+            "an empty linked folder remains accessible for management");
+}
+
 void large(const fs::path& dir) {
     const auto file=dir/L"large.playlist";
     Library lib;
-    lib.singles.append({dir/L"字幕 🎧.mp3"});
-    lib.singles.items[0].title=std::wstring(90000,L'长')+L"\r\n跨块标题 🎵";
+    lib.defaultAlbum().append({dir/L"字幕 🎧.mp3"});
+    lib.defaultAlbum().items[0].title=std::wstring(90000,L'长')+L"\r\n跨块标题 🎵";
     // Exercise raw fallback with high-entropy UTF-16 code units spanning a
     // full block. The storage layer preserves all code units verbatim.
     std::mt19937 random(7821);
-    for (int i=0;i<80000;++i) lib.singles.items[0].artist.push_back(static_cast<wchar_t>(random()));
+    for (int i=0;i<80000;++i) lib.defaultAlbum().items[0].artist.push_back(static_cast<wchar_t>(random()));
     int removed=lib.create(L"删除").id;
     int first=lib.create(L"空专辑").id;
     lib.remove(removed);
@@ -91,7 +131,6 @@ void large(const fs::path& dir) {
     group.folders={{dir/L"声音",true,999999999999ULL},{dir/L"子目录",false,57}};
     group.excluded.insert(dir/L"声音"/L"跳过.wav");
     group.folderName=group.manualOrder=true;
-    group.singlesBefore=0;
     group.expanded=false;
     constexpr int count=70003; // cross both compression and vector growth boundaries
     group.items.reserve(count);
@@ -108,7 +147,7 @@ void large(const fs::path& dir) {
         t.cached=t.coverKnown=true;
         t.unavailable=i%13==0;
         t.fileId=1000000000000ULL+i;
-        if (i%7) t.coverKey=std::string(64,i%23?'d':'1');
+        if (i%7) t.setCoverKey(std::string(64,i%23?'d':'1'));
         if (i%5==0) t.level={.12,.58,i%2!=0};
     }
     group.select(65536);
@@ -116,37 +155,120 @@ void large(const fs::path& dir) {
     auto data=contents(file);
     require(data.starts_with(playlist_file::magic) && data.size()<count*60,"compressed metadata");
     Library copy;
-    require(copy.load(file) && copy.groups.size()==2 && copy.groups[0].items.empty() &&
-            copy.singles.size()==1 && copy.singles.items[0].title==lib.singles.items[0].title &&
-            copy.singles.items[0].artist==lib.singles.items[0].artist &&
+    require(copy.load(file) && copy.groups.size()==3 && copy.groups[1].items.empty() &&
+            copy.defaultId==copy.groups.front().id &&
+            copy.defaultAlbum().size()==1 && copy.defaultAlbum().items[0].title==lib.defaultAlbum().items[0].title &&
+            copy.defaultAlbum().items[0].artist==lib.defaultAlbum().items[0].artist &&
             copy.session.position==lib.session.position && copy.session.directory==dir &&
             !copy.session.showLyrics && copy.session.lyricSize==23 && copy.session.showSpectrum &&
             copy.session.spectrumWidth==55 && copy.session.miniSpectrumWidth==83 &&
             copy.session.playlistHidden() && copy.session.expanded.width==1197 && copy.session.expanded.dpi==144 &&
             copy.session.expanded.maximized && copy.session.expanded.x==-1080 &&
             copy.session.expanded.y==32 && copy.session.expanded.height==780 &&
-            copy.targetId==copy.groups[0].id && copy.activeId==copy.groups[1].id && copy.current() &&
+            copy.targetId==copy.groups[1].id && copy.activeId==copy.groups[2].id && copy.current() &&
             copy.current()->path==lib.current()->path,"cross-block Unicode and ID remapping");
     const auto& restored=*copy.active();
     require(restored.size()==count && restored.name==group.name && restored.manualOrder && !restored.expanded &&
-            restored.singlesBefore==0 && restored.folderName && restored.excluded==group.excluded &&
+            restored.folderName && restored.excluded==group.excluded &&
             restored.folders.size()==2 && restored.folders[0].recursive && !restored.folders[1].recursive &&
             restored.folders[0].fileId==999999999999ULL && restored.folders[1].root==group.folders[1].root,
             "folder links, ordering, exclusions and collapse");
     for (int i=0;i<count;++i) {
         const auto& a=group.items[i];
         const auto& b=restored.items[i];
-        require(a.path==b.path && a.title==b.title && a.artist==b.artist && a.duration==b.duration &&
+        require(a.path==b.path && a.title==b.titleView() && a.artist==b.artist && a.duration==b.duration &&
                 bool(a.album)==bool(b.album) && (!a.album || *a.album==*b.album) &&
                 b.info.bytes==a.info.bytes && b.info.bitrate==a.info.bitrate && b.info.sampleRate==a.info.sampleRate &&
                 b.info.channels==2 && b.info.bits==24 && a.fileId==b.fileId && a.modified==b.modified &&
-                b.cached && b.coverKnown && a.unavailable==b.unavailable && a.coverKey==b.coverKey && a.level==b.level,
+                b.cached && b.coverKnown && a.unavailable==b.unavailable && a.coverKey()==b.coverKey() && a.level==b.level,
                 "all metadata across compression blocks");
     }
     require(restored.items[2].album==restored.items[3].album && restored.items[2].hasAlbum(),
             "adjacent album tags share one cached name");
+    require(restored.items[2].coverId && restored.items[2].coverId==restored.items[3].coverId,
+            "adjacent covers share one cache key");
+    require(restored.items[2].title.empty() && restored.items[2].titleView()==restored.items[2].nameView(),
+            "filename titles are derived on demand");
     require(copy.save(file) && contents(file)==data,"identical round trip");
+    {
+        winrt::handle lock{CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr)};
+        require(lock && copy.save(file) && contents(file)==data,"unchanged save does not replace the file");
+        copy.active()->items.back().duration+=1;
+        require(!copy.save(file) && contents(file)==data,"changed final block requires a real write");
+    }
+    Library again;
+    require(copy.save(file) && again.load(file) && again.active() &&
+            again.active()->items.back().duration==group.items.back().duration+1,
+            "failed write does not mark a modified list as saved");
     std::cout<<count<<" tracks, "<<data.size()<<" bytes\n";
+}
+
+void customFrequencies(const fs::path& dir) {
+    const auto path=dir/L"frequencies.playlist";
+    const auto backup=path.native()+L".bak";
+    Library plain,lib,copy;
+    const int a=plain.create(L"A").id;
+    plain.create(L"B");
+    plain.activate(a);
+    require(plain.save(path) && lib.load(path) && !lib.gains.customFrequencies(),"read standard EQ layout");
+    const auto before=contents(path);
+    // Both first and second centres have moved past the old second centre.
+    auto curve=lib.gains;
+    require(curve.setFrequency(1,150) && curve.setFrequency(0,110) && curve.setFrequency(7,19001),
+            "custom curve crosses nominal neighbours");
+    lib.userPresets.push_back({L"自选",curve});
+    lib.gains=curve;
+    lib.activate(lib.groups[1].id);
+    lib.eqSource()=curve;
+    lib.gains=curve.resample(3);
+    require(lib.gains.setFrequency(1,1234) && lib.save(path) && copy.load(path),"store custom curves");
+    require(copy.gains==lib.gains && copy.eqSource()==curve && copy.userPresets==lib.userPresets &&
+            copy.groups[0].savedPlayback && copy.groups[0].savedPlayback->gains==curve,
+            "live, inactive, preset and pre-resampling centres survive a restart");
+    require(contents(backup)==before && copy.save(path) && !fs::exists(backup+L".1"),
+            "keep the pre-extension playlist only once");
+    const auto linear=contents(path);
+    require(!copy.gains.cubicSpline && !copy.userPresets.front().gains.cubicSpline,
+            "custom frequencies from older playlists use linear interpolation");
+    copy.gains.cubicSpline=copy.userPresets.front().gains.cubicSpline=true;
+    copy.eqSource()->cubicSpline=copy.groups[0].savedPlayback->gains.cubicSpline=true;
+    Library restored;
+    require(copy.save(path) && restored.load(path) && restored.gains==copy.gains &&
+            restored.eqSource()==copy.eqSource() && restored.userPresets==copy.userPresets &&
+            restored.groups[0].savedPlayback==copy.groups[0].savedPlayback,
+            "spline mode survives a restart on presets, albums and previews");
+    require(contents(backup+L".1")==linear && restored.save(path) && !fs::exists(backup+L".2"),
+            "preserve the last linear-only playlist once before using splines");
+    const auto prior=contents(path);
+    require(restored.gains.mode==EqMode::fittedIir && restored.eqSource()->mode==EqMode::fittedIir &&
+            restored.userPresets.front().gains.mode==EqMode::fittedIir,"unmarked EQ curves default to fitted IIR");
+    restored.gains.mode=restored.eqSource()->mode=EqMode::minimumPhaseFir;
+    restored.groups[0].savedPlayback->gains.mode=restored.userPresets.front().gains.mode=EqMode::cascade;
+    restored.session.flatSpectrum=true;
+    require(restored.save(path) && copy.load(path) && copy.gains==restored.gains && copy.session.flatSpectrum &&
+            copy.eqSource()==restored.eqSource() && copy.userPresets==restored.userPresets &&
+            copy.groups[0].savedPlayback==restored.groups[0].savedPlayback,
+            "independent filters, spline and frequencies survive a restart together");
+    require(contents(backup+L".2")==prior && copy.save(path) && !fs::exists(backup+L".3"),
+            "preserve a compatible copy before saving filter choices");
+}
+
+void spectrumShape(const fs::path& dir) {
+    const auto file=dir/L"spectrum.playlist";
+    const auto backup=file.native()+L".bak";
+    Library original,flat,copy;
+    original.session.spectrumStyle=spectrum::Style::wave;
+    original.session.spectrumWidth=64;
+    require(original.save(file) && flat.load(file) && !flat.session.flatSpectrum,"default rounded spectrum");
+    const auto before=contents(file);
+    flat.session.flatSpectrum=true;
+    require(flat.save(file) && copy.load(file) && copy.session.flatSpectrum &&
+            copy.session.spectrumStyle==spectrum::Style::wave && copy.session.spectrumWidth==64,
+            "spectrum corners, animation and width are independent");
+    require(contents(backup)==before && copy.save(file) && !fs::exists(backup+L".1"),
+            "first use of flat spectrum preserves the previous playlist once");
+    copy.session.flatSpectrum=false;
+    require(copy.save(file) && contents(file)==before,"round corners restore the earlier binary encoding");
 }
 
 void albumBookmarks(const fs::path& dir) {
@@ -255,7 +377,7 @@ void damage(const fs::path& dir) {
     }
     store(path,good);
     require(live.load(path) && live.save(path),"successful retry unlocks save");
-    live.groups[0].items[1].coverKey="invalid";
+    live.groups[0].items[1].setCoverKey("invalid");
     require(!live.save(path) && contents(path)==good,"failed write preserves last valid file");
 }
 }
@@ -264,7 +386,7 @@ int main() {
     auto dir=fs::temp_directory_path()/(L"MyMusic-storage-"+std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(dir)) return 2;
     int result=0;
-    try { upgrade(dir); large(dir); albumBookmarks(dir); damage(dir); }
+    try { upgrade(dir); migrateBinary(dir); large(dir); customFrequencies(dir); spectrumShape(dir); albumBookmarks(dir); damage(dir); }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; result=1; }
     fs::remove_all(dir);
     winrt::uninit_apartment();

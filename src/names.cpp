@@ -120,7 +120,7 @@ void Playlist::refreshNames(const Snapshot& snapshot,Changes& changes) {
             changes.identity=true;
         }
         if (path==track.path) continue;
-        if (track.title==track.path.stem().native()) track.title=path.stem().native();
+        if (!track.title.empty() && track.title==track.nameView()) track.useFilename();
         track.path=std::move(path);
         track.requested=false;
         if (i==current) changes.selectedRenamed=true;

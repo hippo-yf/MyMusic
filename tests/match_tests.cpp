@@ -105,25 +105,24 @@ public:
         app.statePath_=dir/L"levels.playlist";
         app.start({loud,quiet,stereo,silence});
         wait([&]{return !app.pendingTags_;},"metadata ready");
-        require(!app.player_.active() && !app.playing() && lib.current()->path==loud,"launch with files paused");
-        app.toggle();
-        wait([&]{return !app.opening_ && app.playing();},"muted playback");
+        wait([&]{return !app.opening_ && app.playing();},"launch with files starts muted playback");
+        require(lib.activeId==lib.defaultId && lib.current()->path==loud,"launch plays the first requested file");
         app.click({Control::matchVolume});
         wait([&]{return lib.match.reference>0;},"background reference");
         wait([&]{return app.player_.state().seconds>.55;},"playing outside tail");
-        require(!app.player_.state().lastBlock && !lib.singles.items[1].level.measured(),
+        require(!app.player_.state().lastBlock && !lib.defaultAlbum().items[1].level.measured(),
                 "no lookahead before final block");
         app.toggle();
         app.seek(5.);
         wait([&]{return app.player_.state().lastBlock;},"queue last block on seek");
         const auto paused=GetTickCount64();
         wait([&]{return GetTickCount64()-paused>180;},"paused after seek");
-        require(!lib.singles.items[1].level.measured(),"paused seek does not preload");
+        require(!lib.defaultAlbum().items[1].level.measured(),"paused seek does not preload");
         app.seek(.25);
         require(!app.player_.state().lastBlock,"seeking back clears final block");
         app.toggle();
         app.seek(5.);
-        wait([&]{return app.player_.state().lastBlock && lib.singles.items[1].level.measured();},
+        wait([&]{return app.player_.state().lastBlock && lib.defaultAlbum().items[1].level.measured();},
              "lookahead after last block enters queue");
         require(approx(lib.match.reference,.5) && approx(app.player_.state().gain,0.),"matching respects mute");
         app.step(1);
@@ -149,12 +148,12 @@ public:
         Library restored;
         restored.load(app.statePath_);
         require(restored.match.enabled && approx(restored.match.reference,.5) &&
-                restored.singles.items[1].level==b,"restore switch and cached whole-file level");
+                restored.defaultAlbum().items[1].level==b,"restore switch and cached whole-file level");
         app.stop();
         wave(quiet,2048);
         std::ofstream(quiet,std::ios::binary|std::ios::app)<<"xx";
-        app.refreshGroup(Library::singlesId);
-        wait([&]{return app.refreshing_.empty() && !lib.singles.items[1].level.measured();},
+        app.refreshGroup(lib.defaultId);
+        wait([&]{return app.refreshing_.empty() && !lib.defaultAlbum().items[1].level.measured();},
              "replace file invalidates cached level");
         lib.active()->select(1);
         app.openCurrent(false);
@@ -171,10 +170,10 @@ public:
         wave(album/L"第2集.wav",0);
         app.statePath_=dir/L"folders.playlist";
         app.start({album});
-        app.click({Control::accept});
         auto& lib=app.lib_;
         wait([&]{return app.adding_.empty() && !app.pendingTags_ && lib.current();},"launch with folder");
-        require(!app.playing() && !app.player_.active(),"folder launch is paused");
+        wait([&]{return app.playing() && !app.opening_;},"folder launch starts playback");
+        app.stop();
         lib.current()->title=L"文件内的旧标题";
         require(lib.current()->displayName()==L"第2集","show filename even with stale tags");
         fs::rename(album,changed);

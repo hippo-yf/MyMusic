@@ -80,7 +80,7 @@ std::string store(const fs::path& playlist,const ImageBytes& jpeg) {
 }
 
 ImageBytes Library::coverFor(const Track& track) const {
-    if (!track.coverKey.empty()) return covers::load(coverFile_,track.coverKey);
+    if (!track.coverKey().empty()) return covers::load(coverFile_,track.coverKey());
     auto ref=track.storedCover;
     if (!ref.length || ref.length>maxLength || fileStamp(coverFile_)!=coverStamp_) return {};
     std::ifstream in(coverFile_,std::ios::binary);
@@ -129,7 +129,7 @@ void index(std::istream& in,Track& track,size_t hint) {
 
 std::string_view Writer::keyFor(std::ostream& out,Track& track) {
     if (!out) return {};
-    if (!track.storedCover.length && (!relocate_ || track.coverKey.empty())) return track.coverKey;
+    if (!track.storedCover.length && (!relocate_ || track.coverKey().empty())) return track.coverKey();
     auto data=library_.coverFor(track);
     if (track.storedCover.length) data=thumbnail(data);
     auto key=store(destination_,data);
@@ -144,7 +144,7 @@ std::string_view Writer::keyFor(std::ostream& out,Track& track) {
 
 void Writer::commit() {
     for (auto& [track,key]:pending_) {
-        track->coverKey=std::move(key);
+        track->setCoverKey(std::move(key));
         track->storedCover={};
         track->coverKnown=true;
     }

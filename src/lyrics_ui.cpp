@@ -1,7 +1,6 @@
 #include "app.h"
 #include <algorithm>
 #include <cmath>
-#include <format>
 
 namespace fs=std::filesystem;
 
@@ -68,7 +67,7 @@ void App::loadLyrics(std::optional<fs::path> selected) {
         layout();
         hover_=cursorHit();
         syncPlaybackTimers(IsIconic(window_)!=FALSE);
-        refresh();
+        refreshSurface(false);
     });
 }
 
@@ -111,6 +110,7 @@ bool App::lyricsChanged() {
 void App::drawLyrics() {
     using enum Control;
     const auto area=ui_[lyric];
+    lyricOverflow_=false;
     if (area.width()<=0) return;
     const auto& t=palette();
     if (!mini_ && (hover_.control==lyric || hover_.control==lyricMenu)) {
@@ -143,7 +143,9 @@ void App::drawLyrics() {
                                              (i==count-1 || time<lyrics_.lines[i+1].ms));
         const auto progress=active && lyrics_.timed?lyricHighlight(i,time):lyrics::Highlight{};
         const auto base=!lyrics_.timed?t.accent:active||hover||lyricBrowse_>=0?t.ink:t.secondary;
-        g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress);
+        const float pan=!lyrics_.timed && hover?
+            std::clamp((cursor_.x-bounds.left-8)/std::max(1.f,bounds.width()-16),0.f,1.f):-1.f;
+        lyricOverflow_=g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress,pan);
     }
 }
 
@@ -187,7 +189,7 @@ void App::lyricOptions() {
         choices.push_back({L"歌词延后 0.1 秒",Action::laterLyrics});
     }
     if (lyrics_.timed || lyricDelay_) {
-        choices.push_back({std::format(L"重置偏移  {:+.1f} 秒",lyricDelay_/1000.),Action::resetLyrics});
+        choices.push_back({L"重置偏移  "+decimalLabel(lyricDelay_/1000.,1,true)+L" 秒",Action::resetLyrics});
     }
     openPanel(Panel::commands);
 }
@@ -217,6 +219,6 @@ void App::adjustLyrics(int delay) {
     if (!track) return;
     saveLyrics(track->lyricSettings?track->lyricSettings->file:fs::path{},delay);
     lyricBrowse_=-1;
-    toast(std::format(L"歌词偏移  {:+.1f} 秒",lyricDelay_/1000.));
+    toast(L"歌词偏移  "+decimalLabel(lyricDelay_/1000.,1,true)+L" 秒");
     refresh();
 }

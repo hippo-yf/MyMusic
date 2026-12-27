@@ -1,5 +1,5 @@
 // Manual test for the twelve 48 kHz stereo clips from create_format_samples.py.
-// Use the same core as MyMusic. No FFmpeg library, user playlist or visible UI.
+// Use the same core as MyMusic. No bundled codec, user playlist or visible UI.
 #include "library.h"
 #include "pcm_reader.h"
 #include "player.h"
@@ -154,18 +154,21 @@ void play(Player& player,HWND window,const fs::path& file,Result& r) {
 }
 
 int wmain(int argc,wchar_t** argv) {
-    if (argc!=2) {
-        std::cerr<<"Usage: format_tests <directory of the twelve generated clips>\n";
+    const bool oggOnly=argc==3 && std::wstring_view(argv[2])==L"--ogg";
+    if (argc!=2 && !oggOnly) {
+        std::cerr<<"Usage: format_tests <directory of the twelve generated clips> [--ogg]\n";
         return 2;
     }
     winrt::init_apartment();
     auto hwnd=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
     if (!hwnd) return 2;
-    constexpr int expectedFiles=12;
+    const int expectedFiles=oggOnly?3:12;
     int passed=0;
     {
         Playlist tracks;
-        tracks.append(collectAudio({fs::absolute(argv[1])},false));
+        auto paths=collectAudio({fs::absolute(argv[1])},false);
+        if (oggOnly) std::erase_if(paths,[](const auto& path){return !isOggAudio(path);});
+        tracks.append(paths);
         std::cout<<"Imported "<<tracks.size()<<" files. Device gain = 0.\n";
         Player player(hwnd);
         for (const auto& track:tracks.items) {
@@ -176,7 +179,9 @@ int wmain(int argc,wchar_t** argv) {
             result.rms=level.rms;
             result.peak=level.peak;
             play(player,hwnd,path,result);
-            if (result.pass()) ++passed;
+            const bool pass=result.pass() && (!isOggAudio(path) ||
+                (result.decoded==8. && std::abs(result.duration-8.)<.5/result.rate && result.seekOrigin==4.));
+            if (pass) ++passed;
             std::cout<<std::fixed<<std::setprecision(5)
                      <<winrt::to_string(path.filename().native())
                      <<" rate="<<result.rate<<" channels="<<result.channels
@@ -188,7 +193,7 @@ int wmain(int argc,wchar_t** argv) {
                      <<std::hex<<" decoderHR=0x"<<static_cast<unsigned long>(result.decoderError)
                      <<" seekHR=0x"<<static_cast<unsigned long>(result.seekError)
                      <<" playerHR=0x"<<static_cast<unsigned long>(result.playbackError)
-                     <<std::dec<<" "<<(result.pass()?"PASS":"CHECK")<<std::endl;
+                     <<std::dec<<" "<<(pass?"PASS":"CHECK")<<std::endl;
         }
         std::cout<<passed<<" complete passes out of "<<tracks.size()<<std::endl;
         if (tracks.size()!=expectedFiles) passed=0;

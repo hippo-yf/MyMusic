@@ -9,7 +9,7 @@ namespace spectrum {
 Analyzer::Analyzer(unsigned rate,unsigned channels)
     :channels_(channels),hop_(std::max(1u,(rate+20)/40)),
      size_(std::bit_ceil(std::clamp(rate/16,512u,8192u))),
-     audio_(size_),fft_(size_),roots_(size_/2),hann_(size_),reverse_(size_),bucket_(size_/2+1) {
+     audio_(size_),fft_(size_),transform_(size_),hann_(size_),bucket_(size_/2+1) {
     if (!rate || !channels) throw std::invalid_argument("invalid spectrum format");
     batch_.reserve(10);
     // Short-time Fourier transform with a periodic Hann window. Correct
@@ -19,8 +19,6 @@ Analyzer::Analyzer(unsigned rate,unsigned channels)
     for (unsigned i=0;i<size_;++i) {
         hann_[i]=.5f-.5f*std::cos(delta*i);
         windowEnergy+=static_cast<double>(hann_[i])*hann_[i];
-        reverse_[i]=(reverse_[i/2]>>1) | ((i&1)*(size_/2));
-        if (i<size_/2) roots_[i]=std::polar(1.f,-delta*i);
     }
     normalization_=static_cast<float>(1./(size_*windowEnergy*(channels_>1?2.:1.)));
     // Nearly linear near DC and logarithmic through the midrange and treble.
@@ -28,7 +26,7 @@ Analyzer::Analyzer(unsigned rate,unsigned channels)
     const auto scale=Slice{}.power.size()/std::log1p(upper/65.);
     for (unsigned i=1;i<=size_/2;++i) {
         double hz=static_cast<double>(i)*rate/size_;
-        bucket_[i]=static_cast<unsigned>(std::log1p(hz/65.)*scale);
+        bucket_[i]=static_cast<uint16_t>(std::log1p(hz/65.)*scale);
     }
     reset(0);
 }
@@ -43,19 +41,8 @@ void Analyzer::reset(uint64_t first) {
 void Analyzer::transform(Slice& out) {
     const auto mask=size_-1;
     for (unsigned i=0;i<size_;++i)
-        fft_[reverse_[i]]=audio_[(cursor_+i)&mask]*hann_[i];
-    for (unsigned half=1;half<size_;half*=2) {
-        const unsigned stride=size_/(2*half);
-        for (unsigned base=0;base<size_;base+=2*half) {
-            for (unsigned j=0;j<half;++j) {
-                auto& a=fft_[base+j];
-                auto& b=fft_[base+j+half];
-                const auto rotated=b*roots_[j*stride];
-                b=a-rotated;
-                a+=rotated;
-            }
-        }
-    }
+        fft_[transform_.reversed(i)]=audio_[(cursor_+i)&mask]*hann_[i];
+    transform_.butterflies(fft_);
     // Left and right occupy the real and imaginary components. Summing
     // mirrored bin powers removes the cross term, even for inverted stereo.
     out.frame=center_;

@@ -4,6 +4,8 @@
 #include <span>
 #include <stop_token>
 
+bool isOggAudio(const std::filesystem::path& path);
+
 // One synchronous Windows decoder belongs to one worker thread. Blocks
 // contain interleaved floating-point samples at the file's native rate.
 class PcmReader {

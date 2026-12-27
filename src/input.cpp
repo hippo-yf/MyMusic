@@ -1,4 +1,5 @@
 #include "app.h"
+#include "eq_curve.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,8 @@ Hit App::hit(Point p,bool onFloating) {
             return {Control::panelBody};
         };
         if (panel_==Panel::spectrum) {
+            auto shape=match(ui_.spectrumShapes,spectrumShape);
+            if (shape.control==spectrumShape) return shape;
             auto style=match(ui_.spectrumStyles,spectrumStyle);
             if (style.control==spectrumStyle) return style;
             if (ui_.spectrumHeightBar.inset(-4).contains(p)) return {spectrumHeight};
@@ -38,11 +41,11 @@ Hit App::hit(Point p,bool onFloating) {
     for (int i=1;i<static_cast<int>(row);++i) {
         auto c=static_cast<Control>(i);
         if (c==details && !lib_.current()) continue;
-        if (c==clearAll && rows_.empty()) continue;
+        if (c==clearAll && emptyResults()) continue;
         if (ui_[c].width()>0 && ui_[c].contains(p)) return {c};
     }
     if (ui_.list.contains(p)) {
-        int i=static_cast<int>((p.y-ui_.list.top+scroll_)/ui_.rowHeight);
+        const int i=ui_.rowAt(p.y,scroll_);
         if (i>=0 && i<static_cast<int>(rows_.size())) {
             const auto entry=rows_[i];
             if (entry.track>=0) return {p.x>ui_.list.right-(ui_.stackedRows()?34:45)?remove:row,i};
@@ -84,25 +87,32 @@ LRESULT App::nonClient(LPARAM coordinates) {
 }
 
 void App::openPanel(Panel requested) {
+    wheelRemainder_=0;
     endPanelDrag();
+    if (eqGesture_) finishEqGesture(true);
+    if (editingFrequency()) finishFrequency(false);
     if (edit_) closeEditor();
-    if (panel_==Panel::picker) ++browseId_;
+    if (panel_==Panel::picker) {++browseId_;imports_.cancelBrowse();}
     if (panel_==Panel::info) info_={};
     panel_ = requested == panel_ && requested<Panel::commands ? Panel::none : requested;
     if (!movablePanel()) closeFloating();
     if (panel_==Panel::eq) {
+        eqSelected_=std::clamp(eqSelected_,0,lib_.gains.size()-1);
         eqPage_=lib_.currentPreset()?lib_.selectedPreset/ui_.eqPageSize:std::min(eqPage_,lastEqPage());
         focus_={};
     }
     showTip_ = false;
     KillTimer(window_,tipTimer);
     layout();
+    if (movablePanel() && !floating_.window && !IsIconic(window_)) openFloating();
+    if (floating_.window && IsWindowVisible(floating_.window) && GetFocus()==window_)
+        SetFocus(floating_.window);
     hover_=cursorHit();
     refresh();
 }
 
 void App::toggleMini() {
-    openPanel(Panel::none);
+    if (!floating_.window) openPanel(Panel::none);
     hover_=focus_=pressed_={};
     if (!mini_) {
         GetWindowPlacement(window_,&big_);
@@ -120,17 +130,26 @@ void App::toggleMini() {
     refresh();
 }
 
+void App::cancelPress() {
+    pressed_={};
+    const auto capture=GetCapture();
+    if (capture && (capture==window_ || capture==floating_.window)) ReleaseCapture();
+}
+
 void App::mouseMove(Point p,bool onFloating) {
     const auto previous=cursor_;
     const bool previousSurface=floating_.cursorInside;
     cursor_=p;
     floating_.cursorInside=onFloating;
+    if (eqGesture_) {moveEqGesture(p);return;}
     if (!onFloating && moveDrag(p)) return;
     auto h=hit(p,onFloating);
-    if (!ui_.singleLyric && h==hover_ && h.control==Control::lyric && !lyrics_.lines.empty()) {
+    if (h==hover_ && h.control==Control::lyric && !lyrics_.lines.empty()) {
         const auto area=ui_[Control::lyric];
         auto row=[&](Point pos){return int(3*(pos.y-area.top)/area.height());};
-        if (row(previous)!=row(p)) refreshSurface(false);
+        if ((!ui_.singleLyric && row(previous)!=row(p)) ||
+            (!lyrics_.timed && lyricOverflow_ && previous.x!=p.x && (ui_.singleLyric || row(p)==1)))
+            refreshSurface(false);
     }
     if (h!=hover_ || panelTitle(p,h)!=panelTitle(previous,hover_)) {
         hover_=h;
@@ -185,7 +204,8 @@ void App::mouseMove(Point p,bool onFloating) {
         auto gains=lib_.gains;
         int i=pressed_.index;
         if (i<0 || i>=gains.size()) break;
-        gains[i]=static_cast<int>(std::round(vertical(ui_.sliders[i])*24))-12;
+        eqSelected_=i;
+        gains[i]=eqGainAtY(ui_.sliders[i],p.y);
         if (gains!=lib_.gains) setBands(gains);
         break;
     }
@@ -215,6 +235,7 @@ void App::click(Hit button) {
                          SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)) pinned_=!pinned_;
         break;
     case Control::playlist: togglePlaylist(); break;
+    case Control::locateTrack: locateCurrentTrack(); break;
     case Control::lyric: clickLyrics(); break;
     case Control::lyricMenu: lyricOptions(); break;
     case Control::mini: toggleMini(); break;
@@ -230,6 +251,7 @@ void App::click(Hit button) {
     case Control::lyricToggle: toggleLyrics(); break;
     case Control::visualizer: openPanel(Panel::spectrum); break;
     case Control::spectrumStyle: selectSpectrumStyle(button.index); break;
+    case Control::spectrumShape: lib_.session.flatSpectrum=button.index==1; break;
     case Control::spectrumPreset: setSpectrum(spectrum::choices[button.index]); break;
     case Control::about:
         linkFailed_=false;
@@ -237,10 +259,7 @@ void App::click(Hit button) {
         popup_.title=L"关于";
         openPanel(Panel::about);
         break;
-    case Control::equalizer:
-        if (mini_) toggleMini();
-        openPanel(Panel::eq);
-        break;
+    case Control::equalizer: openPanel(Panel::eq); break;
     case Control::theme: openPanel(Panel::colors); break;
     case Control::dismiss: cancelPopup(); break;
     case Control::color: selectTheme(button.index); break;
@@ -273,13 +292,18 @@ void App::click(Hit button) {
         if (auto g=lib_.find(entry.group)) {
             lib_.targetId=entry.group;
             bool keyboard=focus_.control==Control::group;
-            if (filter_.active()) {
+            if (filter_.active() && !filter_.counts.contains(g->id)) {
+                // The frozen album has no search hits. Open its full list.
+                g->expanded=true;
+                closeSearch();
+            } else if (filter_.active()) {
                 if (!filter_.collapsed.erase(g->id)) filter_.collapsed.insert(g->id);
                 updateRows();
             } else {
                 g->expanded=!g->expanded;
                 rebuild(false);
             }
+            if (entry.group==lib_.activeId && filter_.expanded(*g)) scrollTo(0);
             if (keyboard) focus_={Control::group,rowIndex({entry.group})};
         }
         break;
@@ -301,11 +325,11 @@ void App::click(Hit button) {
 void App::changeFocus(int direction) {
     using enum Control;
     const Control order[]{play,next,previous,mode,speed,sound,seek,spectrumToggle,lyricToggle,equalizer,visualizer,theme,appearance,
-                          lyricMenu,about,playlist,pin,mini,search,add,newGroup,clearAll,group};
+                          lyricMenu,about,playlist,pin,mini,search,add,newGroup,clearAll,locateTrack,group};
     std::vector<Hit> available;
     int current=-1;
     for (auto id:order) {
-        if (id==clearAll && rows_.empty()) continue;
+        if (id==clearAll && emptyResults()) continue;
         if (id==group ? !ui_.hasList() || rows_.empty() : ui_[id].width()<=0) continue;
         if (id==focus_.control || (id==group && focus_.control==row)) current=static_cast<int>(available.size());
         if (id==group) available.push_back({rows_.front().track<0?group:row,0});
@@ -318,20 +342,40 @@ void App::changeFocus(int direction) {
     refresh();
 }
 
-void App::key(UINT code,bool repeat) {
+void App::key(UINT code,bool repeat,HWND source) {
+    // A tool can stay open while the user works in the main window.
+    const bool ownerInput=source==window_ && floating_.window;
+    const auto keyPanel=ownerInput?Panel::none:panel_;
     bool ctrl=GetKeyState(VK_CONTROL)<0;
     bool shift=GetKeyState(VK_SHIFT)<0;
     if (drag_.active()) {if (code==VK_ESCAPE) endDrag(false);return;}
-    if (panel_>=Panel::commands) {popupKey(code);return;}
+    if (eqGesture_) {if (code==VK_ESCAPE) finishEqGesture(true);return;}
+    if (ownerInput && (panel_==Panel::confirm || panel_==Panel::edit) && code==VK_RETURN) return;
+    if (keyPanel>=Panel::commands) {
+        if (!repeat || code!=VK_RETURN) popupKey(code);
+        return;
+    }
     if (repeat && code!=VK_LEFT && code!=VK_RIGHT && code!=VK_UP && code!=VK_DOWN) return;
-    if (panel_==Panel::spectrum || (panel_==Panel::none && focus_.control==Control::visualizer)) {
+    if (keyPanel==Panel::spectrum || (keyPanel==Panel::none && focus_.control==Control::visualizer)) {
         if (!ctrl && (code==VK_LEFT || code==VK_RIGHT || code==VK_DOWN || code==VK_UP)) {
             setSpectrum(lib_.session.spectrumBands+(code==VK_RIGHT || code==VK_UP?1:-1));
             return;
         }
-        if (panel_==Panel::spectrum && code==VK_RETURN) {openPanel(Panel::none);return;}
+        if (keyPanel==Panel::spectrum && code==VK_RETURN) {openPanel(Panel::none);return;}
     }
-    if (panel_==Panel::eq) {
+    if (keyPanel==Panel::eq) {
+        if (eqCurveMode_ && !ctrl && (code==VK_LEFT || code==VK_RIGHT)) {
+            eqClick({code==VK_LEFT?Control::eqLeft:Control::eqRight});
+            return;
+        }
+        if (eqCurveMode_ && !ctrl && (code==VK_UP || code==VK_DOWN)) {
+            auto curve=lib_.gains;
+            curve[eqSelected_]=std::clamp(curve[eqSelected_]+(code==VK_UP?1:-1),-12,12);
+            setBands(curve);
+            return;
+        }
+        if (eqCurveMode_ && code==VK_INSERT) {insertEqPoint(lib_.gains.gapFrequency());return;}
+        if (eqCurveMode_ && code==VK_DELETE) {removeEqPoint();return;}
         if (ctrl && code=='S') {eqClick({shift?Control::eqSaveAs:Control::eqSave});return;}
         if (code==VK_F2) {eqClick({Control::eqRename});return;}
         if (code==VK_DELETE) {eqClick({Control::eqDelete});return;}
@@ -340,7 +384,10 @@ void App::key(UINT code,bool repeat) {
     switch (code) {
     case VK_SPACE: toggle(); break;
     case VK_F5: refreshGroup(lib_.targetId); break;
-    case VK_TAB: openPanel(Panel::none); changeFocus(shift?-1:1); break;
+    case VK_TAB:
+        if (!ownerInput) openPanel(Panel::none);
+        changeFocus(shift?-1:1);
+        break;
     case VK_RETURN: click(focus_.control==Control::none?Hit{Control::play}:focus_); break;
     case VK_ESCAPE:
         if (panel_!=Panel::none) openPanel(Panel::none);
@@ -357,7 +404,7 @@ void App::key(UINT code,bool repeat) {
     case VK_RIGHT: {
         int direction=code==VK_LEFT?-1:1;
         if (ctrl) step(direction);
-        else if (panel_==Panel::rate) setRate(lib_.rate+direction*.01);
+        else if (keyPanel==Panel::rate) setRate(lib_.rate+direction*.01);
         else if (panel_==Panel::volume || focus_.control==Control::sound) setVolume(lib_.volume+direction*.05);
         else seek(playback_.seconds+5*direction);
         break;

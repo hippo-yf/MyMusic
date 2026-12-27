@@ -6,6 +6,7 @@
 #include "meter.h"
 #include "updates.h"
 #include <chrono>
+#include <deque>
 #include <optional>
 
 LRESULT CALLBACK playerWindowProc(HWND,UINT,WPARAM,LPARAM);
@@ -13,10 +14,11 @@ LRESULT CALLBACK playerWindowProc(HWND,UINT,WPARAM,LPARAM);
 enum class Control {
     none, sound, mute, volume, matchVolume, splitter, seek, spectrumToggle, lyricToggle, visualizer, mode, previous, play, next, speed,
     search, searchClear, searchBox, add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
-    lyricMenu, lyric, scrollbar, row, remove, group, groupPlay, groupSort, groupMore, groupAdd,
-    panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumWidth, spectrumPreset, spectrumStyle,
-    band, eqCount, eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
-    color, choice, sortAsc, sortDesc, lyricSize, projectLink, checkUpdate, accept, cancel, recursive, browseUp, browsePath,
+    lyricMenu, lyric, scrollbar, locateTrack, row, remove, group, groupPlay, groupSort, groupMore, groupAdd,
+    panelBody, dismiss, rateSlider, ratePreset, spectrumSlider, spectrumHeight, spectrumWidth, spectrumPreset, spectrumStyle, spectrumShape,
+    band, eqCount, eqFrequency, eqSliders, eqCurve, eqInterpolation, eqFilter, eqPoint, eqInsert, eqLeft, eqRight,
+    eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
+    color, choice, sortAsc, sortDesc, lyricSize, projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
     browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine
 };
 enum class Panel { none, rate, eq, colors, volume, spectrum, commands, confirm, info, about, edit, picker };
@@ -24,7 +26,7 @@ inline constexpr std::array sortIcons{Icon::letter,Icon::number,Icon::fileSize,I
 static_assert(sortIcons.size()==sortNames.size());
 std::wstring sortLabel(TrackSort order);
 enum class Action { start, details, sortNumbers, sortAlbum, refreshAlbum, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
-                    togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset,
+                    togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset, discardExit,
                     chooseLyrics, automaticLyrics, reloadLyrics, lyricSize, earlierLyrics, laterLyrics, resetLyrics };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
@@ -37,7 +39,13 @@ struct Popup {
     Action action{};
     std::wstring title, message;
     Paths dropped;
-    bool autoplay{},startup{},descending{};
+    bool descending{};
+    struct PresetTarget {
+        int album{},index{};
+        std::wstring name;
+        Bands gains;
+    };
+    std::optional<PresetTarget> preset;
     bool presetDialog() const {
         return action==Action::newPreset || action==Action::renamePreset || action==Action::deletePreset;
     }
@@ -59,6 +67,20 @@ struct Hit {
     Control control = Control::none;
     int index = -1;
     bool operator==(const Hit&) const = default;
+};
+
+struct EqEdit {
+    int index,album;
+    Bands before;
+    std::optional<Bands> source;
+    bool invalid{};
+};
+
+struct EqGesture {
+    EqEdit start;
+    Bands base;
+    Point origin,grab;
+    bool moved{},outside{};
 };
 
 struct InfoText {
@@ -88,7 +110,6 @@ struct ListDrag {
     Row source{};
     DropTarget target{};
     float scroll{};
-    int countedRows{},topLevelRows{};
     float scrollSpeed{};
     std::chrono::steady_clock::time_point lastScroll{};
     bool active() const {return source.group!=0;}
@@ -99,6 +120,7 @@ struct Theme {
     Color accent, hot, light, top, bottom, paper, ink, secondary, rail, hover;
     CoverPalette landscape;
     constexpr bool dark() const { return paper<0x808080; }
+    constexpr Color error() const { return dark()?0xFF92A1:0xBC4054; }
 };
 inline constexpr Theme themes[] = {
     {L"鸢尾紫",0x6055DA,0x5046C8,0xEFEEFF,0xF0F1FC,0xF8F8FD,0xFFFFFF,0x21223B,0x6E728C,0xDBDDEC,0xF5F5FA,
@@ -137,12 +159,16 @@ inline constexpr Theme themes[] = {
 inline constexpr std::array speedChoices{minRate, .5, .75, 1., 1.25, 1.5, 1.75, 2., maxRate};
 std::wstring timeLabel(double seconds,bool hours=false);
 std::wstring rateLabel(double value);
+std::wstring gainLabel(int db);
+std::wstring decimalLabel(double value,int places,bool sign=false);
+std::wstring kiloLabel(unsigned value);
 enum class InfoLevel { compact, row, player, encoding };
 std::wstring formatInfo(const Track& item, InfoLevel level = InfoLevel::player);
 
 struct Layout {
     static constexpr float rowHeight = 48;
     static constexpr int miniWidth=414,miniHeight=132;
+    static constexpr float spectrumPanelWidth=318,spectrumPanelHeight=244;
     static constexpr int minPlayerWidth=224, minListWidth=208;
     static constexpr int minWidth=minPlayerWidth+minListWidth, minHeight=400;
     static float clampSplit(float width,float x);
@@ -155,13 +181,17 @@ struct Layout {
     Rect art, title, artist, list, panel, panelClose, rateBar;
     std::array<Rect,2> aboutLinks{};
     Rect updateBtn;
-    Rect acceptBtn,cancelBtn,editBox,browser,places,upBtn,currentBtn,checkBox;
+    Rect acceptBtn,cancelBtn,retryBtn,saveCopyBtn,editBox,browser,places,upBtn,currentBtn,checkBox;
     std::array<Rect, speedChoices.size()> speeds{};
     Rect spectrumBar, spectrumHeightBar, spectrumWidthBar;
     float miniPlotHeight{},plotScale=1;
     std::array<Rect,spectrum::styleNames.size()> spectrumStyles{};
+    std::array<Rect,2> spectrumShapes{};
     std::array<Rect,spectrum::choices.size()> spectrumChoices{};
     std::vector<Rect> sliders;
+    Rect frequencyBox(int index) const;
+    Rect eqModes[2],eqInterpolationTabs[2],eqFilterTabs[3],eqPlot,eqBack,eqForward;
+    bool wideCurve() const { return panel.width()>=420; }
     std::array<Rect,Bands::maximum-Bands::minimum+1> eqCounts{};
     std::array<Rect, std::size(presets)> eqChoices{};
     int eqPageSize=5;
@@ -172,11 +202,17 @@ struct Layout {
     std::array<Rect, static_cast<size_t>(Control::row)> bounds{};
     Rect& operator[](Control c) { return bounds[static_cast<size_t>(c)]; }
     const Rect& operator[](Control c) const { return bounds[static_cast<size_t>(c)]; }
+    bool hasFrozenAlbum() const { return (*this)[Control::locateTrack].width()>0; }
+    Rect scrollArea() const;
+    int rowAt(float y,float offset) const;
     Rect row(int index, float offset) const;
+    static float countSize(int total) { return total>=100000?10.f:12.f; }
     Rect groupButton(Control control,int index,float offset) const;
     Rect spectrumPlot(int bands,bool compact) const;
     void arrange(float width, float height, int count, bool mini, Panel open, const Session& session,
-                 int eqBands=Bands::initial,int presetCount=0,int lyricRows=0,bool searching=false);
+                 int eqBands=Bands::initial,int presetCount=0,int lyricRows=0,bool searching=false,
+                 const Playlist* playingAlbum=nullptr,bool curveMode=false,bool detached=false);
+    void arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,bool detached);
 };
 
 class App {
@@ -185,6 +221,7 @@ public:
     ~App();
     int initialShow(int show) const;
     void start(Paths files);
+    static constexpr ULONG_PTR launchTag=0x4D4D4F50; // MMOP
     bool isMini() const { return mini_; }
     bool playlistHidden() const { return lib_.session.playlistHidden(); }
     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam, HWND source=nullptr);
@@ -219,18 +256,24 @@ private:
     PlaylistFilter filter_;
     bool searchDirty_{};
     int browseId_{}, pendingTags_{}, eqPage_{};
-    bool closing_{},restoreMax_{};
+    bool eqCurveMode_{};
+    int eqSelected_{};
+    std::optional<EqEdit> frequencyEdit_;
+    std::optional<EqGesture> eqGesture_;
+    bool started_{},closing_{},restoreMax_{};
+    static constexpr UINT openLaunch=WM_APP+11,skipFailed=WM_APP+12;
+    std::deque<Paths> launches_;
     size_t warmGroup_{}, warmTrack_{};
     bool warming_{};
     std::vector<Row> rows_;
     std::filesystem::path statePath_;
     Player::State playback_;
     spectrum::Display spectrum_;
-    spectrum::Marker playingBars_{};
+    spectrum::Marker playingBars_{},paintedBars_{};
     bool spectrumRunning_{};
-    ULONGLONG spectrumTick_{};
+    UINT clockPeriod_{};
+    ULONGLONG spectrumTick_{},clockTick_{};
     void syncPlaybackTimers(bool minimized);
-    void syncSpectrumTimer(bool minimized);
     void syncSpectrum();
     void toggleSpectrum();
     void setSpectrumHeight(int height);
@@ -241,17 +284,23 @@ private:
     RECT pixelBounds(Rect r) const;
     Rect progressBounds() const;
     void drawProgress();
+    bool progressChanged();
+    int progressSecond_=-1;
+    double progressPosition_=-1;
     Rect playingMarkBounds();
     void drawPlayingMark(Rect r);
     void drawTick(bool progress,bool visualizer);
     void drawSpectrum();
     void drawSpectrumPanel();
     bool opening_{}, playOnOpen_{}, error_{};
+    int skipsLeft_{};
     double pendingSeek_{}, lastVolume_{0.65};
-    int volumeWheelRemainder_{};
+    Hit wheelTarget_;
+    int wheelRemainder_{};
+    bool wheelTiming_{};
     bool showWheelVolume_{};
-    enum class ImportPlay { ifEmpty, always, paused };
-    std::map<int,ImportPlay> adding_;
+    std::set<int> adding_;
+    std::map<int,std::vector<FolderSource>> pendingPlay_;
     std::filesystem::path anchor_;
     bool waitingLevel_{};
     void toggleMatch();
@@ -260,7 +309,6 @@ private:
     void finishOpen();
     void applyVolume(bool manual=false);
     void updateCaption();
-    void selectPaused(int id,int index);
     std::set<int> refreshing_;
     std::set<int> pendingSorts_;
     float scale_ = 1, scroll_{}, scrollGrab_{};
@@ -288,6 +336,7 @@ private:
     void beginPanelDrag(HWND source,POINT pixel,Point point);
     void movePanel(HWND source,POINT pixel);
     void endPanelDrag();
+    void openFloating();
     bool detachPanel(POINT screen);
     bool drawFloatingPanel();
     void placePanel(const POINT* pointer=nullptr);
@@ -314,6 +363,9 @@ private:
     void layout();
     void rebuild(bool watch=true);
     void updateRows();
+    bool emptyResults() const { return filter_.active()?!filter_.total:rows_.empty(); }
+    const Playlist* frozenAlbum();
+    void locateCurrentTrack();
     void openSearch();
     void closeSearch();
     void updateSearch();
@@ -324,6 +376,7 @@ private:
     Rect listBounds() const { return {ui_.split+4,0,ui_.width,ui_.height}; }
     void drawPlayer();
     void drawList();
+    void drawAlbumRow(int index,const Playlist& album);
     void drawDrag();
     DropTarget dropTarget(Point p);
     bool moveDrag(Point p);
@@ -340,7 +393,9 @@ private:
     void finishMetadataSorts();
     void changed();
     void refreshGroup(int id);
-    bool saveSession();
+    bool saveSession(bool endingSession=false);
+    void closePlayer(bool discard=false);
+    void saveCopyAndClose();
     void restoreSession();
     void drawPopup();
     void prepareInfo();
@@ -362,13 +417,14 @@ private:
     void popupKey(UINT code);
     void openPicker(int destination,bool lyricsOnly=false);
     void popupClick(Hit hit);
-    static constexpr UINT editEnter=WM_APP+6,editEsc=WM_APP+7;
+    static constexpr UINT editEnter=WM_APP+6,editEsc=WM_APP+7,editBlur=WM_APP+15;
     void updateCover();
     lyrics::Sheet lyrics_;
     std::filesystem::path lyricTrack_;
     int lyricBrowse_=-1,lyricDelay_{};
     bool lyricLoading_{};
     int64_t lyricPaintTime_{};
+    bool lyricOverflow_{};
     int lyricRows();
     void toggleLyrics();
     void loadLyrics(std::optional<std::filesystem::path> selected=std::nullopt);
@@ -384,7 +440,9 @@ private:
     void lyricOptions();
     void setLyricSize(int size);
     void lyricAction(Action action);
-    void add(Paths paths, bool startPlaying, bool askFolders = true, int destination = 0, bool startup = false);
+    enum class ImportSource { picker, drop, open };
+    void add(Paths paths, int destination = 0, ImportSource source = ImportSource::picker);
+    std::wstring defaultAlbumLabel();
     void choose(bool folder, int destination = 0);
     void nameGroup(int id = 0);
     void removeTrack(Row row);
@@ -394,7 +452,7 @@ private:
     double rememberPosition();
     void activatePlaylist(int id);
     void playlistSoundChanged();
-    void openCurrent(bool autoplay, double position = 0);
+    void openCurrent(bool autoplay, double position = 0,int skipsLeft=0);
     void playGroup(int id, int index = -1);
     void stop(bool switching=false);
     void failure(HRESULT hr);
@@ -407,6 +465,19 @@ private:
     void drawEqualizer();
     Hit eqHit(Point p) const;
     void eqClick(Hit button);
+    bool editingFrequency() const { return frequencyEdit_.has_value(); }
+    bool invalidFrequency() const { return editingFrequency() && frequencyEdit_->invalid; }
+    void updateFrequency();
+    void finishFrequency(bool cancel);
+    void restoreEqEdit(const EqEdit& edit);
+    void drawEqSliders();
+    void drawEqCurve();
+    Hit curveHit(Point p) const;
+    bool insertEqPoint(int hz);
+    void removeEqPoint();
+    void beginEqGesture(Hit target,Point p);
+    void moveEqGesture(Point p);
+    void finishEqGesture(bool cancel);
     int lastEqPage() const;
     void changeEqPage(int delta);
     void commitPreset(Action action);
@@ -419,6 +490,7 @@ private:
     Rect scrollThumb() const;
     Hit hit(Point point,bool onFloating=false);
     Hit cursorHit() { return hit(cursor_,floating_.cursorInside); }
+    void cancelPress();
     void mouseMove(Point point,bool onFloating=false);
     void click(Hit button);
     void menu(Hit button, Point position);
@@ -427,7 +499,7 @@ private:
     void toggleMini();
     void togglePlaylist();
     void placeMini(int x,int y);
-    void key(UINT code, bool repeat);
+    void key(UINT code, bool repeat,HWND source=nullptr);
     void changeFocus(int direction);
     LRESULT nonClient(LPARAM coordinates);
 };

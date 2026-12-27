@@ -55,7 +55,7 @@ void readCurve(std::istream& input,Bands& curve) {
 // Saved collection indices start at zero, with -1 meaning no selection.
 constexpr int savedSingles=-2;
 
-constexpr const wchar_t* formats[] = {
+constexpr std::wstring_view formats[] = {
     L".mp3", L".wav", L".flac", L".m4a", L".aac", L".wma",
     L".ogg", L".opus", L".oga", L".m4b", L".aif", L".aiff"
 };
@@ -80,6 +80,12 @@ FileStamp fileStamp(const fs::path& path) {
     return stampFrom(data);
 }
 
+void Track::setCoverKey(std::string key,const Track* previous) {
+    if (key.empty()) coverId.reset();
+    else if (previous && previous->coverKey()==key) coverId=previous->coverId;
+    else coverId=std::make_shared<const std::string>(std::move(key));
+}
+
 void Track::setAlbum(std::wstring name,const Track* previous) {
     static const auto empty=std::make_shared<const std::wstring>();
     if (name.empty()) album=empty;
@@ -91,10 +97,10 @@ bool Track::updateStamp(FileStamp stamp) {
     if (!stamp.modified || (modified==stamp.modified && info.bytes==stamp.bytes)) return false;
     if (modified) {
         coverKnown=false;
-        coverKey.clear();
+        coverId.reset();
         storedCover={};
     }
-    title=path.stem().wstring();
+    useFilename();
     artist.clear();
     album.reset();
     info={stamp.bytes};
@@ -108,10 +114,19 @@ bool Track::updateStamp(FileStamp stamp) {
 }
 
 bool isAudio(const fs::path& path) {
-    const auto ext = path.extension().native();
-    for (const auto& f : formats)
-        if (_wcsicmp(ext.c_str(), f) == 0) return true;
-    return false;
+    // Check the ASCII suffix directly. A leading dot alone is a filename.
+    const std::wstring_view name=path.native();
+    const auto dot=name.rfind(L'.');
+    if (!dot || dot==name.npos || name.size()-dot>5 ||
+        name[dot-1]==L'\\' || name[dot-1]==L'/' || name[dot-1]==L':') return false;
+    wchar_t lower[5];
+    const auto suffix=name.substr(dot);
+    for (size_t i=0;i<suffix.size();++i) {
+        const auto c=suffix[i];
+        lower[i]=c>=L'A' && c<=L'Z'?static_cast<wchar_t>(c+32):c;
+    }
+    const std::wstring_view ext(lower,suffix.size());
+    return std::find(std::begin(formats),std::end(formats),ext)!=std::end(formats);
 }
 
 // A directory listing already supplies sizes and last-write times. Do not
@@ -198,7 +213,11 @@ int Playlist::append(const Paths& paths) {
         excluded.erase(normal);
         auto [it, added] = known.try_emplace(normal, size());
         if (firstAdded < 0) firstAdded = it->second;
-        if (added) items.push_back({normal, normal.stem().native(), {}, 0});
+        if (added) {
+            auto& track=items.emplace_back();
+            track.path=std::move(normal);
+            track.useFilename();
+        }
     }
     return size()==before ? firstAdded : applyOrder(firstAdded);
 }
@@ -290,11 +309,6 @@ bool Playlist::advance(int direction, bool automatic) {
     return true;
 }
 
-Library::Library() {
-    singles.id=singlesId;
-    singles.name=L"单曲";
-}
-
 Playlist& Library::create(std::wstring name) {
     auto& group = groups.emplace_back();
     group.id = nextId_++;
@@ -304,8 +318,49 @@ Playlist& Library::create(std::wstring name) {
     return group;
 }
 
+Playlist& Library::insertDefault(Playlist list,size_t preceding) {
+    list.id=defaultId=nextId_++;
+    list.name=L"默认专辑";
+    list.setMode(mode);
+    return *groups.insert(groups.begin()+preceding,std::move(list));
+}
+
+Playlist& Library::defaultAlbum() {
+    if (auto list=find(defaultId)) return *list;
+    return insertDefault({},0);
+}
+
+Row Library::matchOpenFiles(Paths& paths) const {
+    if (paths.empty()) return {};
+    // Search the saved album order, including folded and filtered-out rows.
+    // Remove each match once so later albums cannot replace the first one.
+    std::set<fs::path,PathLess> missing(paths.begin(),paths.end());
+    Row first;
+    for (const auto& album:groups) {
+        for (int i=0;i<album.size();++i) {
+            const auto& path=album.items[i].path;
+            if (!missing.erase(path)) continue;
+            if (samePath(path,paths.front())) first={album.id,i};
+            if (missing.empty()) {
+                paths.clear();
+                return first;
+            }
+        }
+    }
+    std::erase_if(paths,[&](const auto& path){return !missing.contains(path);});
+    return first;
+}
+
+void Library::restoreSingles(Playlist singles,size_t preceding) {
+    if (!singles.hasSources() && !singles.savedPlayback && !singles.eqSource) return;
+    // Legacy headers could sit between loose tracks. Keep the new album at
+    // the first loose track, preserving both album order and track order.
+    insertDefault(std::move(singles),std::min(preceding,groups.size()));
+    legacyFile_=coverFile_;
+}
+
 Playlist* Library::find(int id) {
-    if (id==singlesId) return &singles;
+    if (!id) return nullptr;
     auto it = std::find_if(groups.begin(), groups.end(), [id](const auto& g) { return g.id == id; });
     return it == groups.end() ? nullptr : &*it;
 }
@@ -343,22 +398,19 @@ void Library::activate(int id) {
 
 void Library::remove(int id) {
     if (activeId==id) activate(0);
+    if (defaultId==id) defaultId=0;
     std::erase_if(groups, [id](const auto& g) { return g.id == id; });
-    if (targetId==id) targetId=groups.empty() ? (singles.size()?singlesId:0) : groups.front().id;
+    if (targetId==id) targetId=groups.empty()?0:groups.front().id;
 }
 
 void Library::clear() {
-    singles.clear();
-    singles.savedPlayback.reset();
-    singles.eqSource.reset();
     initialEqSource_.reset();
     groups.clear();
-    activeId = targetId = 0;
+    activeId = targetId = defaultId = 0;
 }
 
 void Library::setMode(Mode value) {
     mode = value;
-    singles.setMode(value);
     for (auto& group : groups) group.setMode(value);
 }
 
@@ -380,12 +432,19 @@ bool Playlist::linked(const fs::path& path) const {
 }
 
 bool FolderSource::contains(const fs::path& path) const {
-    if (root.empty()) return false;
-    for (auto parent=path.parent_path();!parent.empty();parent=parent.parent_path()) {
-        if (samePath(root,parent)) return true;
-        if (!recursive || parent==parent.root_path()) break;
+    // Library paths are absolute. Check the boundary of the directory
+    // component in place instead of constructing every ancestor per track.
+    const std::wstring_view folder=root.native(),file=path.native();
+    if (folder.empty() || file.size()<=folder.size()) return false;
+    auto rest=file.substr(folder.size());
+    auto slash=[](wchar_t c) { return c==L'\\' || c==L'/'; };
+    if (!slash(folder.back())) {
+        if (!slash(rest.front())) return false;
+        rest.remove_prefix(1);
     }
-    return false;
+    if (rest.empty() || (!recursive && rest.find_first_of(L"\\/")!=rest.npos)) return false;
+    const int length=static_cast<int>(folder.size());
+    return CompareStringOrdinal(folder.data(),length,file.data(),length,TRUE)==CSTR_EQUAL;
 }
 
 Changes Playlist::reconcile(const Snapshot& snapshot) {
@@ -414,7 +473,7 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
         if (missing) return false;
         bool renamed=found->first!=item.path;
         if (renamed) {
-            if (item.title==item.path.stem().native()) item.title=found->first.stem().native();
+            if (!item.title.empty() && item.title==item.nameView()) item.useFilename();
             item.path=found->first;
         }
         if (item.updateStamp(found->second) || renamed) ++changes.updated;
@@ -422,7 +481,8 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
     });
     for (const auto& [path,stamp]:snapshot.files) {
         if (!stamp.modified || known.contains(&path) || excluded.contains(path) || !linked(path)) continue;
-        Track track{path,path.stem().native()};
+        Track track{path};
+        track.useFilename();
         track.modified=stamp.modified;
         track.info.bytes=stamp.bytes;
         items.push_back(std::move(track));
@@ -498,7 +558,8 @@ bool Library::load(const fs::path& file) try {
         const std::string_view head(signature,static_cast<size_t>(in.gcount()));
         if (in.bad()) return false;
         if (head==playlist_file::magic) {
-            if (!playlist_file::read(in,next)) return false;
+            if (!playlist_file::read(in,next,next.savedBlocks_)) return false;
+            next.loadedEncoding_=next.playlistEncoding();
         } else if (!head.empty()) {
             in.clear();
             in.seekg(0);
@@ -540,7 +601,9 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
     if (modeId>=0 && modeId<static_cast<int>(modeNames.size())) mode=static_cast<Mode>(modeId);
 
     legacyFile_=file;
+    Playlist singles;
     singles.setMode(mode);
+    size_t preceding=0;
     Paths oldPaths;
     bool currentLevels=false,currentSeek=false;
     Playlist* reading=nullptr;
@@ -632,7 +695,8 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
                 auto& list=create(wide(name));
                 reading=&list;
                 list.expanded=open;
-                if (v3) row>>list.manualOrder>>list.singlesBefore;
+                int before=-1;
+                if (v3 && row>>list.manualOrder>>before && before==0) ++preceding;
                 if (!folder.empty()) {
                     list.addFolder(wide(folder),sub);
                     if (!(row>>list.folderName))
@@ -663,11 +727,10 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
                 row>>level.rms>>level.peak;
                 size_t coverLength{};
                 row>>item.fileId>>coverLength;
-                if (row>>std::quoted(item.coverKey)) {
-                    if (!item.coverKey.empty() && !covers::validKey(item.coverKey)) {
-                        item.coverKey.clear();
-                        item.coverKnown=false;
-                    }
+                std::string key;
+                if (row>>std::quoted(key)) {
+                    if (!key.empty() && !covers::validKey(key)) item.coverKnown=false;
+                    else item.setCoverKey(std::move(key),reading->items.empty()?nullptr:&reading->items.back());
                     row>>level.sampled;
                 }
                 if (currentLevels && level.rms>=0 && level.peak>=level.rms &&
@@ -675,7 +738,7 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
                 covers::index(in,item,coverLength);
                 if (item.storedCover.length) {
                     hasInline_=true;
-                    item.coverKey.clear();
+                    item.coverId.reset();
                 }
                 item.path=wide(path);
                 if (!item.path.is_absolute() || !isAudio(item.path)) continue;
@@ -689,7 +752,7 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
                         if (item.level.sampled) item.level={};
                     }
                 }
-                item.title=wide(title);
+                item.setTitle(wide(title));
                 item.artist=wide(artist);
                 reading->items.push_back(std::move(item));
             } else if (!v3) {
@@ -702,15 +765,37 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
     }
     finish();
     if (!v2 && !v3 && !groups.empty()) activeId=groups.front().id;
-    if (chosen==savedSingles && singles.size()) activeId=singlesId;
-    if (singles.size() && (destination==savedSingles || groups.empty())) targetId=singlesId;
     if (chosen>=0 && chosen<static_cast<int>(groups.size())) activeId=groups[chosen].id;
     if (destination>=0 && destination<static_cast<int>(groups.size())) targetId=groups[destination].id;
+    restoreSingles(std::move(singles),preceding);
+    if (chosen==savedSingles) activeId=defaultId;
+    if (destination==savedSingles || !targetId) targetId=defaultId;
     return in.eof() && !in.bad();
 }
 
-bool Library::save(const fs::path& file) {
+Library::PlaylistEncoding Library::playlistEncoding() const {
+    auto encoding=session.flatSpectrum?PlaylistEncoding::flatSpectrum:PlaylistEncoding::original;
+    auto include=[&](const Bands& curve) {
+        if (curve.mode!=EqMode::fittedIir) encoding=PlaylistEncoding::eqFilter;
+        else if (curve.cubicSpline) encoding=std::max(encoding,PlaylistEncoding::spline);
+        else if (curve.customFrequencies() && encoding==PlaylistEncoding::original) encoding=PlaylistEncoding::customCenters;
+    };
+    include(gains);
+    for (const auto& preset:userPresets) include(preset.gains);
+    for (const auto& group:groups) {
+        if (group.savedPlayback) include(group.savedPlayback->gains);
+        if (group.eqSource) include(*group.eqSource);
+    }
+    return encoding;
+}
+
+bool Library::save(const fs::path& file,bool keepRecovery) {
     if (file.empty() || (!protectedFile_.empty() && samePath(file,protectedFile_))) return false;
+    // Revalidate the exact destination before suppressing a redundant
+    // autosave. A missing, replaced, migrated or different file needs a write.
+    if (!savedBlocks_.empty() && !hasInline_ && legacyFile_.empty() && coverStamp_.modified &&
+        samePath(file,coverFile_) && fileStamp(file)==coverStamp_ &&
+        playlist_file::unchanged(*this,savedBlocks_)) return true;
     std::error_code ec;
     if (!file.parent_path().empty()) fs::create_directories(file.parent_path(),ec);
     if (ec) return false;
@@ -719,12 +804,16 @@ bool Library::save(const fs::path& file) {
     std::ofstream out(temp,std::ios::binary);
     if (!out) return false;
     covers::Writer artwork(*this,coverFile_,file);
-    const bool written=playlist_file::write(out,*this,artwork);
+    playlist_file::Fingerprints blocks;
+    const bool written=playlist_file::write(out,*this,artwork,blocks);
     out.close();
     bool ready=written && out.good();
-    const bool upgrade=ready && !legacyFile_.empty() && samePath(file,legacyFile_);
+    // Older readers reject unknown flags and extended curve headers.
+    // Keep the loaded file before first using an incompatible feature.
+    const bool upgrade=ready && ((!legacyFile_.empty() && samePath(file,legacyFile_)) ||
+                       (loadedEncoding_ && playlistEncoding()>*loadedEncoding_ && samePath(file,coverFile_)));
     if (upgrade) {
-        // Preserve the exact text file, including embedded artwork. Keep only
+        // Preserve the original playlist, including embedded artwork. Keep only
         // one backup even if a locked destination makes us retry the rename.
         ready=fileStamp(file)==coverStamp_;
         if (ready && (backupFile_.empty() || fileStamp(backupFile_)!=coverStamp_)) {
@@ -747,11 +836,23 @@ bool Library::save(const fs::path& file) {
             legacyFile_.clear();
             backupFile_.clear();
         }
+        if (upgrade || !samePath(file,coverFile_)) loadedEncoding_.reset();
         artwork.commit();
+        savedBlocks_=std::move(blocks);
         hasInline_=false;
         coverFile_=file;
         coverStamp_=fileStamp(file);
         return true;
+    }
+    // A shutdown query cannot wait on a save dialog. Retain a complete
+    // write next to the original if the final replace was blocked, without
+    // serializing twice, changing the live file binding or replacing a copy.
+    if (keepRecovery && written && out.good()) {
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        const auto stamp=(uint64_t(now.dwHighDateTime)<<32)|now.dwLowDateTime;
+        auto recovery=file.parent_path()/(file.stem().wstring()+L".recovery-"+std::to_wstring(stamp)+L".playlist");
+        if (MoveFileW(temp.c_str(),recovery.c_str())) return false;
     }
     fs::remove(temp,ec);
     return false;

@@ -1,4 +1,5 @@
 #pragma once
+#include "fft.h"
 #include <array>
 #include <complex>
 #include <cstdint>
@@ -34,10 +35,11 @@ private:
     using Complex=std::complex<float>;
     unsigned channels_,hop_,size_,cursor_{},until_{};
     uint64_t center_{};
-    std::vector<Complex> audio_,fft_,roots_;
+    std::vector<Complex> audio_,fft_;
+    Fft<float> transform_;
     std::vector<float> hann_;
     float normalization_{};
-    std::vector<unsigned> reverse_,bucket_;
+    std::vector<uint16_t> bucket_;
     std::vector<Slice> batch_;
     void append(Complex sample);
     void transform(Slice& out);

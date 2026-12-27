@@ -3,23 +3,25 @@
 
 namespace fs=std::filesystem;
 
-Monitor::Monitor(HWND window):window_(window),thread_([this](std::stop_token stop){run(stop);}){}
+Monitor::Monitor(HWND window):window_(window){}
 
 void Monitor::follow(const Library& library) {
     std::vector<Source> next;
     auto followList=[&](const Playlist& list) {
+        if (!list.hasSources()) return;
         Source source{list.id,list.folders,{}};
         for (const auto& track:list.items)
             if (!list.linked(track.path)) source.singles.push_back({track.path,track.fileId});
         next.push_back(std::move(source));
     };
-    if (library.singles.size()) followList(library.singles);
     for (const auto& list:library.groups) followList(list);
     std::lock_guard lock(mutex_);
     sources_=std::move(next);
     for (const auto& result:ready_) if (result.manual) requested_.insert(result.id);
     ready_.clear();
     ++revision_;
+    if (!sources_.empty() && !thread_.joinable())
+        thread_=std::jthread([this](std::stop_token stop){run(stop);});
     signal_.notify_one();
 }
 
@@ -39,9 +41,16 @@ std::vector<Snapshot> Monitor::drain() {
 namespace {
 struct Watch {
     HANDLE handle=INVALID_HANDLE_VALUE;
+    PTP_WAIT wait{};
     bool recursive{},tracksFiles{};
     std::set<int> groups;
     void close() {
+        if (wait) {
+            SetThreadpoolWait(wait,nullptr,nullptr);
+            WaitForThreadpoolWaitCallbacks(wait,TRUE);
+            CloseThreadpoolWait(wait);
+            wait=nullptr;
+        }
         if (handle!=INVALID_HANDLE_VALUE) FindCloseChangeNotification(handle);
         handle=INVALID_HANDLE_VALUE;
     }
@@ -53,40 +62,66 @@ void Monitor::run(std::stop_token stop) {
     using namespace std::chrono_literals;
     std::map<fs::path,Watch,PathLess> watches;
     std::vector<Source> sources;
-    unsigned version=0, tick=0;
+    // Native waits work beyond MAXIMUM_WAIT_OBJECTS. The callback only
+    // wakes this thread. This thread owns the handles and all scanning.
+    auto notify=[](PTP_CALLBACK_INSTANCE,void* context,PTP_WAIT,TP_WAIT_RESULT) {
+        auto& monitor=*static_cast<Monitor*>(context);
+        std::lock_guard lock(monitor.mutex_);
+        monitor.notified_=true;
+        monitor.signal_.notify_one();
+    };
+    using Clock=std::chrono::steady_clock;
+    auto maintenance=Clock::now();
+    unsigned version=0;
+    bool poll=false;
     while (!stop.stop_requested()) {
         std::set<int> dirty,manual;
+        bool rebuild=false;
         {
             std::unique_lock lock(mutex_);
-            auto needsScan=[&]{return version!=revision_ || !requested_.empty();};
-            if (watches.empty()) signal_.wait(lock,stop,needsScan);
-            else signal_.wait_for(lock,stop,800ms,needsScan);
+            auto requested=[&]{return version!=revision_ || !requested_.empty();};
+            auto wake=[&]{return requested() || notified_;};
+            if (watches.empty()) signal_.wait(lock,stop,wake);
+            else {
+                const auto deadline=poll?std::min(maintenance,Clock::now()+800ms):maintenance;
+                signal_.wait_until(lock,stop,deadline,wake);
+            }
+            // Coalesce a copy/rename burst. A manual refresh, subscription
+            // change or shutdown always interrupts the short delay.
+            if (notified_ && !requested()) signal_.wait_for(lock,stop,150ms,requested);
+            notified_=false;
+            if (stop.stop_requested()) break;
             manual.swap(requested_);
             dirty=manual;
-            if (stop.stop_requested()) break;
             if (version!=revision_) {
                 version=revision_;
                 sources=std::move(sources_);
-                watches.clear();
-                for (auto& s:sources) {
-                    dirty.insert(s.id);
-                    for (const auto& f:s.folders) {
-                        auto& w=watches[f.root];
-                        w.tracksFiles=true;
-                        w.recursive|=f.recursive;
-                        w.groups.insert(s.id);
-                        if (f.root!=f.root.root_path())
-                            watches[f.root.parent_path()].groups.insert(s.id);
-                    }
-                    for (auto& item:s.singles) {
-                        auto& w=watches[item.path.parent_path()];
-                        w.tracksFiles=true;
-                        w.groups.insert(s.id);
-                    }
+                rebuild=true;
+            }
+        }
+        // Never join a pending wait callback while holding mutex_.
+        if (rebuild) {
+            watches.clear();
+            for (const auto& s:sources) {
+                dirty.insert(s.id);
+                for (const auto& f:s.folders) {
+                    auto& w=watches[f.root];
+                    w.tracksFiles=true;
+                    w.recursive|=f.recursive;
+                    w.groups.insert(s.id);
+                    if (f.root!=f.root.root_path())
+                        watches[f.root.parent_path()].groups.insert(s.id);
+                }
+                for (const auto& item:s.singles) {
+                    auto& w=watches[item.path.parent_path()];
+                    w.tracksFiles=true;
+                    w.groups.insert(s.id);
                 }
             }
         }
-        ++tick;
+        const bool check=!rebuild && Clock::now()>=maintenance;
+        poll=false;
+        bool offline=false;
         for (auto& [folder,watch]:watches) {
             if (stop.stop_requested()) return;
             bool rescan=false;
@@ -97,20 +132,28 @@ void Monitor::run(std::stop_token stop) {
                 if (watch.tracksFiles)
                     filter|=FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_SIZE|FILE_NOTIFY_CHANGE_LAST_WRITE;
                 watch.handle=FindFirstChangeNotificationW(folder.c_str(),watch.recursive,filter);
-                // Unsupported filesystems and disconnected drives get a slow fallback.
-                rescan=watch.handle!=INVALID_HANDLE_VALUE || tick%10==0;
+                if (watch.handle!=INVALID_HANDLE_VALUE) {
+                    watch.wait=CreateThreadpoolWait(notify,this,nullptr);
+                    if (watch.wait) SetThreadpoolWait(watch.wait,watch.handle,nullptr);
+                    rescan=true;
+                } else rescan=check;
             } else {
-                DWORD result=WaitForSingleObject(watch.handle,0);
-                if (result==WAIT_TIMEOUT && tick%10==0 && GetFileAttributesW(folder.c_str())==INVALID_FILE_ATTRIBUTES) {
+                const DWORD result=WaitForSingleObject(watch.handle,0);
+                if (result==WAIT_TIMEOUT && check && GetFileAttributesW(folder.c_str())==INVALID_FILE_ATTRIBUTES) {
                     watch.close();
                     rescan=true;
                 } else if (result!=WAIT_TIMEOUT) {
                     rescan=true;
                     if (result!=WAIT_OBJECT_0 || !FindNextChangeNotification(watch.handle)) watch.close();
+                    else if (watch.wait) SetThreadpoolWait(watch.wait,watch.handle,nullptr);
                 }
             }
+            offline|=watch.handle==INVALID_HANDLE_VALUE;
+            poll|=watch.handle!=INVALID_HANDLE_VALUE && !watch.wait;
             if (rescan) dirty.insert(watch.groups.begin(),watch.groups.end());
         }
+        if (check || rebuild) maintenance=Clock::now()+(offline?8s:60s);
+        else if (offline) maintenance=std::min(maintenance,Clock::now()+8s);
         if (dirty.empty()) continue;
         // Albums commonly live side by side. Enumerating the same parent
         // once per album makes startup quadratic in the number of siblings.

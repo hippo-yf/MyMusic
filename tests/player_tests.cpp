@@ -42,6 +42,13 @@ static void testList(const fs::path& dir) {
     makeWave(dir / L"sub" / L"test.WAV");
     std::ofstream(dir / "ignore.txt");
     Playlist q;
+    expect(isAudio(L"track.FLaC") && isAudio(L"music.aIfF") && isAudio(L".track.Mp3") &&
+           !isAudio(L".mp3") && !isAudio(dir/L".FLAC") && !isAudio(dir/L"broken.wav.txt"),
+           "audio suffixes and extensionless dotfiles");
+    const FolderSource direct{dir/L"sub",false},nested{dir/L"sub",true},root{dir.root_path(),true};
+    expect(direct.contains(dir/L"SUB"/L"a.wav") && !direct.contains(dir/L"sub"/L"more"/L"a.wav") &&
+           nested.contains(dir/L"sub"/L"more"/L"a.wav") && !nested.contains(dir/L"subset"/L"a.wav") &&
+           root.contains(first),"folder boundaries, recursion, case and drive roots");
     auto batch = collectAudio({dir});
     expect(batch.size() == 2, "scan nested directories and filter");
     expect(collectAudio({dir},false).size() == 1, "exclude subfolders");
@@ -93,7 +100,7 @@ static void testList(const fs::path& dir) {
     song->duration=147.5;
     song->info={987654,320000,48000,2,24};
     song->modified=12345;
-    song->coverKey=coverFixture(state,18);
+    song->setCoverKey(coverFixture(state,18));
     song->level={.15,.75,true};
     song->coverKnown=song->cached=true;
     lib.session.directory=dir;
@@ -122,27 +129,27 @@ static void testList(const fs::path& dir) {
     expect(item->title==song->title && item->artist==song->artist && item->duration==song->duration &&
            item->info.bytes==987654 && item->info.bitrate==320000 && item->info.sampleRate==48000 &&
            item->info.channels==2 && item->info.bits==24 && item->cached && item->modified==12345 &&
-           item->coverKnown && item->coverKey==song->coverKey && !restored.coverFor(*item).empty() &&
+           item->coverKnown && item->coverKey()==song->coverKey() && !restored.coverFor(*item).empty() &&
            item->level==song->level,"cache audio properties and binary cover");
     // An existing 3.9 playlist has an RMS from the five-second sampling plan.
     const auto previousPlan=dir/L"old-levels.playlist";
     {
         std::ofstream output(previousPlan,std::ios::binary);
         output<<"MyMusic3 -2 -2 0 1 0.37 2 0\nV 1 0.15 2\nU 0 0\n";
-        legacyTrack(output,song->path,song->duration,song->coverKey);
+        legacyTrack(output,song->path,song->duration,song->coverKey());
     }
     Library upgraded;
     upgraded.load(previousPlan);
     expect(upgraded.match.enabled && !upgraded.match.reference && upgraded.current() &&
-           !upgraded.current()->level.measured() && upgraded.current()->coverKey==song->coverKey &&
+           !upgraded.current()->level.measured() && upgraded.current()->coverKey()==song->coverKey() &&
            upgraded.volume==lib.volume,"invalidate only old levels and reference");
     // 3.10.0 cached a duration estimate for raw AAC and could sample
     // different regions on long AAC and FLAC tracks. Other tags stay valid.
     const auto previousSeek=dir/L"old-seek.playlist";
     {
         Library source;
-        source.singles.append({dir/L"1.AAC",dir/L"2.flac",dir/L"3.m4a"});
-        for (auto& track:source.singles.items) {
+        source.defaultAlbum().append({dir/L"1.AAC",dir/L"2.flac",dir/L"3.m4a"});
+        for (auto& track:source.defaultAlbum().items) {
             track.duration=9.964;
             track.cached=true;
             track.modified=12345;
@@ -152,16 +159,16 @@ static void testList(const fs::path& dir) {
         expect(source.save(saved),"save cached durations");
         Library current;
         current.load(saved);
-        expect(current.singles.size()==3 && current.singles.items[0].cached &&
-               current.singles.items[0].duration>9 && current.singles.items[1].level.measured(),
+        expect(current.defaultAlbum().size()==3 && current.defaultAlbum().items[0].cached &&
+               current.defaultAlbum().items[0].duration>9 && current.defaultAlbum().items[1].level.measured(),
                "preserve current timing cache");
         std::ofstream output(previousSeek,std::ios::binary);
         output<<"MyMusic3 -2 -2 0 1 0.37 2 0\nV 1 0.15 3\nU 0 0\n";
-        for (const auto& t:source.singles.items) legacyTrack(output,t.path,t.duration);
+        for (const auto& t:source.defaultAlbum().items) legacyTrack(output,t.path,t.duration);
     }
     Library timing;
     timing.load(previousSeek);
-    const auto& cached=timing.singles.items;
+    const auto& cached=timing.defaultAlbum().items;
     expect(cached.size()==3 && !cached[0].cached && !cached[0].duration && !cached[0].level.measured() &&
            !cached[1].cached && !cached[1].duration && !cached[1].level.measured() &&
            cached[2].cached && cached[2].level.measured() && timing.match.reference==.15,
@@ -303,7 +310,7 @@ static void testFilenameOrder(const fs::path& dir) {
     group.items[0].cached=true;
     group.items[0].duration=37.5;
     const auto key=coverFixture(dir/L"numbered.playlist",37);
-    group.items[0].coverKey=key;
+    group.items[0].setCoverKey(key);
     group.items[0].coverKnown=true;
     int target=group.append({b,a});
     expect(target==1 && group.current==2 && lib.current()->path==c && lib.current()->cached,
@@ -323,7 +330,7 @@ static void testFilenameOrder(const fs::path& dir) {
     Library restored;
     restored.load(state);
     expect(restored.active() && restored.active()->current==2 && restored.current()->path==c &&
-           restored.current()->coverKey==key && !restored.coverFor(*restored.current()).empty() && restored.current()->duration==37.5 &&
+           restored.current()->coverKey()==key && !restored.coverFor(*restored.current()).empty() && restored.current()->duration==37.5 &&
            restored.session.position==17.5,"sort cached playlist retaining metadata and selected file");
     std::ofstream(state)<<"MyMusic2 0 0 0 1 0.37 2 0 0 0 0 0\nG 1 0 old\n"
                         <<winrt::to_string(c.native())<<'\n'<<winrt::to_string(b.native())<<'\n';
@@ -334,7 +341,7 @@ static void testFilenameOrder(const fs::path& dir) {
 
 static void testMoves(const fs::path& dir) {
     Library lib;
-    constexpr int loose=Library::singlesId;
+    const int loose=lib.defaultAlbum().id;
     auto book=dir/L"有声书";
     fs::create_directory(book);
     const auto a=book/L"第10集.wav",b=book/L"第11集.wav",newer=book/L"第1集.wav";
@@ -342,25 +349,25 @@ static void testMoves(const fs::path& dir) {
     makeWave(a);
     makeWave(b);
     makeWave(song);
-    lib.singles.append({dir/L"1.wav",song,dir/L"10.wav"});
-    lib.singles.select(1);
+    lib.defaultAlbum().append({dir/L"1.wav",song,dir/L"10.wav"});
+    lib.defaultAlbum().select(1);
     lib.activeId=loose;
     lib.current()->cached=true;
     const auto key=coverFixture(dir/L"moves.playlist",55);
-    lib.current()->coverKey=key;
+    lib.current()->setCoverKey(key);
     int x=lib.create(L"甲").id;
     int y=lib.create(L"乙").id;
     lib.find(x)->addFolder(book,true);
     lib.find(x)->append({b,a});
     expect(!lib.move({x},{y,0}).group && !lib.move({x,2},{0,0}).group &&
            !lib.move({x,0},{x,1}).group && !lib.find(x)->manualOrder,"invalid and unchanged drops");
-    expect(lib.move({loose,1},{0,3})==Row{loose,2} && lib.current()->path==song &&
-           lib.singles.manualOrder,"manual top-level song order");
+    expect(lib.move({loose,1},{loose,3})==Row{loose,2} && lib.current()->path==song &&
+           lib.defaultAlbum().manualOrder,"manual order within default album");
     expect(lib.move({y},{0,1})==Row{y} &&
-           lib.rows(true)==std::vector<Row>{{loose,0},{y},{loose,1},{loose,2},{x}},
-           "group between singles");
+           lib.rows(true)==std::vector<Row>{{loose},{y},{x}},
+           "default album takes one header slot");
     expect(lib.move({loose,2},{x,1})==Row{x,1} && lib.activeId==x && lib.current()->path==song &&
-           lib.current()->cached && lib.current()->coverKey==key,"move active song with cached tags");
+           lib.current()->cached && lib.current()->coverKey()==key,"move active song with cached tags");
     expect(lib.move({x,2},{x,0})==Row{x,0} && lib.current()->path==song &&
            lib.active()->current==2 && lib.active()->excluded.empty(),"reorder around selection");
     expect(lib.move({x,1},{y,0})==Row{y,0} && lib.current()->path==song &&
@@ -379,11 +386,11 @@ static void testMoves(const fs::path& dir) {
     expect(lib.save(state),"save manual orders");
     Library copy;
     copy.load(state);
-    int first=copy.groups.at(0).id,second=copy.groups.at(1).id;
-    expect(copy.rows(true)==std::vector<Row>{{loose,0},{first},{loose,1},{second}} &&
-           copy.groups[0].name==L"乙" && copy.groups[1].name==L"甲" && copy.activeId==second &&
+    int first=copy.groups.at(1).id,second=copy.groups.at(2).id;
+    expect(copy.rows(true)==std::vector<Row>{{copy.defaultId},{first},{second}} &&
+           copy.groups[1].name==L"乙" && copy.groups[2].name==L"甲" && copy.activeId==second &&
            copy.current()->path==song && copy.active()->items.front().path==b &&
-           copy.active()->excluded.contains(a) && copy.active()->manualOrder && copy.singles.manualOrder,
+           copy.active()->excluded.contains(a) && copy.active()->manualOrder && copy.defaultAlbum().manualOrder,
            "restore order, active track and folder exclusions after restart");
     expect(copy.active()->advance(1,true) && copy.current()->path==newer &&
            copy.active()->advance(-1) && copy.current()->path==song,"playback follows manual order");
@@ -392,17 +399,16 @@ static void testMoves(const fs::path& dir) {
            copy.current()->path==song,"restore numeric order without losing selection");
     expect(copy.move({first,0},{second,0})==Row{second,0} && !copy.active()->excluded.contains(a) &&
            copy.current()->path==song,"return file to linked folder");
-    copy.removeTrack({loose,0}); // Remove the song preceding the first header.
-    expect(copy.rows(true)==std::vector<Row>{{first},{loose,0},{second}},"keep relative position after deletion");
-    expect(copy.move({second,copy.active()->current},{0,3})==Row{loose,1} &&
-           copy.activeId==loose && copy.current()->path==song &&
-           copy.rows(true)==std::vector<Row>{{first},{loose,0},{second},{loose,1}},
-           "move song outside all collections");
-    Snapshot missing{loose};
+    copy.removeTrack({copy.defaultId,0});
+    expect(copy.rows(true)==std::vector<Row>{{copy.defaultId},{first},{second}},"keep album order after deletion");
+    expect(!copy.move({second,copy.active()->current},{0,1}).group,"tracks cannot be moved outside albums");
+    expect(copy.move({second,copy.active()->current},{copy.defaultId,1})==Row{copy.defaultId,1} &&
+           copy.activeId==copy.defaultId && copy.current()->path==song,"move song back into default album");
+    Snapshot missing{copy.defaultId};
     missing.manual=true;
     missing.deleted.insert(dir/L"10.wav");
     copy.reconcile(missing);
-    expect(copy.rows(true)==std::vector<Row>{{first},{second},{loose,0}} &&
+    expect(copy.rows(true)==std::vector<Row>{{copy.defaultId},{first},{second}} &&
            copy.current()->path==song,"manual refresh of missing loose files preserves order");
 
     // A 3.3 file has no manual-order fields on U and G lines.
@@ -410,8 +416,9 @@ static void testMoves(const fs::path& dir) {
     {
         std::ofstream out(old,std::ios::binary);
         out<<"MyMusic3 1 1 0 1 0.37 2 0\nU 0\n";
-        for (const auto& t:lib.singles.items) legacyTrack(out,t.path,0,{},true);
+        for (const auto& t:lib.defaultAlbum().items) legacyTrack(out,t.path,0,{},true);
         for (const auto& group:lib.groups) {
+            if (group.id==lib.defaultId) continue;
             const auto root=group.folders.empty()?std::string{}:winrt::to_string(group.folders[0].root.native());
             out<<"G 1 "<<group.current<<" 1 "<<std::quoted(winrt::to_string(group.name))<<' '
                <<std::quoted(root)<<'\n';
@@ -419,8 +426,8 @@ static void testMoves(const fs::path& dir) {
         }
     }
     copy.load(old);
-    expect(!copy.singles.manualOrder && !copy.groups.at(0).manualOrder &&
-           copy.groups[0].singlesBefore==-1 && copy.rows(true).at(1)==Row{loose,1} &&
+    expect(!copy.defaultAlbum().manualOrder && !copy.groups.at(1).manualOrder &&
+           copy.groups[0].name==L"默认专辑" && copy.rows(true).at(0)==Row{copy.defaultId} &&
            copy.current() && copy.current()->path==song && copy.active()->items.front().path==newer,
            "keep default layout, automatic order and selection when upgrading 3.3");
 }
@@ -467,6 +474,65 @@ static void testPresetStorage(const fs::path& dir) {
 
     lib.userPresets.clear();
     lib.session.spectrumBands=23;
+    Bands custom;
+    expect(!custom.setFrequency(-1,20) && !custom.setFrequency(8,20000) &&
+           !custom.setFrequency(0,19) && !custom.setFrequency(7,20001) &&
+           !custom.setFrequency(2,80) && !custom.setFrequency(2,500) && custom==Bands{},
+           "out-of-range and non-increasing EQ centres leave the curve untouched");
+    expect(custom.setFrequency(0,20) && custom.setFrequency(7,20000) &&
+           custom.setFrequency(2,81) && custom.setFrequency(2,499) &&
+           custom.neutral() && custom.customFrequencies() && custom.resample(8)==custom,
+           "inclusive Hz endpoints and neighbours one Hz apart work on neutral curves");
+    const auto original=custom;
+    auto invalid=custom.frequencies();
+    invalid[3]=invalid[2];
+    expect(!custom.setFrequencies(invalid) && custom==original,"reject invalid stored layouts atomically");
+    expect(custom.setFrequency(2,200) && custom.setFrequency(0,31) && custom.setFrequency(7,16000) &&
+           !custom.customFrequencies() && custom==Bands{},"restoring the defaults recovers canonical identity");
+    Bands sampled{0,12,0};
+    expect(sampled.setFrequency(1,500) && sampled.resample(8)[3]==12,
+           "resampling interpolates at edited centres");
+    expect(sampled.gainAt(20)==0 && sampled.gainAt(500)==12 && sampled.gainAt(20000)==0 &&
+           std::abs(sampled.gainAt(200)-6)<1e-6 && sampled.resample(8)[2]==6,
+           "gain follows slider interpolation at the log midpoint, centres and endpoints");
+    Bands smooth{0,10,0};
+    expect(smooth.setFrequencies({100,400,1600}) && !smooth.cubicSpline &&
+           std::abs(smooth.gainAt(200)-5)<1e-6,"linear remains the default");
+    smooth.cubicSpline=true;
+    // With equally spaced log centres the natural spline at each midpoint
+    // is 11/16 of the peak, while linear interpolation is 1/2.
+    expect(std::abs(smooth.gainAt(200)-6.875)<1e-6 && std::abs(smooth.gainAt(800)-6.875)<1e-6 &&
+           smooth.gainAt(20)==0 && smooth.gainAt(400)==10 && smooth.gainAt(20000)==0 &&
+           smooth.resample(8).cubicSpline && smooth.resample(8)[2]==7,"natural spline on a log frequency scale");
+    expect(smooth.insertFrequency(200)==1 && smooth[1]==7 && smooth[2]==10 && smooth.eraseFrequency(1),
+           "insert on the spline without moving existing controls");
+    expect(smooth.setFrequencies({20,21,20000}) && smooth.gainAt(1000)==12,
+           "limit spline overshoot with tightly spaced controls to slider range");
+    auto points=sampled;
+    expect(!points.eraseFrequency(0) && points.insertFrequency(500)<0 && points.insertFrequency(19)<0 &&
+           points.insertFrequency(20001)<0 && points==sampled,"enforce anchor limits without mutating the curve");
+    expect(points.insertFrequency(200)==1 && points[1]==sampled.resample(8)[2] &&
+           points.frequency(2)==500 && points[2]==12 &&
+           points.eraseFrequency(1) && points==sampled,"insert and remove an anchor without resampling");
+    while (points.size()<Bands::maximum)
+        expect(points.insertFrequency(points.gapFrequency())>=0,"insert a point into an unoccupied log interval");
+    expect(points.insertFrequency(20)<0 && points.size()==12,"enforce the filter count limit");
+    auto cascade=[](Bands curve) {
+        curve.mode=EqMode::cascade;
+        return EqResponse(curve,48000);
+    };
+    const auto boost=cascade({0,6,0}),cut=cascade({0,-6,0});
+    expect(std::abs(boost.db(1000)-6)<1e-6 && std::abs(cut.db(1000)+6)<1e-6 &&
+           std::abs(boost.db(4000)-4.065)<.01 && std::abs(cut.db(4000)+2.142)<.01 &&
+           std::abs(EqResponse({},44100).db(20))<1e-6,"centre and off-centre responses match the Windows filters");
+    expect(EqResponse({},44100).at(20000).degrees==0 && std::abs(boost.at(1000).degrees)<1e-6 &&
+           boost.at(500).degrees>0 && boost.at(4000).degrees<0 &&
+           cut.at(500).degrees<0 && cut.at(4000).degrees>0,
+           "the phase of an isolated boost or cut changes sign at its centre");
+    const auto together=cascade({6,-4,0}).at(240);
+    const auto left=cascade({6,0,0}).at(240),right=cascade({0,-4,0}).at(240);
+    expect(std::abs(together.db-left.db-right.db)<1e-6 &&
+           std::abs(together.degrees-left.degrees-right.degrees)<1e-6,"cascaded dB and phase add independently");
     for (int n=Bands::minimum;n<=Bands::maximum;++n) {
         auto curve=Bands::flat(n);
         int previous=0;
@@ -541,12 +607,20 @@ static void testAudio(const fs::path& file) {
     check(p.seek(2), "seek");
     pump(250ms);
     expect(std::abs(p.state().seconds - 2) < 0.15, "seek result");
+    auto fir=presets[3].gains;
+    fir.mode=EqMode::minimumPhaseFir;
+    check(p.setBands(fir),"apply FIR to a paused prefilled queue");
+    expect(p.eqSampleRate()==44100 && std::abs(p.state().seconds-2)<.05 && p.state().gain==0,
+           "FIR uses source rate and retains playhead and volume");
     check(p.setRate(1.5), "set playback speed");
+    expect(p.eqSampleRate()==66150,"FIR tracks the pitch-changing playback rate");
     check(p.play(true), "resume");
     pump(900ms);
     auto sped = p.state();
     std::cout << "rate=" << sped.rate << " position=" << sped.seconds << std::endl;
     expect(std::abs(sped.rate - 1.5) < 0.01 && sped.seconds > 3, "speed and resume");
+    fir.cubicSpline=true;
+    check(p.setBands(fir),"update FIR on a playing stream");
     for (double rate : {minRate, 1.37, maxRate}) {
         check(p.setRate(rate), "change speed while playing");
         pump(150ms);
@@ -557,7 +631,14 @@ static void testAudio(const fs::path& file) {
         std::cout << "rate=" << after.rate << " progress in 500ms=" << delta << std::endl;
         expect(std::abs(after.rate - rate) < .001 && std::abs(delta-rate*.5) < .18, "continuous speed");
     }
-    check(p.setBands({4,-2,3,0}), "apply equalizer while playing");
+    auto cascade=fir;
+    cascade.mode=EqMode::cascade;
+    const auto beforeSwitch=p.state().seconds;
+    check(p.setBands(cascade),"return to native cascade while playing");
+    check(p.setBands({4,-2,3,0}), "apply fitted IIR while playing");
+    check(p.setBands(fir),"return to FIR while playing");
+    expect(std::abs(p.state().seconds-beforeSwitch)<.2 && p.state().gain==0,
+           "switch paths without a time jump or volume change");
     check(p.seek(7.5), "seek near end");
     pump(5s, Player::ended);
     p.close();

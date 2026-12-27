@@ -3,6 +3,7 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
+#include <array>
 #include <map>
 #include <string>
 #include <string_view>
@@ -33,8 +34,10 @@ inline Rect box(float x, float y, float w, float h) {
 }
 
 enum class Align { left, center, right };
+enum class LineStyle { solid, dashed, dotted };
+enum class TextFace { automatic, yaHei };
 enum class Icon {
-    wave, search, add, folder, folderPlus, trash, more, close, minimize, maximize, restore,
+    wave, search, edit, add, folder, folderPlus, trash, more, close, minimize, maximize, restore,
     play, pause, previous, next, order, loop, repeat, shuffle, speaker, muted, note,
     reverse, pin, unpin, mini, expand, hideList, showList, equalizer, sun, moon, refresh, chevron, down,
     letter, number, fileSize, calendar, artist, album, clock, ascending, descending
@@ -66,30 +69,44 @@ public:
     void gradient(Rect r, Color top, Color bottom);
     void outline(Rect r, Color c, float radius, float width = 1);
     void circle(float x, float y, float radius, Color c, float opacity = 1);
-    void line(Point a, Point b, Color c, float width = 1.6f);
-    void path(std::initializer_list<Point> points, Color c, float stroke = 0);
-    void wave(std::span<const Point> points,Color color,float width,float opacity);
+    void line(Point a, Point b, Color c, float width = 1.6f,LineStyle style=LineStyle::solid);
+    void path(std::span<const Point> points, Color c, float stroke,LineStyle style=LineStyle::solid);
+    void fillPath(std::span<const Point> points,Color color,float opacity);
+    void path(std::initializer_list<Point> points, Color c, float stroke = 0) {
+        path(std::span<const Point>(points),c,stroke);
+    }
+    void wave(std::span<const Point> points,Color color,float width,float opacity,bool stepped);
     void text(std::wstring_view value, Rect r, float size, Color color,
-              int weight = 400, Align align = Align::left);
+              int weight = 400, Align align = Align::left, TextFace face = TextFace::automatic);
     Microsoft::WRL::ComPtr<IDWriteTextLayout> infoLayout(std::wstring_view value,float width,
                                                          float size,bool heading);
     void drawInfoLine(IDWriteTextLayout* layout,Rect r,Color color,Color highlight,
                       UINT32 start,UINT32 count);
     void trackTags(Rect bounds,std::wstring_view artist,std::wstring_view album,float size,Color color);
-    void lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                   const lyrics::Highlight& progress);
+    bool lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
+                   const lyrics::Highlight& progress,float pan=-1);
     void icon(Icon icon, float x, float y, float size, Color color);
     void logo(Rect bounds,Color background,Color ink);
     HICON windowIcon(int size,Color background,Color ink) const;
     void cover(Rect r,const CoverPalette& palette);
-    void changeCover(std::vector<unsigned char> bytes);
+    bool showingCover(std::string_view key) const {
+        return !key.empty() && !encoded_.empty() && key==coverKey_;
+    }
+    void changeCover(std::vector<unsigned char> bytes,std::string_view key={});
     void emptyArt(float x, float y, Color accent, Color light);
 
 private:
     friend class ViewTest;
     template<typename T> using Ptr = Microsoft::WRL::ComPtr<T>;
     ID2D1SolidColorBrush* brush(Color c, float opacity = 1);
-    IDWriteTextFormat* textFormat(std::wstring_view value,float size,int weight,Align align);
+    Ptr<ID2D1PathGeometry> geometry(std::span<const Point> points,bool closed);
+    ID2D1StrokeStyle* strokeStyle(LineStyle style) const {
+        if (style==LineStyle::dashed) return dashed_.Get();
+        if (style==LineStyle::dotted) return dotted_.Get();
+        return rounded_.Get();
+    }
+    IDWriteTextFormat* textFormat(std::wstring_view value,float size,int weight,Align align,
+                                  TextFace face=TextFace::automatic);
     Ptr<ID2D1Bitmap> artwork();
     Ptr<ID2D1Factory> factory_;
     Ptr<IDWriteFactory> fonts_;
@@ -112,10 +129,20 @@ private:
     Ptr<ID2D1SolidColorBrush> brush_;
     Ptr<ID2D1LinearGradientBrush> gradient_;
     Color gradientTop_{},gradientBottom_{};
-    Ptr<ID2D1StrokeStyle> rounded_;
+    Ptr<ID2D1StrokeStyle> rounded_,dashed_,dotted_;
     Ptr<ID2D1Bitmap> cover_, fallback_;
     CoverPalette fallbackPalette_{};
     std::vector<unsigned char> encoded_;
+    std::string coverKey_;
     using Key = std::tuple<float, int, Align, bool>;
     std::map<Key, Ptr<IDWriteTextFormat>> formats_;
+    struct TextRun {
+        Ptr<IDWriteTextLayout> layout;
+        IDWriteTextFormat* format{}; // owned by formats_
+        float width{},height{};
+        std::wstring text;
+    };
+    // Bounded by visible controls, independent of library length.
+    std::array<TextRun,80> textRuns_{};
+    size_t nextRun_{};
 };

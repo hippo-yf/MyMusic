@@ -14,6 +14,7 @@ public:
     static constexpr UINT failed = WM_APP + 3;
 
     static constexpr UINT buffered = WM_APP + 9;
+    static constexpr UINT previewReady = WM_APP + 13;
     static constexpr size_t maxQueueBytes = 1024*1024;
 
     struct State {
@@ -31,21 +32,27 @@ public:
     ~Player();
     HRESULT open(const std::wstring& path, double volume, bool analyzeSpectrum=true) noexcept;
     void enableSpectrum(bool enabled);
-    void close() noexcept;
+    void close(bool waitForRelease=true) noexcept;
     bool active() const { return media_ != nullptr; }
+    WPARAM requestId() const { return request_; }
     bool accepts(WPARAM request) const { return active() && request == request_; }
     bool acceptsEnd(WPARAM request,LPARAM generation) const;
     HRESULT play(bool playing) noexcept;
     HRESULT seek(double seconds) noexcept;
     HRESULT setRate(double rate) noexcept;
-    HRESULT setBands(const Bands& db) noexcept;
+    HRESULT setBands(const Bands& db,bool dragging=false) noexcept;
+    HRESULT applyPreview() noexcept;
+    EqResponse response(const Bands& target) const;
+    unsigned eqSampleRate() const noexcept;
     HRESULT setVolume(double volume) noexcept;
     State state() const noexcept;
     spectrum::Levels spectrumAtPlayback(int bands,spectrum::Marker* marker=nullptr) const noexcept;
 
 private:
     struct Media;
-    std::unique_ptr<Media> media_;
+    struct Worker;
+    std::unique_ptr<Worker> worker_;
+    std::shared_ptr<Media> media_;
     HWND window_;
     WPARAM request_{};
 };

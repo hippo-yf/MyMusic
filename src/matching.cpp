@@ -147,7 +147,6 @@ void App::levelReady() {
             }
         }
     };
-    store(lib_.singles);
     for (auto& list:lib_.groups) store(list);
     if (reference) {
         anchor_.clear();

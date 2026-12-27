@@ -11,7 +11,6 @@ using D2D1::BitmapProperties;
 using D2D1::ColorF;
 using D2D1::Ellipse;
 using D2D1::HwndRenderTargetProperties;
-using D2D1::LayerParameters;
 using D2D1::LinearGradientBrushProperties;
 using D2D1::Matrix3x2F;
 using D2D1::PixelFormat;
@@ -28,6 +27,12 @@ Graphics::Graphics() {
     auto style = StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
                                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
     check_hresult(factory_->CreateStrokeStyle(style, nullptr, 0, &rounded_));
+    style.dashStyle=D2D1_DASH_STYLE_DOT;
+    check_hresult(factory_->CreateStrokeStyle(style,nullptr,0,&dotted_));
+    style.dashStyle=D2D1_DASH_STYLE_CUSTOM;
+    style.startCap=style.endCap=style.dashCap=D2D1_CAP_STYLE_FLAT;
+    constexpr float dashes[]{4.f,2.f};
+    check_hresult(factory_->CreateStrokeStyle(style,dashes,2,&dashed_));
 }
 
 bool Graphics::begin(HWND window, float scale, bool& partial) {
@@ -160,26 +165,36 @@ void Graphics::circle(float x, float y, float radius, Color c, float opacity) {
     target_->FillEllipse(Ellipse({x, y}, radius, radius), brush(c, opacity));
 }
 
-void Graphics::line(Point a, Point b, Color c, float width) {
-    target_->DrawLine(a, b, brush(c), width, rounded_.Get());
+void Graphics::line(Point a, Point b, Color c, float width,LineStyle style) {
+    target_->DrawLine(a,b,brush(c),width,strokeStyle(style));
 }
 
-void Graphics::path(std::initializer_list<Point> points, Color c, float stroke) {
+Graphics::Ptr<ID2D1PathGeometry> Graphics::geometry(std::span<const Point> points,bool closed) {
     Ptr<ID2D1PathGeometry> shape;
     Ptr<ID2D1GeometrySink> sink;
     check_hresult(factory_->CreatePathGeometry(&shape));
     check_hresult(shape->Open(&sink));
-    sink->BeginFigure(*points.begin(), stroke ? D2D1_FIGURE_BEGIN_HOLLOW : D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLines(points.begin() + 1, static_cast<UINT32>(points.size() - 1));
-    sink->EndFigure(stroke ? D2D1_FIGURE_END_OPEN : D2D1_FIGURE_END_CLOSED);
+    sink->BeginFigure(points.front(),closed?D2D1_FIGURE_BEGIN_FILLED:D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddLines(points.data()+1, static_cast<UINT32>(points.size()-1));
+    sink->EndFigure(closed?D2D1_FIGURE_END_CLOSED:D2D1_FIGURE_END_OPEN);
     check_hresult(sink->Close());
-    if (stroke) target_->DrawGeometry(shape.Get(), brush(c), stroke, rounded_.Get());
-    else target_->FillGeometry(shape.Get(), brush(c));
+    return shape;
+}
+
+void Graphics::fillPath(std::span<const Point> points,Color color,float opacity) {
+    if (points.size()<3) return;
+    target_->FillGeometry(geometry(points,true).Get(),brush(color,opacity));
+}
+
+void Graphics::path(std::span<const Point> points,Color c,float stroke,LineStyle style) {
+    if (points.size()<2) return;
+    if (!stroke) return fillPath(points,c,1.f);
+    target_->DrawGeometry(geometry(points,false).Get(),brush(c),stroke,strokeStyle(style));
 }
 
 // The two ends are on the baseline. Direct2D closes the contour for the
 // translucent fill while leaving the baseline out of the stroked ridge.
-void Graphics::wave(std::span<const Point> points,Color color,float width,float opacity) {
+void Graphics::wave(std::span<const Point> points,Color color,float width,float opacity,bool stepped) {
     if (points.size()<2) return;
     Ptr<ID2D1PathGeometry> curve;
     Ptr<ID2D1GeometrySink> sink;
@@ -189,19 +204,25 @@ void Graphics::wave(std::span<const Point> points,Color color,float width,float 
     for (size_t i=1;i<points.size();++i) {
         const auto a=points[i-1],b=points[i];
         const auto middle=(a.x+b.x)*.5f;
-        sink->AddBezier(D2D1::BezierSegment({middle,a.y},{middle,b.y},b));
+        if (stepped) {
+            // Each band occupies the entire interval between its two edges.
+            const float edge=i==1?a.x:i+1==points.size()?b.x:middle;
+            if (i>1) sink->AddLine({edge,a.y});
+            sink->AddLine({edge,b.y});
+        } else sink->AddBezier(D2D1::BezierSegment({middle,a.y},{middle,b.y},b));
     }
     sink->EndFigure(D2D1_FIGURE_END_OPEN);
     check_hresult(sink->Close());
     target_->FillGeometry(curve.Get(),brush(color,.18f*opacity));
-    target_->DrawGeometry(curve.Get(),brush(color,opacity),width,rounded_.Get());
+    target_->DrawGeometry(curve.Get(),brush(color,opacity),width,stepped?nullptr:rounded_.Get());
 }
 
-IDWriteTextFormat* Graphics::textFormat(std::wstring_view value,float size,int weight,Align align) {
-    const bool chinese = std::any_of(value.begin(), value.end(), [](wchar_t ch) { return ch >= 0x3000; });
-    auto& format = formats_[{size, weight, align, chinese}];
+IDWriteTextFormat* Graphics::textFormat(std::wstring_view value,float size,int weight,Align align,TextFace face) {
+    const bool yaHei=face==TextFace::yaHei ||
+        std::any_of(value.begin(),value.end(),[](wchar_t ch) { return ch>=0x3000; });
+    auto& format = formats_[{size, weight, align, yaHei}];
     if (!format) {
-        check_hresult(fonts_->CreateTextFormat(chinese ? L"Microsoft YaHei UI" : L"Segoe UI",
+        check_hresult(fonts_->CreateTextFormat(yaHei ? L"Microsoft YaHei UI" : L"Segoe UI",
             nullptr, static_cast<DWRITE_FONT_WEIGHT>(weight), DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &format));
         format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -216,10 +237,32 @@ IDWriteTextFormat* Graphics::textFormat(std::wstring_view value,float size,int w
     return format.Get();
 }
 
-void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align) {
+void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align, TextFace face) {
     if (value.empty() || r.width() < 1) return;
-    target_->DrawText(value.data(),static_cast<UINT32>(value.size()),textFormat(value,size,weight,align),r.native(),
-                      brush(color), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    auto format=textFormat(value,size,weight,align,face);
+    if (value.size()>128 || r.height()<=0) {
+        target_->DrawText(value.data(),static_cast<UINT32>(value.size()),format,r.native(),
+                          brush(color),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        return;
+    }
+    // DirectWrite text shaping is independent of position, DPI and ink.
+    // Reuse it across slider moves, scrolling and floating panel repaints.
+    auto run=std::find_if(textRuns_.begin(),textRuns_.end(),[&](const TextRun& label) {
+        return label.format==format && label.width==r.width() && label.height==r.height() && label.text==value;
+    });
+    if (run==textRuns_.end()) {
+        run=textRuns_.begin()+nextRun_;
+        nextRun_=(nextRun_+1)%textRuns_.size();
+        Ptr<IDWriteTextLayout> layout;
+        check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),format,
+                                                r.width(),r.height(),&layout));
+        run->layout=std::move(layout);
+        run->format=format;
+        run->width=r.width();
+        run->height=r.height();
+        run->text=value;
+    }
+    target_->DrawTextLayout({r.left,r.top},run->layout.Get(),brush(color),D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 Graphics::Ptr<IDWriteTextLayout> Graphics::infoLayout(std::wstring_view value,float width,float size,bool heading) {
@@ -279,9 +322,9 @@ void Graphics::trackTags(Rect bounds,std::wstring_view artist,std::wstring_view 
     draw(albumLabel_,Icon::album,right);
 }
 
-void Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                         const lyrics::Highlight& progress) {
-    if (value.empty() || r.width()<1) return;
+bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
+                         const lyrics::Highlight& progress,float pan) {
+    if (value.empty() || r.width()<1) return false;
     // Keep the shaped glyphs intact as the playback position moves through a word.
     if (!lyricLayout_ || value!=lyricValue_ || size!=lyricSize_ || r.height()!=lyricHeight_) {
         check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),
@@ -302,7 +345,9 @@ void Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Co
         return x;
     };
     const auto fill=std::lerp(position(progress.begin),position(progress.end),progress.fraction);
-    const float x=width>r.width()?r.left-std::clamp(fill-r.width()*.6f,0.f,width-r.width()):r.cx()-width*.5f;
+    const float overflow=std::max(0.f,width-r.width());
+    const float offset=pan>=0?pan*overflow:std::clamp(fill-r.width()*.6f,0.f,overflow);
+    const float x=overflow>0?r.left-offset:r.cx()-width*.5f;
     const float cut=fill<=0?r.left:fill>=width?r.right:std::clamp(x+fill,r.left,r.right);
     auto part=[&](float left,float right,Color color) {
         if (right<=left) return;
@@ -312,6 +357,7 @@ void Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Co
     };
     part(r.left,cut,accent);
     part(cut,r.right,base);
+    return overflow>0;
 }
 
 namespace {
@@ -379,6 +425,10 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
     case Icon::search:
         target_->DrawEllipse(Ellipse({10.2f,10.2f},7.1f,7.1f),brush(c),2.1f);
         line({15.4f,15.4f},{21,21},c,2.4f);
+        break;
+    case Icon::edit:
+        stroke({{3,21},{4.2f,15.8f},{16.8f,3.2f},{20.8f,7.2f},{8.2f,19.8f},{3,21}});
+        stroke({{14,6},{18,10}});
         break;
     case Icon::add:
         line({4,12}, {20,12}, c, 2.2f);
@@ -632,19 +682,18 @@ std::vector<Color> landscape(int n,const CoverPalette& palette) {
         float shore = .992f - .19f*x - .05f*std::cos(6*x + .7f) - .09f*std::pow(x, 6.f);
         float pine = (.035f + x*x*.20f) * (.72f + .25f*noise());
         float trees = shore - pine * std::pow(std::abs(std::sin(109*x + std::sin(50*x))), 5.f);
+        // Work front-to-back. Only visible sky and water need the costly
+        // exponential shading. Keep the seeded noise sequence unchanged.
+        const float bankY=.79f + .43f*x + .012f*std::sin(31*x);
+        const float dx=x-sunX;
         for (int l = 0; l < n; ++l) {
-            float y = float(l) / n, dx = x-sunX, dy = y-sunY;
-            float dist = std::sqrt(dx*dx + dy*dy);
-            RGB color = mix(sky,dusk,y*2.15f);
-            color = mix(color,glow,(y - .23f)*3.5f);
-            color = mix(color,halo,.76f*std::exp(-dist*5.5f));
-            if (dist < .076f) color = sun;
-            if (y < horizon) {
-                for (int j = 0; j < 7; ++j) {
-                    if (y > top[j])
-                        color = mix(ridges[j],haze,.26f*(y-top[j])/.14f);
-                }
-            } else {
+            const float y=float(l)/n;
+            RGB color;
+            if (y>shore || y>bankY+.012f*noise()) {
+                color=mix(bank,dark,(y-.78f)*4);
+            } else if (y>trees && x>.69f) {
+                color=pines;
+            } else if (y>=horizon) {
                 float depth = (y-horizon)*3;
                 float sunlight = std::exp(-std::abs(dx + .033f*ripple[l])*9);
                 color = mix(lake,deep,depth);
@@ -652,10 +701,17 @@ std::vector<Color> landscape(int n,const CoverPalette& palette) {
                 float wave = std::sin(x * (130 + 60*ripple[l]) + 700*ripple[l]);
                 color = mix(color,glitter,std::max(0.f, wave-.4f) *
                     (sunlight + .12f) * std::max(0.f, ripple[l]+.3f));
+            } else {
+                int j=6;
+                while (j>=0 && y<=top[j]) --j;
+                if (j>=0) color=mix(ridges[j],haze,.26f*(y-top[j])/.14f);
+                else {
+                    const float dy=y-sunY,dist=std::sqrt(dx*dx+dy*dy);
+                    color=mix(sky,dusk,y*2.15f);
+                    color=mix(color,glow,(y-.23f)*3.5f);
+                    color=dist<.076f?sun:mix(color,halo,.76f*std::exp(-dist*5.5f));
+                }
             }
-            if (y > trees && x > .69f) color = pines;
-            if (y > shore || y > .79f + .43f*x + .012f*std::sin(31*x) + .012f*noise())
-                color = mix(bank,dark,(y-.78f)*4);
             pixels[l*n+i] = color.pixel(noise() * 4.f);
         }
     }
@@ -695,7 +751,8 @@ Graphics::Ptr<ID2D1Bitmap> Graphics::artwork() {
     return bitmap;
 }
 
-void Graphics::changeCover(std::vector<unsigned char> bytes) {
+void Graphics::changeCover(std::vector<unsigned char> bytes,std::string_view key) {
+    coverKey_=key;
     if (encoded_==bytes) return;
     encoded_ = std::move(bytes);
     cover_.Reset();
@@ -723,15 +780,15 @@ void Graphics::cover(Rect r,const CoverPalette& palette) {
     shadow.bottom += 4;
     for (int j = 0; j < 10; ++j)
         fill(shadow.inset(6.f-j),palette.foreground,16 + float(j)/2,(10-j)*.004f);
-    Ptr<ID2D1RoundedRectangleGeometry> mask;
-    check_hresult(factory_->CreateRoundedRectangleGeometry(RoundedRect(r.native(), 16, 16), &mask));
-    Ptr<ID2D1Layer> layer;
-    check_hresult(target_->CreateLayer(&layer));
-    target_->PushLayer(LayerParameters(r.native(), mask.Get()), layer.Get());
-    auto size = bitmap->GetSize();
-    auto edge = std::min(size.width, size.height);
-    auto crop = box(size.width/2, size.height/2, edge, edge);
-    target_->DrawBitmap(bitmap,r.native(),1,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,crop.native());
+    // Sample the centered crop directly into the rounded rectangle.
+    // A full offscreen layer and geometry mask per repaint are unnecessary.
+    Ptr<ID2D1BitmapBrush> art;
+    check_hresult(target_->CreateBitmapBrush(bitmap,&art));
+    const auto size=bitmap->GetSize();
+    const auto edge=std::min(size.width,size.height);
+    const float sx=r.width()/edge,sy=r.height()/edge;
+    art->SetTransform(Matrix3x2F(sx,0,0,sy,r.cx()-size.width*sx/2,r.cy()-size.height*sy/2));
+    target_->FillRoundedRectangle(RoundedRect(r.native(),16,16),art.Get());
     if (!cover_) {
         for (auto p : {Point{.21f,.24f}, Point{.275f,.204f}, Point{.32f,.25f}}) {
             float x = r.left + r.width()*p.x, y = r.top + r.height()*p.y;
@@ -740,7 +797,6 @@ void Graphics::cover(Rect r,const CoverPalette& palette) {
                  palette.nearShore,s*.31f);
         }
     }
-    target_->PopLayer();
 }
 
 void Graphics::emptyArt(float x, float y, Color accent, Color light) {

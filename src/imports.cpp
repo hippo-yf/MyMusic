@@ -13,11 +13,12 @@
 using namespace winrt::Windows::Storage;
 using namespace winrt::Windows::Storage::FileProperties;
 
-Imports::Imports(HWND window) : window_(window), thread_([this](std::stop_token s) { run(s); }) {}
+Imports::Imports(HWND window) : window_(window) {}
 
 void Imports::submit(Job job, bool urgent) {
     {
         std::lock_guard guard(lock_);
+        if (!thread_.joinable()) thread_=std::jthread([this](std::stop_token s) {run(s);});
         if (urgent) pending_.push_front(std::move(job));
         else pending_.push_back(std::move(job));
     }
@@ -36,6 +37,7 @@ void Imports::run(std::stop_token stop) {
             pending_.pop_front();
         }
         auto result = job(stop);
+        if (!result) continue;
         std::lock_guard guard(lock_);
         results_.push_back(std::move(result));
         if (results_.size() == 1) PostMessageW(window_, ready, 0, 0);
@@ -60,7 +62,7 @@ void Imports::loadLyrics(std::filesystem::path path,std::filesystem::path manual
     submit([path=std::move(path),manual=std::move(manual),done=std::move(done),request=lyricRequest_]
            (std::stop_token stop) mutable -> Completion {
         std::stop_callback cancel(stop,[&]{request.request_stop();});
-        if (request.stop_requested()) return []{};
+        if (request.stop_requested()) return {};
         lyrics::Sheet sheet;
         try { sheet=lyrics::load(path,manual,request.get_token()); }
         catch (const std::exception&) { /* A bad tag must not interrupt playback. */ }
@@ -72,9 +74,12 @@ void Imports::loadLyrics(std::filesystem::path path,std::filesystem::path manual
 
 void Imports::browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done,
                      bool lyricsOnly) {
-    submit([folder=std::move(folder),done,lyricsOnly](std::stop_token stop) {
+    cancelBrowse();
+    browseRequest_=std::stop_source{};
+    submit([folder=std::move(folder),done=std::move(done),lyricsOnly,request=browseRequest_](std::stop_token stop) -> Completion {
+        if (request.stop_requested()) return {};
         std::vector<BrowserEntry> entries;
-        std::error_code ec;
+        bool error=false;
         if (folder.empty()) {
             DWORD drives=GetLogicalDrives();
             for (int i=0;i<26;++i) if (drives & (1u<<i)) {
@@ -83,21 +88,37 @@ void Imports::browse(std::filesystem::path folder, std::function<void(std::vecto
                 entries.push_back({drive,drive,true});
             }
         } else {
-            std::filesystem::directory_iterator it(folder,ec),end;
-            for (; !ec && it!=end && !stop.stop_requested();it.increment(ec)) {
-                auto path=it->path();
-                auto attr=GetFileAttributesW(path.c_str());
-                if (attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM))) continue;
-                bool dir=(attr&FILE_ATTRIBUTE_DIRECTORY)!=0;
-                if (dir || (lyricsOnly?lyrics::supported(path):isAudio(path)))
-                    entries.push_back({path,path.filename().wstring(),dir});
+            // The directory listing already includes attributes. Avoid a
+            // separate filesystem query per entry, especially on network shares.
+            struct Search {
+                HANDLE handle;
+                ~Search() { if (handle!=INVALID_HANDLE_VALUE) FindClose(handle); }
+            };
+            WIN32_FIND_DATAW data{};
+            Search listing{FindFirstFileExW((folder/L"*").c_str(),FindExInfoBasic,&data,FindExSearchNameMatch,nullptr,0)};
+            if (listing.handle==INVALID_HANDLE_VALUE) error=GetLastError()!=ERROR_FILE_NOT_FOUND;
+            else {
+                do {
+                    if (request.stop_requested() || stop.stop_requested()) return {};
+                    const std::wstring_view name=data.cFileName;
+                    if (name==L"." || name==L".." ||
+                        (data.dwFileAttributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM))) continue;
+                    const bool dir=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+                    auto path=folder/data.cFileName;
+                    if (dir || (lyricsOnly?lyrics::supported(path):isAudio(path)))
+                        entries.push_back({std::move(path),data.cFileName,dir});
+                } while (FindNextFileW(listing.handle,&data));
+                error=GetLastError()!=ERROR_NO_MORE_FILES;
             }
+            if (request.stop_requested() || stop.stop_requested()) return {};
             std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b) {
                 if (a.folder!=b.folder) return a.folder;
                 return StrCmpLogicalW(a.name.c_str(),b.name.c_str())<0;
             });
         }
-        return [done,entries=std::move(entries),error=bool(ec)]() mutable {done(std::move(entries),error);};
+        return [done,request,entries=std::move(entries),error]() mutable {
+            if (!request.stop_requested()) done(std::move(entries),error);
+        };
     },true);
 }
 
@@ -143,14 +164,32 @@ void Imports::details(std::filesystem::path path, FileStamp cached, std::functio
     }, false);
 }
 
-void Imports::cover(std::filesystem::path path,std::filesystem::path playlist,
+void Imports::cover(std::filesystem::path path,std::filesystem::path playlist,std::string cachedKey,
                     std::function<void(ImageBytes,std::string)> done) {
-    submit([path=std::move(path),playlist=std::move(playlist),done](std::stop_token stop) {
+    cancelCover();
+    coverRequest_=std::stop_source{};
+    submit([path=std::move(path),playlist=std::move(playlist),cachedKey=std::move(cachedKey),
+            done=std::move(done),request=coverRequest_](std::stop_token stop) mutable -> Completion {
+        auto cancelled=[&]{return request.stop_requested() || stop.stop_requested();};
+        if (cancelled()) return {};
+        auto complete=[&](ImageBytes jpeg,std::string key) -> Completion {
+            return [request,done=std::move(done),jpeg=std::move(jpeg),key=std::move(key)]() mutable {
+                if (!request.stop_requested()) done(std::move(jpeg),std::move(key));
+            };
+        };
+        if (!cachedKey.empty()) {
+            auto cached=covers::load(playlist,cachedKey);
+            if (cancelled()) return {};
+            if (!cached.empty()) return complete(std::move(cached),std::move(cachedKey));
+        }
+        if (path.empty()) return complete({},{});
         ImageBytes bytes;
         try {
             auto file = StorageFile::GetFileFromPathAsync(path.native()).get();
+            if (cancelled()) return {};
             auto thumb = file.GetThumbnailAsync(ThumbnailMode::MusicView, covers::maxEdge,
                 ThumbnailOptions::UseCurrentScale).get();
+            if (cancelled()) return {};
             if (thumb && thumb.Type() == ThumbnailType::Image && thumb.Size() < 8 * 1024 * 1024) {
                 Streams::DataReader reader(thumb.GetInputStreamAt(0));
                 const auto size = reader.LoadAsync(static_cast<unsigned>(thumb.Size())).get();
@@ -158,10 +197,10 @@ void Imports::cover(std::filesystem::path path,std::filesystem::path playlist,
                 reader.ReadBytes(bytes);
             }
         } catch (const winrt::hresult_error&) {}
-        auto jpeg=stop.stop_requested()?ImageBytes{}:covers::thumbnail(bytes);
+        if (cancelled()) return {};
+        auto jpeg=covers::thumbnail(bytes);
+        if (cancelled()) return {};
         auto key=covers::store(playlist,jpeg);
-        return [done, jpeg=std::move(jpeg), key=std::move(key)]() mutable {
-            done(std::move(jpeg),std::move(key));
-        };
+        return complete(std::move(jpeg),std::move(key));
     }, true);
 }

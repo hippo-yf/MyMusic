@@ -5,7 +5,6 @@
 #include <commctrl.h>
 #include <algorithm>
 #include <cmath>
-#include <format>
 
 namespace {
 constexpr auto center=Align::center;
@@ -24,7 +23,7 @@ Rect sizeButton(Rect row,int change) {
 }
 LRESULT CALLBACK editorProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
     if (msg==WM_KEYDOWN && (wp==VK_RETURN || wp==VK_ESCAPE)) {
-        PostMessageW(GetParent(hwnd),wp==VK_RETURN?WM_APP+6:WM_APP+7,0,0);
+        PostMessageW(GetParent(hwnd),wp==VK_RETURN?WM_APP+6:WM_APP+7,0,reinterpret_cast<LPARAM>(hwnd));
         return 0;
     }
     if (msg==WM_CHAR && (wp==VK_RETURN || wp==VK_ESCAPE)) return 0;
@@ -51,11 +50,11 @@ void App::startEditor(std::wstring text) {
     closeEditor();
     auto parent=editorParent();
     if (!parent) return;
-    edit_=CreateWindowExW(0,L"EDIT",text.c_str(),WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,
+    edit_=CreateWindowExW(0,L"EDIT",text.c_str(),WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|(editingFrequency()?ES_CENTER:0),
                           0,0,1,1,parent,nullptr,GetModuleHandleW(nullptr),nullptr);
     if (!edit_) {closeEditor();return;}
     SetWindowSubclass(edit_,editorProc,1,0);
-    SendMessageW(edit_,EM_SETLIMITTEXT,panel_==Panel::edit?80:32767,0);
+    SendMessageW(edit_,EM_SETLIMITTEXT,editingFrequency()?32:panel_==Panel::edit?80:32767,0);
     positionEditor();
     SetFocus(edit_);
     SendMessageW(edit_,EM_SETSEL,0,-1);
@@ -100,11 +99,17 @@ void App::positionPopup() {
         return;
     }
     float width=panel_==Panel::picker?764.f:panel_==Panel::info?312.f:422.f;
-    float height=panel_==Panel::picker?std::min(548.f,h-32):panel_==Panel::info?312.f:panel_==Panel::edit?176.f:205.f;
+    float height=panel_==Panel::picker?548.f:panel_==Panel::info?312.f:panel_==Panel::edit?176.f:205.f;
     if (panel_==Panel::about) {width=262;height=update_ || linkFailed_?230.f:202.f;}
-    width=std::min(width,w-(w<500?16:44));
+    const bool recovery=panel_==Panel::confirm && popup_.action==Action::discardExit;
+    if (recovery) height=242;
+    if (floating_.window) r={0,0,width,height};
+    else {
+        width=std::min(width,w-(w<500?16:44));
+        if (panel_==Panel::picker) height=std::min(height,h-32);
+        r=box(w/2,h/2,width,height);
+    }
     const bool slim=width<280;
-    r=box(w/2,h/2,width,height);
     ui_.panelClose=box(r.right-27,r.top+27,32,32);
     ui_.acceptBtn=slim?Rect{r.cx()+4,r.bottom-57,r.right-12,r.bottom-22}:box(r.right-72,r.bottom-40,98,35);
     if (panel_==Panel::about) {
@@ -121,6 +126,14 @@ void App::positionPopup() {
         return;
     }
     ui_.cancelBtn=slim?Rect{r.left+12,r.bottom-57,r.cx()-4,r.bottom-22}:box(r.right-178,r.bottom-40,92,35);
+    if (recovery) {
+        const float half=(width-40)/2;
+        ui_.retryBtn=box(r.cx()-half/2-4,r.bottom-87,half,35);
+        ui_.saveCopyBtn=box(r.cx()+half/2+4,r.bottom-87,half,35);
+        ui_.cancelBtn=box(r.cx()-half/2-4,r.bottom-43,half,35);
+        ui_.acceptBtn=box(r.cx()+half/2+4,r.bottom-43,half,35);
+        return;
+    }
     ui_.checkBox={r.left+24,r.bottom-107,std::min(r.left+253,r.right-16),r.bottom-75};
     ui_.editBox={r.left+24,r.top+65,r.right-24,r.top+100};
     if (panel_==Panel::picker) {
@@ -146,15 +159,22 @@ void App::positionPopup() {
             ui_.checkBox=ui_.currentBtn={};
             ui_.browser.bottom=r.bottom-100;
         }
+        picker_.scroll=std::clamp(picker_.scroll,0.f,picker_.range(ui_.browser));
     }
     if (edit_ && !floating_.window) positionEditor();
 }
 
 void App::positionEditor(bool moveOnly) {
     const float scale=floating_.window?floating_.scale:scale_;
+    const bool frequency=editingFrequency();
+    if (frequency) {
+        const auto label=ui_.frequencyBox(frequencyEdit_->index);
+        const float cx=std::clamp(label.cx(),ui_.panel.left+31,ui_.panel.right-31);
+        ui_.editBox=box(cx,label.cy(),54,22);
+    }
     const auto b=ui_.editBox;
-    const float x=b.left+10-(floating_.window?ui_.panel.left:0);
-    const float y=b.cy()-10-(floating_.window?ui_.panel.top:0);
+    const float x=b.left+(frequency?4:10)-(floating_.window?ui_.panel.left:0);
+    const float y=b.cy()-(frequency?8:10)-(floating_.window?ui_.panel.top:0);
     POINT at{std::lround(x*scale),std::lround(y*scale)};
     if (moveOnly && floating_.editWindow) {
         ClientToScreen(floating_.window,&at);
@@ -163,7 +183,7 @@ void App::positionEditor(bool moveOnly) {
         return;
     }
     LOGFONTW font{};
-    const LONG fontHeight=-std::lround(14*scale);
+    const LONG fontHeight=-std::lround((frequency?12:14)*scale);
     if (!editFont_ || !GetObjectW(editFont_,sizeof(font),&font) || font.lfHeight!=fontHeight) {
         auto old=editFont_;
         editFont_=CreateFontW(fontHeight,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
@@ -171,7 +191,7 @@ void App::positionEditor(bool moveOnly) {
         SendMessageW(edit_,WM_SETFONT,reinterpret_cast<WPARAM>(editFont_),FALSE);
         if (old) DeleteObject(old);
     }
-    const int width=std::lround((b.width()-20)*scale),height=std::lround(21*scale);
+    const int width=std::lround((b.width()-(frequency?8:20))*scale),height=std::lround((frequency?17:21)*scale);
     if (auto parent=floating_.editWindow) {
         ClientToScreen(floating_.window,&at);
         SetWindowPos(parent,nullptr,at.x,at.y,width,height,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
@@ -197,7 +217,8 @@ void App::windowMenu(Point pos) {
 
 void App::menu(Hit button,Point pos) {
     popup_={};
-    if (button.index>=0 && button.index<static_cast<int>(rows_.size())) popup_.row=rows_[button.index];
+    if (button.control==Control::locateTrack) popup_.row={lib_.activeId};
+    else if (button.index>=0 && button.index<static_cast<int>(rows_.size())) popup_.row=rows_[button.index];
     auto row=popup_.row;
     auto& options=popup_.options;
     if (button.control==Control::mode) {
@@ -214,7 +235,7 @@ void App::menu(Hit button,Point pos) {
     } else if (row.track>=0) {
         if (auto list=lib_.find(row.group);list && list->valid(row.track))
             popup_.trackPath=list->items[row.track].path;
-        options={{L"播放",Action::start},{L"音频信息",Action::details},{row.group==Library::singlesId?L"从列表移除":L"从专辑移除",Action::remove,false,true}};
+        options={{L"播放",Action::start},{L"音频信息",Action::details},{L"从专辑移除",Action::remove,false,true}};
     } else if (row.group) {
         options={{L"从头播放专辑",Action::start},{L"添加单曲或文件夹",Action::add},
                  {L"刷新专辑",Action::refreshAlbum},{L"重命名",Action::rename},
@@ -256,6 +277,11 @@ Hit App::popupHit(Point point) {
         return {panelBody};
     }
     if (ui_.cancelBtn.contains(point)) return {cancel};
+    if (panel_==Panel::confirm && popup_.action==Action::discardExit) {
+        if (!statePath_.empty() && ui_.retryBtn.contains(point)) return {retrySave};
+        if (ui_.saveCopyBtn.contains(point)) return {saveCopy};
+        return {panelBody};
+    }
     if ((panel_==Panel::picker || (panel_==Panel::confirm && popup_.action==Action::folderChoice))
         && ui_.checkBox.contains(point)) return {recursive};
     if (panel_==Panel::picker) {
@@ -347,6 +373,7 @@ void App::runOption(int index,bool descending) {
 void App::cancelPopup() {
     const bool back=(panel_==Panel::edit || panel_==Panel::confirm) && popup_.presetDialog();
     openPanel(back?Panel::eq:Panel::none);
+    if (back) popup_={};
 }
 
 void App::acceptPopup() {
@@ -368,10 +395,11 @@ void App::acceptPopup() {
         return;
     }
     if (panel_!=Panel::confirm) {openPanel(Panel::none);return;}
+    if (popup_.action==Action::discardExit) {closePlayer(true);return;}
     openPanel(Panel::none);
     if (popup_.action==Action::folderChoice) {
         lib_.recursive=picker_.recursive;
-        add(std::move(popup_.dropped),popup_.autoplay,false,id,popup_.startup);
+        add(std::move(popup_.dropped),id,ImportSource::open);
         return;
     }
     if (popup_.action==Action::clear || id==lib_.activeId) {
@@ -381,10 +409,12 @@ void App::acceptPopup() {
     }
     if (popup_.action==Action::clear) {
         adding_.clear();
+        pendingPlay_.clear();
         refreshing_.clear();
         lib_.clear();
     } else {
         adding_.erase(id);
+        pendingPlay_.erase(id);
         refreshing_.erase(id);
         if (popup_.action==Action::erase) lib_.remove(id);
         else if (auto list=lib_.find(id)) list->clear();
@@ -415,6 +445,8 @@ void App::popupClick(Hit hit) {
         setLyricSize(hit.index?lib_.session.lyricSize+hit.index:Session::defaultLyricSize);
         break;
     case cancel: cancelPopup();break;
+    case retrySave: closePlayer();break;
+    case saveCopy: saveCopyAndClose();break;
     case accept: acceptPopup();break;
     case recursive: picker_.recursive=!picker_.recursive;break;
     case browsePath: startEditor(picker_.folder.empty()?L"此电脑":picker_.folder.native());break;
@@ -490,7 +522,14 @@ void App::popupKey(UINT code) {
                 navigate(picker_.entries[*picker_.selected.begin()].path);
             else choosePaths();
         }
-    } else if (code==VK_RETURN) acceptPopup();
+    } else if (code==VK_RETURN) {
+        if (panel_==Panel::confirm && popup_.action==Action::discardExit) {
+            if (!statePath_.empty()) closePlayer();
+            else saveCopyAndClose();
+            return;
+        }
+        acceptPopup();
+    }
     refresh();
 }
 
@@ -558,7 +597,7 @@ void App::drawPopup() {
                 continue;
             }
             if (hot || opt.checked) g_.fill(b,hot?t.hover:t.light,8);
-            auto color=opt.danger?(t.dark()?0xFF92A1:0xBC4054):opt.checked?t.accent:t.ink;
+            auto color=opt.danger?t.error():opt.checked?t.accent:t.ink;
             g_.text(opt.label,{b.left+14,b.top,b.right-29,b.bottom},14,color,opt.checked?600:400);
             if (opt.action==Action::refreshAlbum) g_.icon(Icon::refresh,b.right-18,b.cy(),16,t.secondary);
             if (opt.checked) g_.path({{b.right-24,b.cy()},{b.right-20,b.cy()+4},{b.right-12,b.cy()-5}},color,2);
@@ -572,6 +611,7 @@ void App::drawPopup() {
     g_.icon(Icon::close,ui_.panelClose.cx(),ui_.panelClose.cy(),16,t.secondary);
     bool picker=panel_==Panel::picker;
     bool folder=panel_==Panel::confirm && popup_.action==Action::folderChoice;
+    const bool recovery=panel_==Panel::confirm && popup_.action==Action::discardExit;
     if (picker || panel_==Panel::edit) {
         g_.fill(ui_.editBox,t.hover,8);
         if (edit_) g_.outline(ui_.editBox,t.accent,8);
@@ -618,7 +658,15 @@ void App::drawPopup() {
         drawInfo();
     } else if (panel_==Panel::confirm) {
         g_.text(popup_.message,{r.left+24,r.top+56,r.right-24,r.top+86},14,t.ink);
-        if (!folder) {
+        if (recovery) {
+            g_.text(L"选择“不保存并退出”将丢失本次更改。",{r.left+16,r.top+86,r.right-16,r.top+110},13,t.secondary);
+            auto choice=[&](Rect b,Control c,const wchar_t* text,bool enabled) {
+                g_.fill(b,hover_.control==c?t.light:t.hover,9);
+                g_.text(text,b,14,enabled?t.accent:t.secondary,600,center);
+            };
+            choice(ui_.retryBtn,Control::retrySave,L"重试保存",!statePath_.empty());
+            choice(ui_.saveCopyBtn,Control::saveCopy,L"另存并退出",true);
+        } else if (!folder) {
             const auto hint=popup_.action==Action::deletePreset?
                 (slim?L"保留音效，预设无法恢复。":L"当前音效会保留，删除后无法恢复此预设。"):L"磁盘上的音频文件会保留。";
             g_.text(hint,{r.left+24,r.top+91,r.right-24,r.top+118},13,t.secondary);
@@ -635,7 +683,7 @@ void App::drawPopup() {
     }
     auto ok=ui_.acceptBtn;
     auto danger=panel_==Panel::confirm && !folder;
-    auto text=picker?L"确认选择":folder?L"导入":danger?
+    auto text=recovery?L"不保存并退出":picker?L"确认选择":folder?L"导入":danger?
         (popup_.action==Action::erase || popup_.action==Action::deletePreset?L"删除":L"清空"):
         popup_.action==Action::newPreset?L"保存":L"确定";
     bool hot=hover_.control==Control::accept;

@@ -1,5 +1,7 @@
 #include "app.h"
+#include "pcm_reader.h"
 #include <shellapi.h>
+#include <mferror.h>
 #include <shlobj.h>
 #include <winrt/base.h>
 #include <algorithm>
@@ -97,48 +99,73 @@ void App::start(Paths files) {
     lib_.session.playing=false;
     playback_.seconds=lib_.session.position;
     updateCover();
-    if (explicitFiles) add(std::move(files),false,true,0,true);
+    if (explicitFiles) add(std::move(files),0,ImportSource::open);
     if (explicitFiles || !lib_.session.width) {
         if (auto group=lib_.active()) reveal(rowIndex({group->id,group->expanded?group->current:-1}));
     } else scrollTo(lib_.session.scroll);
     DragAcceptFiles(window_,TRUE);
+    started_=true;
     if (!loaded) {
         statePath_.clear();
-        toast(L"无法读取播放列表，已保留原文件，本次更改不会保存");
+        toast(L"无法读取播放列表，已保护原文件，退出时可另存副本");
     }
 }
 
-void App::add(Paths paths, bool startPlaying, bool askFolders, int destination, bool startup) {
+std::wstring App::defaultAlbumLabel() {
+    if (auto album=lib_.find(lib_.defaultId)) return L"「"+album->name+L"」";
+    return L"默认专辑";
+}
+
+void App::add(Paths paths, int destination, ImportSource source) {
     if (paths.empty()) return;
     Paths songs, folders;
     for (const auto& path : paths) {
         std::error_code ec;
         if (fs::is_directory(path,ec)) folders.push_back(path);
-        else if (isAudio(path)) songs.push_back(path);
+        else if (isAudio(path) && fs::is_regular_file(path,ec)) songs.push_back(path.lexically_normal());
     }
     if (folders.empty() && songs.empty()) { toast(L"没有找到支持的音频文件"); return; }
     // A collection ID comes only from its own +, menu, or a drop on that collection.
-    // The toolbar always targets the top level, independent of playback or selection.
     auto group=destination>0?lib_.find(destination):nullptr;
     if (destination>0 && !group) { toast(L"目标专辑已不存在"); return; }
-    if (!folders.empty() && askFolders) {
+    if (!folders.empty() && source==ImportSource::drop) {
         if (mini_) toggleMini();
         popup_={};
         popup_.action=Action::folderChoice;
         popup_.title=L"添加文件夹";
-        popup_.message=group?L"加入专辑「"+group->name+L"」":L"单曲直接加入列表，每个文件夹新建一张专辑。";
+        popup_.message=group?L"加入专辑「"+group->name+L"」":
+            L"新单曲加入"+defaultAlbumLabel()+L"，每个文件夹新建一张专辑。";
         popup_.dropped=std::move(paths);
-        popup_.autoplay=startPlaying;
-        popup_.startup=startup;
         popup_.row.group=destination;
         picker_.recursive=lib_.recursive;
         openPanel(Panel::confirm);
         return;
     }
-    auto& tracks=group?*group:lib_.singles;
-    const int trackList=tracks.id;
-    const int before=tracks.size();
-    const int first=songs.empty()?-1:tracks.append(songs);
+    // Only the latest import may start playback when a folder scan finishes.
+    pendingPlay_.clear();
+    // Explorer opens and drops reuse existing tracks. The picker can still
+    // explicitly add the same file to another album.
+    Row song=source==ImportSource::picker?Row{}:lib_.matchOpenFiles(songs);
+    if (auto album=lib_.find(song.group)) {
+        const bool expand=!album->expanded;
+        album->expanded=true;
+        if (songs.empty() && folders.empty()) {
+            if (expand) updateRows();
+            playGroup(song.group,song.track);
+            return;
+        }
+    }
+    if (!songs.empty()) {
+        auto& tracks=group?*group:lib_.defaultAlbum();
+        tracks.expanded=true;
+        if (song.group==tracks.id) {
+            // append() remaps its first path when new songs change the order.
+            songs.insert(songs.begin(),tracks.items[song.track].path);
+            song={};
+        }
+        const int first=tracks.append(songs);
+        if (!song.group) song={tracks.id,first};
+    }
     if (group) group->expanded=true;
     int firstFolder=0;
     std::set<fs::path,PathLess> seen;
@@ -152,21 +179,13 @@ void App::add(Paths paths, bool startPlaying, bool askFolders, int destination, 
         if (!group) collection.folderName=true;
         collection.addFolder(folder,lib_.recursive);
         if (!firstFolder) firstFolder=collection.id;
-        auto& policy=adding_[collection.id];
-        if (startup) policy=ImportPlay::paused;
-        else if (startPlaying && songs.empty() && collection.id==firstFolder) policy=ImportPlay::always;
+        adding_.insert(collection.id);
+        if (!song.group) pendingPlay_[collection.id].push_back({folder,lib_.recursive});
     }
-    lib_.targetId=first>=0?trackList:firstFolder;
+    lib_.targetId=song.group?song.group:firstFolder;
     rebuild();
-    if (first>=0 && startup) selectPaused(trackList,first);
-    else if (first>=0 && (!lib_.current() || startPlaying)) {
-        auto list=lib_.find(trackList);
-        playGroup(trackList,before?first:list->first());
-    } else if (first>=0) {
-        reveal(rowIndex({trackList,first}));
-        if (folders.empty() && before==lib_.find(trackList)->size())
-            toast(group?L"这些单曲已在专辑中":L"这些单曲已在列表中");
-    } else if (firstFolder) reveal(rowIndex({firstFolder}));
+    if (song.group) playGroup(song.group,song.track);
+    else if (firstFolder) reveal(rowIndex({firstFolder}));
     refresh();
 }
 
@@ -183,7 +202,7 @@ void App::nameGroup(int id) {
     popup_.row.group=id;
     popup_.title=id?L"重命名专辑":L"新建专辑";
     openPanel(Panel::edit);
-    startEditor(group?group->name:L"新专辑 "+std::to_wstring(lib_.groups.size()+1));
+    startEditor(group?group->name:L"新专辑 "+std::to_wstring(lib_.rows(true).size()+1));
 }
 
 void App::removeTrack(Row row) {
@@ -194,8 +213,6 @@ void App::removeTrack(Row row) {
     if (selected) stop();
     lib_.removeTrack(row);
     if (!group->size() && lib_.activeId==group->id) activatePlaylist(0);
-    if (!group->size() && group->id==Library::singlesId && lib_.targetId==Library::singlesId)
-        lib_.targetId=lib_.groups.empty()?0:lib_.groups.front().id;
     rebuild();
     if (selected) {
         if (resume && group->size()) openCurrent(true);
@@ -250,12 +267,21 @@ double App::rememberPosition() {
     // The UI clock can lag, or be stopped when minimized. A decoder that
     // is still opening has not applied the pending seek yet.
     const double seconds=opening_?pendingSeek_:player_.active()?player_.state().seconds:playback_.seconds;
-    if (list->id>0 && (player_.active() || seconds>0)) list->resumeSeconds=seconds;
+    if (player_.active() || seconds>0) list->resumeSeconds=seconds;
     return seconds;
 }
 
 void App::playlistSoundChanged() {
+    wheelRemainder_=0;
+    if (pressed_.control==Control::band || pressed_.control==Control::rateSlider) cancelPress();
+    if ((panel_==Panel::confirm || panel_==Panel::edit) && popup_.presetDialog()) {
+        cancelPopup();
+        toast(L"已切换专辑，预设操作已取消");
+    }
     eqPage_=lib_.currentPreset()?lib_.selectedPreset/ui_.eqPageSize:0;
+    if (editingFrequency()) finishFrequency(false);
+    if (eqGesture_) finishEqGesture(false);
+    eqSelected_=std::clamp(eqSelected_,0,lib_.gains.size()-1);
     if (panel_==Panel::eq) {
         layout();
         hover_=cursorHit();
@@ -265,29 +291,16 @@ void App::playlistSoundChanged() {
 
 void App::activatePlaylist(int id) {
     if (id==lib_.activeId) return;
+    if (editingFrequency()) finishFrequency(false);
+    if (eqGesture_) finishEqGesture(true);
     lib_.activate(id);
     playlistSoundChanged();
-}
-
-void App::selectPaused(int id,int index) {
-    auto list=lib_.find(id);
-    if (!list || !list->valid(index) || player_.active()) return;
-    bool same=lib_.activeId==id && list->current==index;
-    if (id!=lib_.activeId) rememberPosition();
-    activatePlaylist(id);
-    lib_.targetId=id;
-    if (!same) {
-        list->select(index);
-        playback_={};
-    }
-    updateCover();
-    reveal(rowIndex({id,filter_.expanded(*list)?index:-1}));
-    refresh();
 }
 
 void App::playGroup(int id, int index) {
     auto group = lib_.find(id);
     if (!group || !group->size() || (index>=0 && !group->valid(index))) return;
+    pendingPlay_.clear();
     // Also capture the paused startup position from older playlists.
     rememberPosition();
     activatePlaylist(id);
@@ -300,12 +313,21 @@ void App::playGroup(int id, int index) {
     }
 }
 
-void App::openCurrent(bool autoplay, double position) {
+void App::openCurrent(bool autoplay, double position,int skipsLeft) {
     auto item = lib_.current();
     if (!item) return;
     stop(true);
+    skipsLeft_=skipsLeft;
     auto group = lib_.active();
-    if (group->id>0 && (!filter_.expanded(*group) || group->current==0)) reveal(rowIndex({group->id}));
+    if (!frozenAlbum()) {
+        if (drag_.active()) endDrag(false);
+        const bool trackFocus=focus_.control==Control::row;
+        updateRows();
+        if (trackFocus) {
+            const int index=rowIndex({group->id,group->current});
+            if (index>=0) focus_={Control::row,index};
+        }
+    } else layout(); // Keep the numerator's hit area in sync as its digit count changes.
     if (filter_.expanded(*group)) reveal(rowIndex({group->id,group->current}));
     if (lib_.match.enabled || item->level.measured()) item->updateStamp(fileStamp(item->path));
     item->levelFailed=false;
@@ -326,31 +348,51 @@ void App::stop(bool switching) {
         meter_.cancel();
         anchor_.clear();
     } else if (anchor_.empty()) meter_.cancel(lib_.current()->path);
+    if (pressed_.control==Control::seek) cancelPress();
     KillTimer(window_, clockTimer);
+    clockPeriod_=0;
     KillTimer(window_, spectrumTimer);
     spectrumRunning_=false;
     playingBars_={};
     spectrum_={};
-    player_.close();
+    player_.close(!switching);
     playback_ = {};
     opening_ = playOnOpen_ = error_ = waitingLevel_ = false;
     pendingSeek_ = 0;
+    skipsLeft_=0;
 }
 
 void App::failure(HRESULT hr) {
+    // Only skip file-specific errors during automatic transitions. A broken
+    // audio device or a manual selection should report the failure in place.
+    const bool fileError=hr==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+        hr==HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) || hr==E_ACCESSDENIED ||
+        hr==MF_E_UNSUPPORTED_BYTESTREAM_TYPE || hr==MF_E_INVALID_FILE_FORMAT ||
+        hr==MF_E_INVALID_POSITION || hr==MF_E_INVALIDMEDIATYPE || hr==MF_E_INVALIDSTREAMNUMBER ||
+        hr==MF_E_TOPO_CODEC_NOT_FOUND || hr==MF_E_UNSUPPORTED_FORMAT || hr==MF_E_END_OF_STREAM;
+    // Missing files can fail synchronously. Queue the next attempt to avoid
+    // recursion, and invalidate it if a newer user request arrives first.
+    if (opening_ && playOnOpen_ && skipsLeft_>0 && fileError &&
+        PostMessageW(window_,skipFailed,player_.requestId(),hr)) return;
     stop();
     if (const auto list=lib_.active(); list && list->resumeSeconds) playback_.seconds=*list->resumeSeconds;
     error_ = true;
     if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
         toast(L"找不到音频文件，请检查路径");
     else if (hr == E_ACCESSDENIED) toast(L"没有权限读取此文件");
+    else if (const auto track=lib_.current(); track &&
+             (hr==MF_E_UNSUPPORTED_BYTESTREAM_TYPE || hr==MF_E_TOPO_CODEC_NOT_FOUND || hr==MF_E_UNSUPPORTED_FORMAT) &&
+             isOggAudio(track->path))
+        toast(L"请检查文件或安装 Web 媒体扩展");
     else toast(L"无法播放，请检查文件、解码器或音频设备");
 }
 
 void App::step(int direction, bool automatic) {
+    if (!automatic) pendingPlay_.clear();
     auto group = lib_.active();
     if (group && group->advance(direction, automatic)) {
-        openCurrent(true);
+        const int skips=automatic && group->mode!=Mode::repeat?group->size()-1:0;
+        openCurrent(true,0,skips);
     } else if (automatic) {
         stop();
         refresh();
@@ -358,10 +400,10 @@ void App::step(int direction, bool automatic) {
 }
 
 void App::toggle() {
+    pendingPlay_.clear();
     if (!lib_.current()) {
         auto group = lib_.find(lib_.targetId);
         if (group && group->size()) playGroup(group->id);
-        else if (lib_.singles.size()) playGroup(Library::singlesId);
         else {
             auto it=std::find_if(lib_.groups.begin(),lib_.groups.end(),[](const auto& list){return list.size()>0;});
             if (it!=lib_.groups.end()) playGroup(it->id);
@@ -412,7 +454,8 @@ void App::setRate(double speed) {
 }
 
 bool App::setBands(Bands bands) {
-    if (player_.active() && !opening_ && FAILED(player_.setBands(bands))) {
+    const bool dragging=pressed_.control==Control::band || eqGesture_.has_value();
+    if (player_.active() && !opening_ && FAILED(player_.setBands(bands,dragging))) {
         toast(L"无法调整均衡器");
         return false;
     }
@@ -424,11 +467,12 @@ bool App::setBands(Bands bands) {
         SetTimer(window_,cacheTimer,1200,nullptr);
     }
     if (resize && panel_==Panel::eq) {
+        eqSelected_=std::clamp(eqSelected_,0,bands.size()-1);
         layout();
         showTip_=false;
         hover_=cursorHit();
     }
-    if (floating_.window && pressed_.control==Control::band && !iconChanged && !resize)
+    if (floating_.window && dragging && !iconChanged && !resize)
         refreshSurface(true);
     else refresh();
     return true;

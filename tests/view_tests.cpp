@@ -1,4 +1,5 @@
 #include "app.h"
+#include "eq_curve.h"
 #include "wave.h"
 #include <wincodec.h>
 #include <winrt/base.h>
@@ -19,13 +20,17 @@ class ViewTest {
     ComPtr<IWICImagingFactory> factory;
     App app;
     ComPtr<IWICBitmap> render(const wchar_t* output, int w=856, int h=584, Panel panel=Panel::none, int theme=0) {
+        // These snapshots paint the inline fallback into a single bitmap.
+        // Native window geometry and input are checked in floatingPanels().
+        app.closeFloating();
         app.mini_=h==Layout::miniHeight;
         app.lib_.theme=theme;
         app.panel_=panel;
         app.ui_.arrange(static_cast<float>(w),static_cast<float>(h),static_cast<int>(app.rows_.size()),
                         app.mini_,panel,app.lib_.session,app.lib_.gains.size(),static_cast<int>(app.lib_.userPresets.size()),
-                        app.lyricRows(),app.searchEdit_!=nullptr);
+                        app.lyricRows(),app.searchEdit_!=nullptr,app.frozenAlbum(),app.eqCurveMode_);
         if (panel>=Panel::commands) app.positionPopup();
+        if (app.editingFrequency()) app.positionEditor();
         auto& g=app.g_;
         g.brush_.Reset();
         g.target_.Reset();
@@ -171,8 +176,53 @@ class ViewTest {
         const auto left=count(11000),center=count(15000),right=count(19500);
         require(left>0 && left<center && center<right && count(11000)==left,
                 "long lyric follows the highlighted position in both directions");
+        const auto oldCursor=app.cursor_;
+        const auto oldHover=app.hover_;
+        app.lyrics_=lyrics::parse(std::wstring(80,L'W')+std::wstring(120,L'i'));
+        auto browse=[&](float x) {
+            app.hover_={Control::lyric};
+            app.cursor_={x,area.cy()};
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            app.compose();
+            check_hresult(g.target_->EndDraw());
+            check_hresult(bitmap->CopyPixels(&row,4*row.Width,UINT(4*pixels.size()),reinterpret_cast<BYTE*>(pixels.data())));
+            return pixels;
+        };
+        const auto beginning=browse(area.left+1);
+        require(app.lyricOverflow_ && !app.lyrics_.timed && browse(area.right-1)!=beginning &&
+                browse(area.left+1)==beginning,"untimed text can be panned to its end and back");
+        app.hover_=oldHover;
+        app.cursor_=oldCursor;
         app.lyrics_=std::move(sample);
         app.playback_=before;
+    }
+
+    void checkFilenameFont(const ComPtr<IWICBitmap>& bitmap) {
+        // The same prefix must render identically when a later character in
+        // the filename switches scripts, including on the highlighted row.
+        auto& item=*app.lib_.current();
+        const auto original=item.path;
+        const auto album=app.lib_.active();
+        const int index=app.rowIndex({album->id,album->current});
+        require(index>=0,"current filename is visible");
+        const auto row=app.ui_.row(index,app.scroll_);
+        WICRect area{int(row.left)+(app.ui_.stackedRows()?36:59),int(row.cy())-18,42,20};
+        auto sample=[&](const wchar_t* file) {
+            item.path=file;
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            app.compose(true);
+            check_hresult(g.target_->EndDraw());
+            std::array<Color,42*20> pixels{};
+            check_hresult(bitmap->CopyPixels(&area,42*4,sizeof(pixels),reinterpret_cast<BYTE*>(pixels.data())));
+            return pixels;
+        };
+        const auto plain=sample(L"Track 08.wav");
+        require(std::any_of(plain.begin(),plain.end(),[&](auto c){return c!=plain.front();}) &&
+                plain==sample(L"Track 08 夜航.wav"),"Latin filename prefix keeps the same font in mixed names");
+        require(sample(L"12345678.mp3")==sample(L"12345678 中文.mp3"),"numeric filename prefix keeps its weight");
+        item.path=original;
     }
 
     void checkListRepaint(const ComPtr<IWICBitmap>& bitmap) {
@@ -190,12 +240,13 @@ class ViewTest {
             return pixels;
         };
         draw(false);
-        for (int i:{2,7,0,7,2,1}) {
+        for (int i:{2,7,0,7,5,1}) {
             auto r=app.ui_.row(i,0);
             app.mouseMove({r.left+90,r.top+2});
-            // Four expanded tracks between the two albums don't take top-level slots.
-            require(app.drag_.target.slot.group==0 && app.drag_.target.slot.index==(i==7?3:i),
-                    "top-level drop position after reversing direction");
+            const auto row=app.rows_[i];
+            const int slot=row.track>=0?row.track:row.group==app.drag_.source.group?0:app.lib_.find(row.group)->size();
+            require(app.drag_.target.slot.group==row.group && app.drag_.target.slot.index==slot,
+                    "album drop position after reversing direction");
             const auto partial=draw(true);
             require(partial==draw(false),"dragging a track only repaints the playlist");
         }
@@ -209,7 +260,7 @@ class ViewTest {
         app.mouseMove({list.cx(),list.cy()});
         app.scrollDrag();
         require(app.scroll_==first && !app.drag_.scrollSpeed,"stop scrolling away from edges");
-        app.mouseMove({list.cx(),list.top+2});
+        app.mouseMove({list.cx(),app.ui_.scrollArea().top+2});
         app.drag_.lastScroll-=std::chrono::milliseconds(100);
         app.scrollDrag();
         require(app.scroll_==0 && !app.drag_.scrollSpeed,"stop edge scrolling at the top");
@@ -234,6 +285,16 @@ class ViewTest {
             return pixels;
         };
         app.playback_.seconds=0;
+        if (!app.lyrics_.timed && !app.opening_) {
+            app.playback_.duration=7200;
+            draw(false);
+            app.playback_.seconds=.1;
+            require(!app.progressChanged(),"defer subpixel motion on long tracks");
+            app.playback_.seconds=1;
+            require(app.progressChanged(),"always update the displayed second");
+            app.playback_.seconds=0;
+            app.playback_.duration=before.duration;
+        }
         draw(false);
         for (const double position:{123.,2.,51.2,51.8,52.2,53.1,188.,0.}) {
             app.playback_.seconds=position;
@@ -383,12 +444,14 @@ class ViewTest {
         app.layout();
         auto& s=app.lib_.session;
         auto& ui=app.ui_;
-        auto mouse=[&](UINT message,float x,float y) {
-            SendMessageW(app.window_,message,0,MAKELPARAM(std::lround(x*app.scale_),std::lround(y*app.scale_)));
+        auto mouse=[&](UINT message,float x,float y,bool onPanel=true) {
+            const auto host=onPanel?app.panelHost():app.window_;
+            const float scale=host==app.window_?app.scale_:app.floating_.scale;
+            SendMessageW(host,message,0,MAKELPARAM(std::lround(x*scale),std::lround(y*scale)));
         };
-        auto tap=[&](Rect r) {
-            mouse(WM_LBUTTONDOWN,r.cx(),r.cy());
-            mouse(WM_LBUTTONUP,r.cx(),r.cy());
+        auto tap=[&](Rect r,bool onPanel=false) {
+            mouse(WM_LBUTTONDOWN,r.cx(),r.cy(),onPanel);
+            mouse(WM_LBUTTONUP,r.cx(),r.cy(),onPanel);
         };
         auto windowRect=[&] {
             RECT rc{};
@@ -402,8 +465,9 @@ class ViewTest {
                 original.right<ui[lyricToggle].left && ui[lyricToggle].right<ui[equalizer].left &&
                 original.top>=ui[seek].bottom && original.bottom<ui[play].top,"three controls centered below the progress bar");
         tap(ui[equalizer]);
-        require(app.panel_==Panel::eq && ui.sliders.size()==Bands::initial,"open equalizer on the right");
-        tap(ui.panelClose);
+        require(app.panel_==Panel::eq && app.floating_.window && ui.sliders.size()==Bands::initial,
+                "equalizer opens in its own window");
+        tap(ui.panelClose,true);
         tap(ui[lyricToggle]);
         require(!s.showLyrics && s.showSpectrum && ui[lyricToggle].width()>0,"toggle lyrics even without a track");
         tap(ui[lyricToggle]);
@@ -414,6 +478,11 @@ class ViewTest {
         tap(original);
         tap(ui[visualizer]);
         require(app.panel_==Panel::spectrum && s.showSpectrum,"chart opens settings without hiding");
+        require(app.floating_.window && ui.panel.width()==318 && ui.panel.height()==244,
+                "spectrum settings start at their own size");
+        tap(ui.spectrumShapes[1],true);
+        require(s.flatSpectrum && s.spectrumStyle==spectrum::Style::mirror && s.spectrumBands==16,
+                "flat spectrum leaves the animation and count alone");
         auto adjustWidth=[&](bool mini) {
             const auto bar=ui.spectrumWidthBar;
             const auto original=ui.spectrumPlot(s.spectrumBands,mini);
@@ -455,7 +524,21 @@ class ViewTest {
         require(fixed.right-fixed.left==std::lround(Layout::miniWidth*app.scale_) &&
                 fixed.bottom-fixed.top==std::lround(Layout::miniHeight*app.scale_),"fixed mini size");
         tap(ui[visualizer]);
-        tap(ui.spectrumChoices.front());
+        const auto settingsWindow=app.floating_.window;
+        RECT initialSettings{},afterSwitch{};
+        require(settingsWindow && GetWindowRect(settingsWindow,&initialSettings) &&
+                ui.panel.width()==318 && ui.panel.height()==244 && s.flatSpectrum && sameWindow(),
+                "opening the shared spectrum settings from mini preserves the mini player");
+        app.toggleMini();
+        require(!app.isMini() && app.floating_.window==settingsWindow && GetWindowRect(settingsWindow,&afterSwitch) &&
+                EqualRect(&initialSettings,&afterSwitch),"switching to normal mode keeps spectrum window bounds");
+        app.toggleMini();
+        require(app.isMini() && sameWindow() && app.floating_.window==settingsWindow &&
+                GetWindowRect(settingsWindow,&afterSwitch) && EqualRect(&initialSettings,&afterSwitch),
+                "switching back to mini keeps spectrum window bounds");
+        tap(ui.spectrumShapes[0],true);
+        require(!s.flatSpectrum && sameWindow(),"select round corners from mini");
+        tap(ui.spectrumChoices.front(),true);
         require(s.spectrumBands==4 && sameWindow(),"preset keeps mini window fixed");
         const auto slider=ui.spectrumBar;
         mouse(WM_LBUTTONDOWN,slider.cx(),slider.cy());
@@ -478,7 +561,7 @@ class ViewTest {
         mouse(WM_LBUTTONUP,miniBar.left,miniBar.cy());
         require(s.miniSpectrumHeight==spectrum::miniHeight.low && s.spectrumHeight==spectrum::mainHeight.high &&
                 ui[visualizer].height()==s.miniSpectrumHeight+8,"independent mini height");
-        tap(ui.panelClose);
+        tap(ui.panelClose,true);
         tap(ui[spectrumToggle]);
         require(!s.showSpectrum && !ui[visualizer].width() && sameWindow(),"hide without resizing mini");
         tap(ui[spectrumToggle]);
@@ -490,9 +573,24 @@ class ViewTest {
         app.setSpectrum(spectrum::initial);
         app.setSpectrumHeight(spectrum::miniHeight.initial);
         tap(ui[equalizer]);
-        require(!app.isMini() && app.panel_==Panel::eq && ui.panel.height()>300,
-                "mini equalizer button opens the full editor");
-        tap(ui.panelClose);
+        const auto eqHost=app.floating_.window;
+        RECT eqBounds{},restored{},overlap{};
+        require(app.isMini() && sameWindow() && app.panel_==Panel::eq && ui.panel.height()==486 &&
+                GetWindowRect(eqHost,&eqBounds),"mini opens the full editor without resizing the player");
+        MONITORINFO monitor{sizeof(monitor)};
+        require(GetMonitorInfoW(MonitorFromWindow(eqHost,MONITOR_DEFAULTTONEAREST),&monitor),
+                "locate the floating EQ monitor");
+        if (std::max(monitor.rcWork.bottom-fixed.bottom,fixed.top-monitor.rcWork.top)>=
+            eqBounds.bottom-eqBounds.top+std::lround(8*app.scale_))
+            require(!IntersectRect(&overlap,&eqBounds,&fixed),"leave the mini controls accessible when there is room");
+        tap(ui.eqModes[1],true);
+        require(sameWindow() && app.eqCurveMode_ && ui.panel.width()==704,"full curve above or below mini");
+        tap(ui.eqModes[0],true);
+        require(GetWindowRect(eqHost,&eqBounds),"slider window over mini");
+        app.toggleMini();
+        require(!app.isMini() && eqHost==app.floating_.window && GetWindowRect(eqHost,&restored) &&
+                EqualRect(&eqBounds,&restored),"restoring the main player preserves the floating editor");
+        tap(ui.panelClose,true);
         app.setSpectrumHeight(spectrum::mainHeight.initial);
         app.mouseMove({-1,-1});
     }
@@ -504,6 +602,33 @@ class ViewTest {
         const auto& floating=app.floating_;
         RECT player{};
         GetWindowRect(owner,&player);
+        auto resizePlayer=[&](bool minimumSize) {
+            const int width=minimumSize?std::lround(Layout::minWidth*app.scale_):player.right-player.left;
+            const int height=minimumSize?std::lround(Layout::minHeight*app.scale_):player.bottom-player.top;
+            SetWindowPos(owner,nullptr,0,0,width,height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+            require(std::lround(ui.width*app.scale_)==width && std::lround(ui.height*app.scale_)==height,
+                    "resize the player while a panel is open");
+        };
+        auto checkIndependent=[&] {
+            const auto host=floating.window;
+            const auto panel=ui.panel;
+            RECT before{},editor{};
+            require(GetWindowRect(host,&before) && panel.left==0 && panel.top==0,
+                    "a detached panel uses its own coordinate space");
+            if (app.edit_) GetWindowRect(app.edit_,&editor);
+            for (bool minimumSize:{true,false}) {
+                resizePlayer(minimumSize);
+                RECT bounds{};
+                require(host==floating.window && GetWindowRect(host,&bounds) && EqualRect(&bounds,&before) &&
+                        ui.panel.left==0 && ui.panel.top==0 && ui.panel.width()==panel.width() &&
+                        ui.panel.height()==panel.height(),"resizing the player cannot move or resize a floating panel");
+                if (app.panel_==Panel::rate)
+                    require(ui.rateBar.cx()==ui.panel.cx(),"the floating speed slider stays centered in its own panel");
+                if (!IsRectEmpty(&editor))
+                    require(app.edit_ && GetWindowRect(app.edit_,&bounds) && EqualRect(&bounds,&editor),
+                            "the floating edit control stays aligned during player resizing");
+            }
+        };
         auto pixels=[&](HWND hwnd,Point p) {
             const bool outside=hwnd!=owner;
             const float scale=outside?floating.scale:app.scale_;
@@ -519,6 +644,8 @@ class ViewTest {
             mouse(hwnd,WM_LBUTTONUP,p);
         };
         auto drag=[&](int x,int y) {
+            RECT before{};
+            GetWindowRect(owner,&before);
             auto source=app.panelHost();
             auto previous=app.g_.target_;
             const auto start=pixels(source,{ui.panel.left+48,ui.panel.top+21});
@@ -546,7 +673,7 @@ class ViewTest {
                     "the entire panel remains reachable after releasing near a screen edge");
             RECT after{};
             GetWindowRect(owner,&after);
-            require(EqualRect(&player,&after),"moving the panel leaves player geometry alone");
+            require(EqualRect(&before,&after),"moving the panel leaves player geometry alone");
             BITMAP bitmap{};
             require((GetWindowLongPtrW(host,GWL_EXSTYLE)&WS_EX_LAYERED) &&
                     GetObjectW(app.g_.panelBitmap_,sizeof(bitmap),&bitmap) && bitmap.bmBits,
@@ -565,10 +692,25 @@ class ViewTest {
         };
         const int x=player.right+160, y=player.top+160;
         const auto initial=app.lib_.theme;
+        resizePlayer(true);
+        app.click({equalizer});
+        require(floating.window && ui.panel.width()==540 && ui.panel.height()==486 &&
+                ui.panel.width()>ui.width && ui.panel.height()>ui.height,
+                "opening the EQ on the smallest player immediately gives all eight sliders full space");
+        checkIndependent();
+        tap(floating.window,ui.eqModes[1]);
+        require(ui.panel.width()==704 && ui.panel.height()==486,"the curve gets a full-size plot without dragging");
+        checkIndependent();
+        tap(floating.window,ui.eqModes[0]);
+        tap(floating.window,ui.panelClose);
         app.click({theme});
-        tap(owner,box(ui.panel.cx(),ui.panel.top+22,10,10));
-        require(!floating.window && app.panel_==Panel::colors,"simple title click keeps panel inline");
+        require(floating.window && ui.panel.width()==500 && ui.panel.height()==292,
+                "theme opens at full size without dragging");
+        tap(floating.window,box(ui.panel.cx(),ui.panel.top+22,10,10));
+        resizePlayer(true);
+        require(ui.panel.width()==500 && ui.panel.height()==292,"narrowing the player keeps all theme columns");
         const auto host=drag(x,y);
+        checkIndependent();
         require(drag(x-350,y+110)==host,"reposition the same floating window");
         tap(host,ui.colors[3]);
         require(app.lib_.theme==3 && floating.window==host,"change theme on the detached surface");
@@ -584,16 +726,67 @@ class ViewTest {
         app.setVolume(volumeBefore);
         tap(owner,ui[equalizer]);
         require(app.panel_==Panel::eq && floating.window==host,"switch to equalizer without moving back onto the player");
+        checkIndependent();
         tap(host,ui.eqCounts.front());
         require(app.lib_.gains.size()==3 && floating.window==host,"resize floating EQ by changing the band count");
+        tap(host,ui.eqInterpolationTabs[1]);
+        require(app.lib_.gains.cubicSpline && !app.eqCurveMode_,"select spline from the floating sliders");
+        tap(host,ui.eqFilterTabs[1]);
+        require(app.lib_.gains.mode==EqMode::minimumPhaseFir && app.lib_.eqSource() &&
+                app.lib_.eqSource()->mode==EqMode::minimumPhaseFir,"FIR also applies to the original preview");
+        tap(host,ui.eqFilterTabs[0]);
+        require(app.lib_.gains.mode==EqMode::fittedIir && app.lib_.eqSource()->mode==EqMode::fittedIir,
+                "switch back to IIR on the detached editor");
         const auto bar=ui.sliders.at(0);
         mouse(host,WM_LBUTTONDOWN,pixels(host,{bar.cx(),bar.cy()}));
         mouse(host,WM_MOUSEMOVE,pixels(host,{bar.cx(),bar.top-12}));
         mouse(host,WM_LBUTTONUP,pixels(host,{bar.cx(),bar.top-12}));
         require(app.lib_.gains[0]==12,"drag EQ in floating coordinates");
+        tap(host,ui.frequencyBox(0));
+        require(app.panel_==Panel::eq && app.editingFrequency() && app.edit_ && GetWindow(GetParent(app.edit_),GW_OWNER)==host,
+                "frequency editor belongs to the floating EQ");
+        SetWindowTextW(app.edit_,L"1000");
+        require(app.invalidFrequency(),"floating editor validates on change");
+        SendMessageW(GetParent(app.edit_),App::editEnter,0,0);
+        require(app.editingFrequency() && app.lib_.gains.frequency(0)==80,"reject duplicate floating frequency");
+        SetWindowTextW(app.edit_,L"20");
+        require(!app.invalidFrequency() && app.lib_.gains.frequency(0)==20,"floating editor applies immediately");
+        checkIndependent();
+        SendMessageW(GetParent(app.edit_),App::editEnter,0,0);
+        require(app.panel_==Panel::eq && floating.window==host && app.lib_.gains.frequency(0)==20 &&
+                app.lib_.gains[0]==12,"confirm frequency in the same floating EQ without changing gain");
+        tap(host,ui.eqModes[1]);
+        require(app.eqCurveMode_ && floating.window==host && app.lib_.gains.cubicSpline,
+                "slider and inline frequency edits preserve spline in the floating curve editor");
+        checkIndependent();
+        const auto plotWidth=ui.eqPlot.width();
+        for (bool hidden:{true,false}) {
+            app.togglePlaylist();
+            require(app.playlistHidden()==hidden && floating.window==host && ui.eqPlot.width()==plotWidth &&
+                    app.panel_==Panel::eq,"collapsing the playlist keeps the detached EQ open at full size");
+        }
+        SendMessageW(host,WM_KEYDOWN,VK_DELETE,0);
+        require(app.lib_.gains.size()==3,"minimum anchors preserved by the Delete key");
+        const auto limited=app.lib_.gains;
+        const EqPlot floatingPlot(ui.eqPlot,limited);
+        const auto end=pixels(host,{ui.eqPlot.cx(),ui.eqPlot.bottom+9});
+        mouse(host,WM_LBUTTONDOWN,pixels(host,floatingPlot.point(limited.frequency(1))));
+        require(app.eqGesture_ && app.eqSelected_==1,"capture floating anchor");
+        mouse(host,WM_MOUSEMOVE,end);
+        mouse(host,WM_LBUTTONUP,end);
+        require(!app.eqGesture_ && app.lib_.gains==limited,"drag-out respects the minimum point count");
+        const auto curveWidth=ui.panel.width();
+        SendMessageW(host,WM_KEYDOWN,VK_INSERT,0);
+        require(app.lib_.gains.size()==4 && ui.panel.width()==curveWidth,"add a point without moving the floating plot");
+        SendMessageW(host,WM_KEYDOWN,VK_DELETE,0);
+        require(app.lib_.gains.size()==3 && app.lib_.gains.frequency(0)==20,"delete just the selected point");
+        tap(host,ui.eqInterpolationTabs[0]);
+        tap(host,ui.eqModes[0]);
+        require(!app.lib_.gains.cubicSpline && !app.eqCurveMode_,"curve selection carries over to floating sliders");
         tap(host,ui.eqSaveAsBtn);
         require(app.panel_==Panel::edit && app.edit_ && GetWindow(GetParent(app.edit_),GW_OWNER)==host,
                 "preset editor belongs to the floating EQ");
+        checkIndependent();
         SendMessageW(GetParent(app.edit_),App::editEsc,0,0);
         require(app.panel_==Panel::eq && host==floating.window,"cancel preset dialog back to floating EQ");
         tap(host,ui.panelClose);
@@ -603,10 +796,12 @@ class ViewTest {
         app.selectTheme(initial);
         app.click({about});
         auto aboutHost=drag(-24,-32);
+        checkIndependent();
         SendMessageW(aboutHost,WM_KEYDOWN,VK_ESCAPE,0);
         require(!floating.window && app.panel_==Panel::none,"escape closes detached about");
         app.click({visualizer});
         auto graphHost=drag(x,y);
+        checkIndependent();
         const auto beforeHeight=app.lib_.session.spectrumHeight;
         const auto heightBar=ui.spectrumHeightBar;
         tap(graphHost,box(heightBar.right,heightBar.cy(),4,4));
@@ -614,6 +809,7 @@ class ViewTest {
                 "floating spectrum slider adjusts the player layout");
         app.setSpectrumHeight(beforeHeight);
         tap(owner,ui[speed]);
+        checkIndependent();
         const auto speedBefore=app.lib_.rate;
         tap(graphHost,ui.speeds.back());
         require(app.lib_.rate==speedChoices.back() && floating.window==graphHost,"choose speed in the detached panel");
@@ -621,11 +817,20 @@ class ViewTest {
         tap(owner,ui[sound]);
         require(app.panel_==Panel::volume && !floating.window && !app.movablePanel(),"volume popup remains anchored");
         app.openPanel(Panel::none);
+        resizePlayer(true);
         app.openPanel(Panel::picker);
+        require(floating.window && ui.panel.width()==764 && ui.panel.height()==548,
+                "file picker opens with the places sidebar even on a small player");
         app.startEditor(L"C:\\Music");
+        // Simulate an unavailable layered target, then drag the fallback out again.
+        app.closeFloating();
+        app.layout();
+        require(app.edit_ && GetParent(app.edit_)==owner,"fallback keeps the file path editable");
         auto pickerHost=drag(x,y);
-        require(app.edit_ && GetWindow(GetParent(app.edit_),GW_OWNER)==pickerHost && app.editorText()==L"C:\\Music",
-                "detach an existing path editor without losing text");
+        require(ui.panel.width()==764 && ui.panel.height()==548 && app.edit_ &&
+                GetWindow(GetParent(app.edit_),GW_OWNER)==pickerHost && app.editorText()==L"C:\\Music",
+                "detach a full-size picker from a small player without losing the path editor");
+        checkIndependent();
         require(drag(x-250,y+50)==pickerHost,"the native edit follows its floating owner");
         RECT edit{},client{};
         GetWindowRect(app.edit_,&edit);
@@ -642,6 +847,7 @@ class ViewTest {
         app.popup_.trackPath=L"C:\\音乐\\"+std::wstring(160,L'长')+L"\\曲目 03.flac";
         app.openPanel(Panel::info);
         auto infoHost=drag(x,y);
+        checkIndependent();
         const auto& pathRow=app.info_.lines.back();
         require(app.info_.text==app.popup_.trackPath.native() &&
                 app.hit({pathRow.bounds.cx(),pathRow.bounds.cy()},true).control==infoLine,
@@ -810,17 +1016,16 @@ class ViewTest {
             item.requested=item.cached=true;
             return item;
         };
-        lib.singles.items={song(L"夜航\\序曲.flac"),song(L"夏夜来信.mp3"),song(L"Starry Night.m4a")};
-        lib.singles.items[2].title=L"星空";
-        lib.create(L"练习曲").singlesBefore=1;
+        lib.defaultAlbum().items={song(L"夜航\\序曲.flac"),song(L"夏夜来信.mp3"),song(L"Starry Night.m4a")};
+        lib.defaultAlbum().items[2].title=L"星空";
+        lib.create(L"练习曲");
         auto& album=lib.create(L"海边日记");
         album.items={song(L"序章.wav"),song(L"入夜.flac",L"Blue"),song(L"海浪.wav",L"Blue")};
         album.items[2].setAlbum(L"盛夏夜曲");
         album.expanded=false;
-        album.singlesBefore=2;
         album.current=1;
         lib.activeId=album.id;
-        for (int i=0;i<12;++i) lib.singles.items.push_back(song(L"散步.mp3"));
+        for (int i=0;i<12;++i) lib.defaultAlbum().items.push_back(song(L"散步.mp3"));
         app.rebuild(false);
         app.scrollTo(108);
         const auto original=app.rows_;
@@ -844,34 +1049,35 @@ class ViewTest {
         clickAt(ui.list.cx(),ui.list.bottom-8);
         require(app.searchEdit_ && app.filter_.query==L"夜","blank space preserves a nonempty search");
         require(app.filter_.total==3 && app.filter_.counts.at(album.id)==2 &&
-                app.rows_==std::vector<Row>{{Library::singlesId,1},{album.id},{album.id,1},{album.id,2}} &&
+                app.rows_==std::vector<Row>{{album.id},{album.id,1},{album.id,2},{lib.defaultId},{lib.defaultId,1}} &&
                 !album.expanded && app.scroll_==0,"live search: ignore directory, expand matches, retain original offsets");
         render(L"search.png",856,584,Panel::none,Session::defaultTheme);
         require(ui[searchBox].right<ui[search].left && ui[searchBox].cy()==ui.headerY,"inline search in wide pane");
         render(L"search-narrow.png",Layout::minWidth,Layout::minHeight);
         require(ui[searchBox].top>ui[add].bottom && ui[searchBox].bottom<ui.list.top &&
                 app.hit({ui[searchClear].cx(),ui[searchClear].cy()})==Hit{searchClear},"compact search and clear");
-        app.click({group,1});
-        require(app.rows_.size()==2 && app.filter_.total==3 && !album.expanded,"folding results retains count");
+        app.click({group,app.rowIndex({album.id})});
+        require(app.rows_.size()==3 && app.filter_.total==3 && !album.expanded,"folding results retains count");
         type(L" 海边　bLuE  ");
         require(app.filter_.total==2 && app.rows_[1]==Row{album.id,1},"match album and artist together");
         type(L"盛夏");
         require(app.filter_.total==1 && app.rows_.back()==Row{album.id,2},"match embedded album name");
         type(L"STAR");
-        require(app.filter_.total==1 && app.rows_.front()==Row{Library::singlesId,2},"case-insensitive filename");
+        require(app.filter_.total==1 && app.rows_.back()==Row{lib.defaultId,2},"case-insensitive filename");
         type(L"星空");
-        require(app.filter_.total==1 && app.rows_.front()==Row{Library::singlesId,2},"match title tag");
+        require(app.filter_.total==1 && app.rows_.back()==Row{lib.defaultId,2},"match title tag");
         app.drag_.source={album.id,1};
-        require(app.dropTarget({ui.list.cx(),ui.list.top+6}).slot.index==4,"drag accounts for hidden songs and albums");
+        auto filtered=app.dropTarget({ui.list.cx(),ui.row(app.rowIndex({lib.defaultId,2}),0).top+6}).slot;
+        require(filtered.group==lib.defaultId && filtered.index==2,"drag accounts for hidden songs in the default album");
         app.drag_={};
         type(L"未收录");
-        require(app.rows_.empty() && !app.filter_.total && ui[searchBox].width()>0 &&
+        require(app.rows_==std::vector<Row>{{album.id}} && !app.filter_.total && ui[searchBox].width()>0 &&
                 app.hit({ui[clearAll].cx(),ui[clearAll].cy()}).control==none,"no matches keeps editor, disables trash");
         render(L"search-empty.png",750,510,Panel::none,Session::defaultTheme);
-        lib.singles.items[1].artist=L"未收录";
+        lib.defaultAlbum().items[1].artist=L"未收录";
         app.searchDirty_=true;
         app.finishMetadataSorts();
-        require(app.filter_.total==1 && app.rows_.front()==Row{Library::singlesId,1},"metadata refreshes results");
+        require(app.filter_.total==1 && app.rows_.back()==Row{lib.defaultId,1},"metadata refreshes results");
         app.click({searchClear});
         require(!app.filter_.active() && app.rows_==original && app.searchEdit_ && app.scroll_==108,
                 "clear restores scroll, original order and folded albums");
@@ -898,7 +1104,7 @@ class ViewTest {
         type(L"盛夏");
         app.click({remove,1});
         require(album.size()==2 && album.items[1].path==L"入夜.flac" && album.current==1 &&
-                app.rows_.empty() && app.filter_.total==0,"remove only the matching song at its original index");
+                app.rows_==std::vector<Row>{{album.id}} && app.filter_.total==0,"remove only the matching song at its original index");
         type(L"夜");
         app.click({clearAll});
         require(app.panel_==Panel::confirm && !(GetWindowLongPtrW(app.searchEdit_,GWL_STYLE)&WS_VISIBLE) &&
@@ -908,6 +1114,57 @@ class ViewTest {
                 "cancelling restores search field and results");
         app.click({search});
         require(!app.searchEdit_ && !app.filter_.active() && !album.expanded,"toggle search off via magnifier");
+
+        auto& book=lib.create(L"山海漫游 · 有声书");
+        for (int i=1;i<=95;++i)
+            book.items.push_back(song(std::format(L"第 {:02} 集  沿海旅行.wav",i).c_str(),L"山海漫游"));
+        book.select(11);
+        lib.activeId=book.id;
+        const auto beforeBook=app.playback_;
+        app.playback_={52,183,1.,true,true};
+        app.rebuild(false);
+        app.scrollTo(60*Layout::rowHeight);
+        render(L"playing-album-scrolled.png");
+        const auto number=ui[locateTrack];
+        const auto first=ui.row(0,app.scroll_);
+        const int index=app.rowIndex({book.id,11});
+        require(app.rows_[0]==Row{book.id} && index==12 && std::count(app.rows_.begin(),app.rows_.end(),Row{book.id})==1 &&
+                lib.groups.back().id==book.id && first.top==ui.list.top && ui[scrollbar].top==ui.scrollArea().top &&
+                ui.row(index,app.scroll_).bottom<ui.list.top,"only the actual album row is frozen above its tracks");
+        require(number.width()>0 && first.contains({number.cx(),number.cy()}) &&
+                app.hit({number.cx(),number.cy()})==Hit{locateTrack} &&
+                app.hit({number.right+6,number.cy()})==Hit{group,0} &&
+                app.hit({first.left+65,first.cy()})==Hit{group,0},"only the numerator links to the song");
+        for (auto c:{groupPlay,groupAdd,groupSort,groupMore}) {
+            auto b=ui.groupButton(c,0,app.scroll_);
+            require(app.hit({b.cx(),b.cy()})==Hit{c,0},"frozen header retains its album actions");
+        }
+        clickAt(number.cx(),number.cy());
+        auto visible=[&] {
+            auto r=ui.row(app.rowIndex({book.id,11}),app.scroll_);
+            return r.top>=ui.scrollArea().top && r.bottom<=ui.list.bottom;
+        };
+        require(visible() && book.current==11 && app.playback_.seconds==52 && app.playing() && !app.opening_,
+                "clicking the ordinal only scrolls the playing track into view");
+        render(L"playing-album.png");
+        require(ui[locateTrack].top==number.top && ui.row(0,app.scroll_).top==first.top,
+                "playing album remains fixed while scrolling");
+        app.reveal(1);
+        require(app.scroll_==0 && ui.row(1,app.scroll_).top==ui.scrollArea().top,"reveal never hides a song behind the header");
+        app.scrollTo(Layout::rowHeight*11+42);
+        require(!app.playingMarkBounds().width(),"animation cannot paint through the frozen album row");
+        app.click({group,app.rowIndex({book.id})});
+        app.openSearch();
+        type(L"完全无匹配的关键词");
+        require(app.rows_==std::vector<Row>{{book.id}} && !book.expanded,"keep only the playing header with no hits");
+        render(L"playing-album-search.png",Layout::minWidth,Layout::minHeight);
+        const auto narrow=ui[locateTrack];
+        require(narrow.top>ui[searchBox].bottom && narrow.bottom<=ui.scrollArea().top &&
+                app.hit({narrow.cx(),narrow.cy()})==Hit{locateTrack},"current track remains reachable in narrow search");
+        clickAt(narrow.cx(),narrow.cy());
+        require(!app.filter_.active() && book.expanded && visible() && book.current==11 &&
+                app.playback_.seconds==52 && !app.opening_,"jump exits search and expands the album without a seek");
+        app.playback_=beforeBook;
         lib=std::move(saved);
         app.scroll_=0;
         app.rebuild();
@@ -1375,6 +1632,17 @@ class ViewTest {
         app.click(hitCenter(button));
         require(app.panel_==Panel::spectrum,"open spectrum panel");
         render(L"spectrum-panel.png",856,584,Panel::spectrum,0);
+        const auto& shapes=app.ui_.spectrumShapes;
+        require(hitCenter(shapes.front())==Hit{spectrumShape,0} && hitCenter(shapes.back())==Hit{spectrumShape,1} &&
+                shapes.back().right<app.ui_.panelClose.left && shapes.front().bottom<app.ui_.spectrumStyles.front().top,
+                "spectrum shape selector fits above the previews");
+        const auto levels=app.spectrum_;
+        app.click(hitCenter(shapes[1]));
+        require(s.flatSpectrum && app.spectrum_.bars==levels.bars && app.spectrum_.peaks==levels.peaks &&
+                app.spectrum_.phase==levels.phase,"switching corner style keeps live levels");
+        render(L"spectrum-panel-flat.png",856,584,Panel::spectrum,0);
+        app.click(hitCenter(shapes[0]));
+        require(!s.flatSpectrum,"restore rounded spectrum");
         auto preset=hitCenter(app.ui_.spectrumChoices[3]);
         require(preset==Hit{spectrumPreset,3},"preset button");
         app.click(preset);
@@ -1396,11 +1664,22 @@ class ViewTest {
         require(app.ui_[visualizer].right<app.ui_.split && app.ui_[play].bottom<app.ui_.height,
                 "narrow window spectrum layout");
         app.click({visualizer});
-        app.click(hitCenter(app.ui_.spectrumChoices[1]));
+        const auto presetButton=app.ui_.spectrumChoices[1];
+        const auto target=app.hit({presetButton.cx(),presetButton.cy()},true);
+        require(app.floating_.window && target==Hit{spectrumPreset,1},"preset in the floating spectrum window");
+        app.click(target);
+        app.openPanel(Panel::none);
         spectrumPreview();
         const auto prior=app.spectrum_;
         constexpr std::array previews{L"spectrum-flow.png",L"spectrum-fall.png",L"spectrum-classic.png",
                                       L"spectrum-mirror.png",L"spectrum-wave.png",L"spectrum-dots.png"};
+        auto pixels=[&](const ComPtr<IWICBitmap>& image) {
+            const auto b=app.ui_[visualizer];
+            WICRect frame{int(b.left),int(b.top),int(b.width()),int(b.height())};
+            std::vector<BYTE> data(4*frame.Width*frame.Height);
+            check_hresult(image->CopyPixels(&frame,4*frame.Width,static_cast<UINT>(data.size()),data.data()));
+            return data;
+        };
         for (int index=0;index<static_cast<int>(spectrum::styleNames.size());++index) {
             app.panel_=Panel::spectrum;
             app.ui_.arrange(728,510,static_cast<int>(app.rows_.size()),false,app.panel_,s);
@@ -1414,7 +1693,12 @@ class ViewTest {
                     app.spectrum_.bars==prior.bars && app.spectrum_.peaks==prior.peaks &&
                     app.spectrum_.phase==prior.phase,"style preserves spectrum");
             if (index==1) app.spectrum_.update({},.19f);
-            render(previews[index],856,584,Panel::none,index%2?4:0);
+            const auto rounded=pixels(render(previews[index],856,584,Panel::none,index%2?4:0));
+            s.flatSpectrum=true;
+            const auto file=L"flat-"+std::wstring(previews[index]);
+            require(pixels(render(file.c_str(),856,584,Panel::none,index%2?4:0))!=rounded,
+                    "each animation has a distinct square-corner rendering");
+            s.flatSpectrum=false;
             app.spectrum_=prior;
         }
         app.selectSpectrumStyle(0);
@@ -1431,13 +1715,235 @@ class ViewTest {
         render(L"collections.png");
     }
 
+    void curveEdits() {
+        using enum Control;
+        auto& ui=app.ui_;
+        const auto& bands=app.lib_.gains;
+        const auto initial=bands;
+        require(initial.mode==EqMode::fittedIir,"default to IIR fitting");
+        auto original=initial;
+        original.mode=EqMode::cascade;
+        auto mouse=[&](UINT message,Point p) {
+            app.handle(message,message==WM_LBUTTONUP?0:MK_LBUTTON,
+                       MAKELPARAM(std::lround(p.x*app.scale_),std::lround(p.y*app.scale_)));
+        };
+        auto tap=[&](Rect b) {
+            mouse(WM_LBUTTONDOWN,{b.cx(),b.cy()});
+            mouse(WM_LBUTTONUP,{b.cx(),b.cy()});
+        };
+        tap(ui.eqFilterTabs[1]);
+        auto fir=initial;
+        fir.mode=EqMode::minimumPhaseFir;
+        require(bands==fir,"switch to FIR without changing slider settings");
+        tap(ui.eqModes[1]);
+        require(app.eqCurveMode_ && bands==fir,"the two views share the filter choice");
+        render(L"eq-fir.png",856,584,Panel::eq,4);
+        tap(ui.eqFilterTabs[2]);
+        require(app.eqCurveMode_ && bands==original && app.panel_==Panel::eq,"restore native cascade from the curve view");
+        render(L"eq-curve.png",856,584,Panel::eq,4);
+        render(L"eq-curve-light.png",856,584,Panel::eq,0);
+        const float readoutX=(ui.eqBack.cx()+ui.eqForward.cx())/2;
+        for (float y=ui.eqBack.bottom+1;y<ui.eqInterpolationTabs[0].top;y+=4)
+            require(app.hit({readoutX,y}).control==panelBody,"the response readout has no editing controls");
+        tap(ui.eqInterpolationTabs[1]);
+        auto smooth=original;
+        smooth.cubicSpline=true;
+        require(bands==smooth && !app.eqGesture_,"select cubic interpolation without moving the controls");
+        render(L"eq-curve-spline.png",856,584,Panel::eq,4);
+        render(L"eq-curve-compact.png",480,Layout::minHeight,Panel::eq,9);
+        render(L"eq-curve-narrow.png",Layout::minPlayerWidth,Layout::minHeight,Panel::eq,11);
+        require(ui.eqPlot.height()>72 && ui.eqPlot.top>ui.eqForward.bottom && ui.eqForward.right<ui.panel.right &&
+                app.hit({ui.eqForward.cx(),ui.eqForward.cy()})==Hit{eqRight},
+                "narrow curve view keeps navigation available on the right");
+        require(ui.eqInterpolationTabs[0].top>=ui.eqForward.bottom && ui.eqInterpolationTabs[1].bottom<=ui.eqPlot.top,
+                "both interpolation choices fit above a narrow plot");
+        app.layout();
+        tap(ui.eqInterpolationTabs[0]);
+        require(bands==original,"linear restores the original curve without resampling");
+        const EqPlot preset(ui.eqPlot,bands);
+        const EqSystemPlot combined(preset,app.player_.eqSampleRate());
+        auto readOnly=[&](std::span<const Point> line,bool closeToGain=false) {
+            for (auto p:line) {
+                const auto gap=std::abs(p.y-preset.point(preset.frequency(p.x)).y);
+                if (closeToGain?(gap<4 || gap>7):gap<13) continue;
+                bool nearAnchor=false;
+                for (int i=0;i<bands.size();++i)
+                    if (std::abs(p.x-preset.x(bands.frequency(i)))<11) nearAnchor=true;
+                if (nearAnchor) continue;
+                require(app.hit(p).control==panelBody,"system lines have no handles or insertion targets");
+                mouse(WM_LBUTTONDOWN,p);
+                mouse(WM_MOUSEMOVE,{p.x,p.y+6});
+                mouse(WM_LBUTTONUP,{p.x,p.y+6});
+                return !app.eqGesture_ && bands==original;
+            }
+            return false;
+        };
+        require(readOnly(combined.magnitude) && readOnly(combined.phase),
+                "dragging either read-only response preserves the editable bands");
+        require(readOnly(combined.magnitude,true) || readOnly(combined.phase,true),
+                "clicking a response within the gain hit tolerance does not insert a point");
+        const auto start=preset.point(original.frequency(3));
+        const Point across{preset.x(800),start.y},down{start.x,preset.y(-6)};
+        mouse(WM_LBUTTONDOWN,start);
+        mouse(WM_MOUSEMOVE,across);
+        auto expected=original;
+        require(std::abs(bands.frequency(3)-800)<12 && expected.setFrequency(3,bands.frequency(3)) &&
+                bands==expected,"horizontal drag keeps every gain, including the selected one");
+        mouse(WM_MOUSEMOVE,down);
+        expected=original;
+        expected[3]=-6;
+        require(bands==expected,"vertical drag changes only the selected slider even with overlapping boosts");
+        const EqPlot edited(ui.eqPlot,bands);
+        for (int i=0;i<bands.size();++i) {
+            const auto point=edited.point(bands.frequency(i));
+            require(std::abs(point.y-preset.y(expected[i]))<.001f && app.curveHit(point)==Hit{eqPoint,i},
+                    "all handles and hit targets stay at their individual gains");
+        }
+        mouse(WM_LBUTTONUP,down);
+        const auto dragged=bands;
+        tap(ui.eqModes[0]);
+        app.setBands(original);
+        const auto rail=ui.sliders[3];
+        const Point slider{rail.cx(),rail.cy()+rail.height()/4};
+        mouse(WM_LBUTTONDOWN,slider);
+        mouse(WM_LBUTTONUP,slider);
+        require(bands==dragged,"the same dB adjustment produces identical curve and slider settings");
+        Bands peak{0,4,0};
+        require(peak.setFrequencies({100,400,1600}) && app.setBands(peak),"prepare a non-flat interpolation test");
+        tap(ui.eqInterpolationTabs[1]);
+        const auto middle=ui.sliders[1];
+        const Point boost{middle.cx(),EqPlot::gainY(middle,10)};
+        mouse(WM_LBUTTONDOWN,{middle.cx(),middle.cy()});
+        mouse(WM_MOUSEMOVE,boost);
+        peak[1]=10;
+        require(!app.eqCurveMode_ && bands.cubicSpline && bands[1]==10 && std::abs(bands.gainAt(200)-6.875)<.001,
+                "dragging a slider updates the spline before mouse release");
+        mouse(WM_LBUTTONUP,boost);
+        render(L"eq-sliders-spline.png",856,584,Panel::eq,4);
+        app.layout();
+        tap(ui.eqModes[1]);
+        require(app.eqCurveMode_ && bands.cubicSpline,"slider interpolation carries over to the curve editor");
+        const auto mid=EqPlot(ui.eqPlot,bands).point(200);
+        require(app.hit(mid).control==eqInsert,"spline hit test follows the visible line");
+        mouse(WM_LBUTTONDOWN,mid);
+        mouse(WM_LBUTTONUP,mid);
+        require(bands.size()==4 && bands[1]==7 && bands[2]==10 && bands.cubicSpline,
+                "new point uses the cubic rather than the linear midpoint");
+        app.key(VK_DELETE,false);
+        tap(ui.eqModes[0]);
+        tap(ui.eqCounts[8-Bands::minimum]);
+        require(bands[2]==7 && bands.cubicSpline,"changing the band count uses the same spline");
+        tap(ui.eqInterpolationTabs[0]);
+        tap(ui.eqCounts.front());
+        require(bands==peak,"switching interpolation preserves the source of a reversible band-count preview");
+        tap(ui.eqCounts[8-Bands::minimum]);
+        require(bands[2]==5 && !bands.cubicSpline,"linear interpolation in sliders uses the straight midpoint");
+        tap(ui.eqCounts.front());
+        tap(ui.eqModes[1]);
+        require(app.eqCurveMode_ && !bands.cubicSpline,"linear selection in sliders updates the curve");
+        app.setBands({});
+        const auto flat=bands;
+        const EqPlot plot(ui.eqPlot,bands);
+        auto dragToEdge=[&](int index,bool toLeft,int expectedHz) {
+            const auto point=plot.point(bands.frequency(index));
+            const Point edge{toLeft?ui.eqPlot.left-32:ui.eqPlot.right+32,point.y};
+            auto wanted=bands;
+            require(wanted.setFrequency(index,expectedHz),"valid frequency limit");
+            mouse(WM_LBUTTONDOWN,point);
+            mouse(WM_MOUSEMOVE,edge);
+            require(app.eqGesture_ && !app.eqGesture_->outside && bands==wanted,"side exit clamps without deletion");
+            mouse(WM_LBUTTONUP,edge);
+            require(!app.eqGesture_ && bands==wanted,"release beyond a side retains the anchor at its limit");
+        };
+        dragToEdge(0,true,Bands::minHz);
+        dragToEdge(7,false,Bands::maxHz);
+        dragToEdge(3,true,201);
+        app.setBands(flat);
+        dragToEdge(3,false,1249);
+        app.setBands(flat);
+        const EqSystemPlot neutral(plot,48000);
+        for (size_t i=0;i<neutral.phase.size();++i)
+            require(neutral.magnitude[i].y==plot.axes.cy() && neutral.phase[i].y==plot.axes.cy(),
+                    "flat gain aligns the two read-only zeros with the editable baseline");
+        const auto p=plot.point(320);
+        require(app.hit(p).control==eqInsert,"click on the gain line between handles to insert");
+        const auto width=ui.eqPlot.width();
+        mouse(WM_LBUTTONDOWN,p);
+        require(app.eqGesture_ && bands.size()==9 && app.eqSelected_==3 && ui.eqPlot.width()==width &&
+                bands.frequency(2)==200 && bands.frequency(4)==500,"insert preserves other anchors and the viewport");
+        const Point up{plot.x(395),plot.y(5)};
+        mouse(WM_MOUSEMOVE,up);
+        require(bands[3]==5 && std::abs(bands.frequency(3)-395)<6,"drag updates frequency and gain before release");
+        mouse(WM_LBUTTONUP,up);
+        require(!app.eqGesture_ && app.eqSelected_==3 && !GetCapture(),"release captures the edited curve");
+        const auto boosted=bands;
+        render(L"eq-curve-added.png",856,584,Panel::eq,0);
+        app.layout();
+        auto anchor=[&] {return EqPlot(ui.eqPlot,bands).point(bands.frequency(3));};
+        const auto active=anchor();
+        require(app.hit(active)==Hit{eqPoint,3},"new anchor remains on the gain curve");
+        mouse(WM_LBUTTONDOWN,active);
+        const Point outside{ui.eqPlot.cx(),ui.eqPlot.top-15};
+        mouse(WM_MOUSEMOVE,outside);
+        require(bands==flat && app.eqGesture_ && app.eqGesture_->outside,"drag-out previews removal");
+        mouse(WM_MOUSEMOVE,active);
+        require(bands==boosted && !app.eqGesture_->outside,"dragging back restores the anchor");
+        mouse(WM_MOUSEMOVE,{plot.x(700),plot.y(-5)});
+        require(bands.frequency(3)==499 && bands[3]<0,"drag cannot cross neighbouring frequencies");
+        app.key(VK_ESCAPE,false);
+        require(bands==boosted && !app.eqGesture_,"escape cancels the gesture and restores the curve");
+        mouse(WM_LBUTTONDOWN,anchor());
+        mouse(WM_LBUTTONUP,outside);
+        require(bands==flat && !app.eqGesture_,"release above the plot deletes the point");
+        app.setBands(boosted);
+        mouse(WM_LBUTTONDOWN,anchor());
+        mouse(WM_LBUTTONUP,{ui.eqPlot.cx(),ui.eqPlot.bottom+10});
+        require(bands==flat && !app.eqGesture_,"release below the plot deletes the point");
+        app.key(VK_INSERT,false);
+        require(bands.size()==9 && bands.frequency(app.eqSelected_)==flat.gapFrequency(),"add in the largest visible gap");
+        app.key(VK_DELETE,false);
+        require(bands==flat,"Delete removes the selected point");
+        app.setBands(Bands::flat(12));
+        app.key(VK_INSERT,false);
+        require(bands==Bands::flat(12),"no thirteenth point");
+        render(L"eq-curve-12.png",856,584,Panel::eq,11);
+        render(L"eq-curve-12-narrow.png",Layout::minPlayerWidth,Layout::minHeight,Panel::eq,11);
+        app.layout();
+        auto stacked=Bands::flat(12);
+        stacked.mode=EqMode::cascade;
+        std::fill(stacked.begin(),stacked.end(),12);
+        app.setBands(stacked);
+        const EqPlot full(ui.eqPlot,bands);
+        const EqSystemPlot peaks(full,48000);
+        require(peaks.dbRange>12 && peaks.phaseRange>=30 && full.range==12 &&
+                std::abs(full.point(1000).y-full.axes.top)<.001f,"only the read-only scales expand for stacked boosts");
+        for (const auto& line:{&peaks.magnitude,&peaks.phase})
+            for (auto point:*line) require(ui.eqPlot.contains(point),"system traces stay in the plot");
+        const EqSystemPlot lowRate(full,32000);
+        require(std::abs(lowRate.phase.back().x-full.x(16000))<.001f,
+                "the response curves stop at the audio graph Nyquist frequency");
+        render(L"eq-curve-stacked.png",856,584,Panel::eq,4);
+        app.layout();
+        app.setBands(original);
+        tap(ui.eqModes[0]);
+        require(!app.eqCurveMode_ && bands==original && ui.sliders.size()==8,"back to the same slider curve");
+        tap(ui.eqFilterTabs[0]);
+        require(bands==initial,"return to fitted IIR with the same controls");
+        tap(ui.eqFilterTabs[1]);
+        tap(ui.eqChoices[4]);
+        auto rock=presets[4].gains;
+        rock.mode=EqMode::minimumPhaseFir;
+        require(bands==rock,"a built-in preset preserves the selected filter");
+        app.setBands(initial);
+    }
+
     void equalizerEdits(const std::filesystem::path& state) {
         auto& lib=app.lib_;
         auto& ui=app.ui_;
         app.statePath_=state;
         require(!std::filesystem::exists(state),"isolated preset file");
         auto clickAt=[&](Rect box,Control expected) {
-            auto button=app.hit({box.cx(),box.cy()});
+            auto button=app.hit({box.cx(),box.cy()},app.floating_.window!=nullptr);
             require(button.control==expected,"equalizer button hit test");
             app.click(button);
         };
@@ -1448,9 +1954,10 @@ class ViewTest {
         };
         auto adjust=[&](int bandIndex,int value) {
             auto b=ui.sliders[bandIndex];
-            app.pressed_=app.hit({b.cx(),b.cy()});
+            const bool floating=app.floating_.window!=nullptr;
+            app.pressed_=app.hit({b.cx(),b.cy()},floating);
             require(app.pressed_==Hit{Control::band,bandIndex},"interactive EQ slider");
-            app.mouseMove({b.cx(),b.cy()-b.height()*value/24});
+            app.mouseMove({b.cx(),b.cy()-b.height()*value/24},floating);
             app.pressed_={};
             app.hover_={};
             require(lib.gains[bandIndex]==value,"edit live curve");
@@ -1460,6 +1967,55 @@ class ViewTest {
         clickAt(ui.eqChoices[2],Control::eqPreset);
         adjust(3,2);
         adjust(4,4);
+        // Route the native EDIT's change notifications and color requests to the player.
+        const auto oldUserData=SetWindowLongPtrW(app.window_,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&app));
+        const auto before=lib.gains;
+        const auto label=ui.frequencyBox(2);
+        app.mouseMove({label.cx(),label.cy()});
+        require(app.hover_==Hit{Control::eqFrequency,2},"hover on the frequency, independent of the slider");
+        render(L"eq-frequency-hover.png",856,584,Panel::eq,4);
+        clickAt(ui.frequencyBox(2),Control::eqFrequency);
+        require(app.editingFrequency() && app.panel_==Panel::eq && app.edit_ && app.editorText()==L"200" &&
+                !app.invalidFrequency() && ui.editBox.contains({label.cx(),label.cy()}) && ui.editBox.width()<60,
+                "edit a precise frequency in place without a dialog");
+        auto inputColor=[&](Color expected) {
+            auto dc=CreateCompatibleDC(nullptr);
+            SendMessageW(GetParent(app.edit_),WM_CTLCOLOREDIT,reinterpret_cast<WPARAM>(dc),reinterpret_cast<LPARAM>(app.edit_));
+            const auto color=GetTextColor(dc);
+            DeleteDC(dc);
+            return color==RGB(expected>>16,(expected>>8)&255,expected&255);
+        };
+        for (const auto value:{L"",L"abc",L"200.5",L"-40",L"1k",L"99999999999999999999999",L"80",L"500"}) {
+            SetWindowTextW(app.edit_,value);
+            require(app.invalidFrequency() && inputColor(app.palette().error()),
+                    "invalid inline input immediately turns red");
+            app.handle(App::editEnter,0,0);
+            require(app.editingFrequency() && lib.gains==before,"invalid Enter preserves the original curve");
+        }
+        render(L"eq-frequency-invalid.png",856,584,Panel::eq,4);
+        SetWindowTextW(app.edit_,L"250");
+        require(!app.invalidFrequency() && inputColor(app.palette().ink) && lib.gains.frequency(2)==250,
+                "valid input clears the error and previews the edit before commit");
+        render(L"eq-frequency-inline.png",856,584,Panel::eq,4);
+        app.handle(App::editEsc,0,0);
+        require(app.panel_==Panel::eq && lib.gains==before,"cancel restores EQ without committing");
+        clickAt(ui.frequencyBox(2),Control::eqFrequency);
+        SetWindowTextW(app.edit_,L"240");
+        SetWindowTextW(app.edit_,L"2400");
+        require(lib.gains.frequency(2)==240 && app.invalidFrequency(),"invalid input never reaches the effect");
+        SetFocus(app.window_);
+        app.handle(App::editBlur,0,reinterpret_cast<LPARAM>(app.edit_));
+        require(!app.edit_ && lib.gains==before,"abandoning invalid input restores the initial setting");
+        clickAt(ui.frequencyBox(2),Control::eqFrequency);
+        SetWindowTextW(app.edit_,L"250");
+        app.handle(App::editEnter,0,0);
+        curveEdits();
+        SetWindowLongPtrW(app.window_,GWLP_USERDATA,oldUserData);
+        require(app.panel_==Panel::eq && lib.gains.frequency(2)==250 && lib.gains[2]==before[2],
+                "Enter commits a single centre without changing gain");
+        app.changeEqCount(12);
+        app.changeEqCount(8);
+        require(lib.gains.frequency(2)==250,"reversible band-count preview preserves custom frequency");
         const auto initial=lib.gains;
         clickAt(ui.eqSaveBtn,Control::eqSave);
         enterName(L"   ");
@@ -1488,12 +2044,15 @@ class ViewTest {
         app.statePath_=state;
         clickAt(ui.eqSaveBtn,Control::eqSave);
         require(lib.userPresets.size()==2 && lib.currentPreset()->gains==lib.gains,"overwrite only selected tag");
-        lib.singles.savedPlayback=PlaybackSettings{1.5,initial,0};
-        lib.groups[1].savedPlayback=PlaybackSettings{.75,lib.gains,1};
+        lib.defaultAlbum().savedPlayback=PlaybackSettings{1.5,initial,0};
+        lib.groups[2].savedPlayback=PlaybackSettings{.75,lib.gains,1};
         lib.selectedPreset=0;
         app.statePath_.clear();
-        app.commitPreset(Action::deletePreset);
-        require(lib.singles.savedPlayback->selectedPreset==0 && lib.groups[1].savedPlayback->selectedPreset==1 &&
+        app.eqClick({Control::eqDelete});
+        app.acceptPopup();
+        require(app.panel_==Panel::confirm,"failed delete keeps confirmation open");
+        app.cancelPopup();
+        require(lib.defaultAlbum().savedPlayback->selectedPreset==0 && lib.groups[2].savedPlayback->selectedPreset==1 &&
                 lib.selectedPreset==0 && lib.userPresets.size()==2,"failed deletion restores album preset selections");
         app.statePath_=state;
         lib.selectedPreset=1;
@@ -1526,16 +2085,16 @@ class ViewTest {
         clickAt(ui.cancelBtn,Control::cancel);
         require(app.panel_==Panel::eq && lib.userPresets.size()==3,"cancel deletion keeps tag");
         auto current=lib.gains;
-        lib.singles.savedPlayback->selectedPreset=2;
-        lib.groups[1].savedPlayback->selectedPreset=2;
+        lib.defaultAlbum().savedPlayback->selectedPreset=2;
+        lib.groups[2].savedPlayback->selectedPreset=2;
         app.key(VK_DELETE,false);
         clickAt(ui.acceptBtn,Control::accept);
         restored.load(state);
         require(app.panel_==Panel::eq && lib.userPresets.size()==2 && !lib.currentPreset() &&
                 lib.gains==current && restored.userPresets==lib.userPresets && !restored.currentPreset() &&
-                lib.groups.size()==3,"deleting a tag keeps sound and albums intact");
-        require(restored.singles.savedPlayback==PlaybackSettings{1.5,initial,-1} &&
-                restored.groups[1].savedPlayback==PlaybackSettings{.75,stored,-1},
+                lib.groups.size()==4,"deleting a tag keeps sound and albums intact");
+        require(restored.defaultAlbum().savedPlayback==PlaybackSettings{1.5,initial,-1} &&
+                restored.groups[2].savedPlayback==PlaybackSettings{.75,stored,-1},
                 "deleting a preset detaches it while retaining each album's own draft");
         for (auto name:{L"耳机",L"低频增强",L"音乐厅",L"长名称测试 · 户外蓝牙音箱"}) {
             clickAt(ui.eqSaveAsBtn,Control::eqSaveAs);
@@ -1554,6 +2113,7 @@ class ViewTest {
         require(app.eqPage_==0 && lib.userPresets.size()==5,"removing final page restores previous tags");
         const auto source=lib.gains;
         const auto graph=lib.session.spectrumBands;
+        app.closeFloating();
         app.layout();
         auto chooseCount=[&](int count) {
             clickAt(ui.eqCounts[count-Bands::minimum],Control::eqCount);
@@ -1590,6 +2150,19 @@ class ViewTest {
         enterName(L"晚风");
         require(lib.selectedPreset==5 && lib.currentPreset()->gains==twelve,"save twelve-band preset");
         render(L"eq-12.png",728,510,Panel::eq,11);
+        render(L"eq-frequency-narrow.png",Layout::minPlayerWidth,Layout::minHeight,Panel::eq,0);
+        for (int i=0;i<2;++i) {
+            const auto b=ui.eqInterpolationTabs[i];
+            require(b.top>=ui.eqModes[0].bottom && b.bottom<=ui.eqCounts.front().top &&
+                    app.hit({b.cx(),b.cy()})==Hit{Control::eqInterpolation,i},
+                    "narrow sliders keep both interpolation choices accessible above the band count");
+        }
+        for (int i=0;i<12;++i) {
+            const auto b=ui.frequencyBox(i);
+            require(b.top>ui.sliders[i].bottom && b.bottom<ui.eqChoices.front().top &&
+                    app.hit({b.cx(),b.cy()})==Hit{Control::eqFrequency,i},"narrow EQ has distinct editable labels");
+        }
+        app.layout();
         chooseCount(3);
         wheelCount(-1);
         require(lib.gains.size()==3,"EQ lower limit");
@@ -1606,18 +2179,20 @@ class ViewTest {
         clickAt(ui.eqTags[1],Control::eqUser);
         require(lib.gains==three && ui.sliders.size()==3,"saved three-band tag restores geometry");
         const auto slider=ui.sliders[2];
-        app.handle(WM_LBUTTONDBLCLK,0,MAKELPARAM(std::lround(slider.cx()*app.scale_),
-                                                std::lround(slider.cy()*app.scale_)));
+        const float scale=app.floating_.window?app.floating_.scale:app.scale_;
+        app.handle(WM_LBUTTONDBLCLK,0,MAKELPARAM(std::lround(slider.cx()*scale),
+                                                std::lround(slider.cy()*scale)),app.panelHost());
         require(lib.gains[2]==0 && lib.gains[0]==three[0] && lib.currentPreset()->gains==three,
                 "double-click resets just the targeted band");
         clickAt(ui.eqChoices[4],Control::eqPreset);
         require(lib.gains==presets[4].gains.resample(3),"built-in adapts to selected size");
         chooseCount(8);
         require(lib.gains==presets[4].gains,"restore full built-in curve");
-        lib.groups[1].savedPlayback=PlaybackSettings{1.25,three,6};
+        lib.groups[2].savedPlayback=PlaybackSettings{1.25,three,6};
         lib.selectedPreset=1;
-        app.commitPreset(Action::deletePreset);
-        require(restored.load(state) && restored.groups[1].savedPlayback==PlaybackSettings{1.25,three,5} &&
+        app.eqClick({Control::eqDelete});
+        app.acceptPopup();
+        require(restored.load(state) && restored.groups[2].savedPlayback==PlaybackSettings{1.25,three,5} &&
                 restored.userPresets.at(5).name==L"三段","deleting an earlier preset preserves album associations");
         clickAt(ui.eqChoices[0],Control::eqPreset);
         app.statePath_.clear();
@@ -1753,7 +2328,7 @@ public:
         const auto oldAlbum=lib.current()->album;
         lib.current()->artist=L"旅行日记与蓝色海岸乐队特别合作";
         lib.current()->setAlbum(L"夏日漫游 · 海边音乐会现场录音");
-        render(L"compact-tags.png",Layout::minWidth,Layout::minHeight,Panel::none,2);
+        checkFilenameFont(render(L"compact-tags.png",Layout::minWidth,Layout::minHeight,Panel::none,2));
         require(app.g_.artistLabel_.layout->GetMaxWidth()<app.g_.artistLabel_.width &&
                 app.g_.albumLabel_.layout->GetMaxWidth()<app.g_.albumLabel_.width,
                 "long artist and album share the narrow pane");
@@ -1763,7 +2338,7 @@ public:
         spectrumSpacing();
         lyricLayout();
         lyricControls(file);
-        render(L"collections.png");
+        checkFilenameFont(render(L"collections.png"));
         albumSorting();
         render(L"collections.png");
         require(app.rows_.size()==7,"visible tracks");
@@ -1853,31 +2428,33 @@ public:
         app.click({Control::group,0});
         require(app.rows_.size()==3 && app.playing() && lib.current(),"collapse without switching");
         app.click({Control::group,0});
-        lib.singles.append({L"星空下的散步.mp3",L"咖啡馆现场.wav"});
-        for (auto& song:lib.singles.items) {
+        lib.defaultAlbum().append({L"星空下的散步.mp3",L"咖啡馆现场.wav"});
+        for (auto& song:lib.defaultAlbum().items) {
             song.cached=true;
             song.artist=L"城市日记";
             song.duration=212;
             song.info={9250000,320000,44100,2,16};
         }
         app.rebuild(false);
-        require(app.rows_.front()==Row{Library::singlesId,0} && app.rows_[2].track<0,"singles above groups");
+        const int source=app.rowIndex({lib.defaultId,0});
+        require(app.rows_.front()==Row{lib.activeId} && app.rows_[source-1]==Row{lib.defaultId} &&
+                app.rows_[source+1]==Row{lib.defaultId,1},"default album stays with its children below the playing album");
         render(L"mixed-list.png",856,622);
-        const auto src=app.ui_.row(0,0),dest=app.ui_.row(2,0);
+        const auto src=app.ui_.row(source,0),dest=app.ui_.row(0,0);
         app.mouseMove({src.left+90,src.cy()});
         render(L"drag-hint.png",856,622);
-        app.pressed_={Control::row,0};
+        app.pressed_={Control::row,source};
         app.drag_.origin={src.left+90,src.cy()};
         app.mouseMove({dest.left+100,dest.cy()});
-        require(app.drag_.active() && app.drag_.target.header==2,"highlight destination collection");
+        require(app.drag_.active() && app.drag_.target.header==0,"drop songs onto the frozen album");
         checkListRepaint(render(L"drag-target.png",856,622));
-        auto target=app.ui_.row(3,0);
+        auto target=app.ui_.row(1,0);
         app.mouseMove({target.left+90,target.bottom-8});
-        require(app.drag_.target.slot.group==app.rows_[3].group && app.drag_.target.slot.index==1,
+        require(app.drag_.target.slot.group==lib.activeId && app.drag_.target.slot.index==1,
                 "insert after a song");
         render(L"drag-insert.png",856,622);
         app.key(VK_ESCAPE,false);
-        require(!app.drag_.active() && lib.singles.size()==2,"cancel drag before release");
+        require(!app.drag_.active() && lib.defaultAlbum().size()==2,"cancel drag before release");
         app.hover_={};
         app.cursor_={-1,-1};
         app.click({Control::eqPreset,2});
@@ -1889,7 +2466,7 @@ public:
         app.pressed_={};
         app.click({Control::eqPreset,2});
         require(lib.gains==presets[2].gains,"apply preset");
-        equalizerEdits(state);
+        equalizerEdits(file.native()+L".eq.playlist");
         render(L"speed.png",728,510,Panel::rate,2);
         r=app.ui_.rateBar;
         app.pressed_=app.hit({r.cx(),r.cy()});
@@ -1977,7 +2554,8 @@ public:
         lib.current()->title=savedTitle;
         lib.current()->path=savedPath;
         lib.current()->album=std::move(savedAlbum);
-        app.menu({Control::groupMore,2},{810,268});
+        const int activeHeader=app.rowIndex({lib.activeId});
+        app.menu({Control::groupMore,activeHeader},{810,268});
         render(L"menu.png",856,584,Panel::commands,9);
         require(app.hit({app.ui_.panel.cx(),app.ui_.panel.top+22})==Hit{Control::choice,0},"menu actions");
         app.popup_.title=L"添加到「夜航 · 纯音乐」";
@@ -2003,11 +2581,11 @@ public:
                 Hit{Control::browseEntry,0},"mixed selection");
         render(L"compact-width.png",728,510,Panel::none,10);
         for (auto control:{Control::groupMore,Control::groupAdd,Control::groupSort,Control::groupPlay}) {
-            auto key=app.ui_.groupButton(control,2,0);
-            require(app.hit({key.cx(),key.cy()})==Hit{control,2},"compact group actions");
+            auto key=app.ui_.groupButton(control,activeHeader,0);
+            require(app.hit({key.cx(),key.cy()})==Hit{control,activeHeader},"compact group actions");
         }
         app.click({Control::clearAll});
-        require(app.panel_==Panel::confirm && !lib.groups.empty() && lib.singles.size()==2,"confirmation before clearing");
+        require(app.panel_==Panel::confirm && !lib.groups.empty() && lib.defaultAlbum().size()==2,"confirmation before clearing");
         render(L"clear-list.png",856,584,Panel::confirm,0);
         app.click({Control::cancel});
         app.windowMenu({30,27});
