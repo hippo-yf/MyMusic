@@ -1,4 +1,6 @@
 #include "lyrics.h"
+#include "dsd_reader.h"
+#include "id3.h"
 #include "media_file.h"
 #include <windows.h>
 #include <shobjidl.h>
@@ -12,11 +14,7 @@ namespace lyrics::detail {
 namespace {
 using Bytes=std::string_view;
 using Offset=uint64_t;
-uint32_t be(Bytes b,int bits=8) {
-    uint32_t n=0;
-    for (unsigned char c:b) n=(n<<bits)+c;
-    return n;
-}
+using id3::be;
 uint32_t le(Bytes b) {
     uint32_t n=0;
     for (auto i=b.size();i;--i) n=(n<<8)+static_cast<unsigned char>(b[i-1]);
@@ -111,45 +109,12 @@ struct Reader {
         }
     }
     void id3(Offset pos,Offset end) {
-        if (end-pos<10) return;
-        const auto hdr=read(pos,10);
-        if (!hdr.starts_with("ID3")) return;
-        int v=hdr[3];
-        if (v<2 || v>4 || (v==2 && (hdr[5]&64))) return;
-        pos+=10;
-        end=std::min(end,pos+be(Bytes(hdr).substr(6),7));
-        if (hdr[5]&64) {
-            auto ext=read(pos,4);
-            if (ext.empty()) return;
-            pos+=v==4?be(ext,7):4ULL+be(ext);
-        }
-        const size_t header=v==2?6:10;
-        while (!done() && pos+header<=end) {
-            auto frame=read(pos,header);
-            if (frame.empty() || !frame[0]) return;
-            auto id=Bytes(frame).substr(0,v==2?3:4);
-            auto n=v==2?be(Bytes(frame).substr(3)):be(Bytes(frame).substr(4,4),v==4?7:8);
-            pos+=header;
-            if (pos+n>end) return;
-            const bool sync=id=="SYLT" || id=="SLT";
-            if (sync || id=="USLT" || id=="ULT") {
-                int flags=v==2?0:static_cast<unsigned char>(frame[9]);
-                if (!(flags&(v==4?0x4c:0xe0))) {
-                    auto data=read(pos,n);
-                    if ((hdr[5]&128) || (v==4 && (flags&2))) {
-                        size_t out=0;
-                        for (size_t i=0;i<data.size();++i) {
-                            data[out++]=data[i];
-                            if (data[i]=='\xff' && i+1<data.size() && !data[i+1]) ++i;
-                        }
-                        data.resize(out);
-                    }
-                    auto prefix=v==4 && (flags&1)?4u:0u;
-                    if (data.size()>prefix) offer(id3Text(Bytes(data).substr(prefix),sync));
-                }
-            }
-            pos+=n;
-        }
+        ::id3::scan(pos,end,[&](Offset at,size_t n){return read(at,n);},
+            [](Bytes id){return id=="SYLT" || id=="SLT" || id=="USLT" || id=="ULT";},
+            [&](Bytes id,Bytes data) {
+                offer(id3Text(data,id=="SYLT" || id=="SLT"));
+                return done();
+            });
     }
     void comments(Offset pos,Offset end,auto fetch) {
         if (pos+8>end) return;
@@ -324,6 +289,10 @@ Sheet embedded(const std::filesystem::path& audio,std::stop_token stop) {
     if (end<12) return {};
     auto head=r.read(0,12);
     if (head.starts_with("ID3")) r.id3(0,end);
+    else if (head.starts_with("DSD ") || head.starts_with("FRM8")) {
+        dsd::Info info;
+        if (SUCCEEDED(dsd::inspect(r.in,info,stop)) && info.tag) r.id3(info.tag,info.tagEnd);
+    }
     else if (head.starts_with("fLaC")) r.flac(end);
     else if (head.starts_with("OggS")) r.ogg(end);
     else if (head.starts_with("RIFF") && head.ends_with("WAVE")) r.chunks(end,false);

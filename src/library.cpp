@@ -57,7 +57,7 @@ constexpr int savedSingles=-2;
 
 constexpr std::wstring_view formats[] = {
     L".mp3", L".wav", L".flac", L".m4a", L".aac", L".wma",
-    L".ogg", L".opus", L".oga", L".m4b", L".aif", L".aiff"
+    L".ogg", L".opus", L".oga", L".m4b", L".aif", L".aiff", L".dsf", L".dff"
 };
 
 FileStamp stampFrom(const auto& data) {

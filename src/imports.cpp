@@ -1,4 +1,6 @@
 #include "imports.h"
+#include "dsd_reader.h"
+#include "id3.h"
 #include "seek_index.h"
 #include "cover_cache.h"
 #include <shobjidl.h>
@@ -130,25 +132,41 @@ void Imports::details(std::filesystem::path path, FileStamp cached, std::functio
         info.modified=stamp.modified;
         // Old playlists already have the other tags and seek durations.
         info.albumOnly=stamp.modified && stamp==cached;
-        winrt::com_ptr<IShellItem2> item;
-        if (!info.albumOnly && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put())))) {
-            item->GetUInt32(PKEY_Audio_SampleRate, &info.info.sampleRate);
-            item->GetUInt32(PKEY_Audio_ChannelCount, &info.info.channels);
-            item->GetUInt32(PKEY_Audio_SampleSize, &info.info.bits);
-            item->GetUInt32(PKEY_Audio_EncodingBitrate, &info.info.bitrate);
-        }
-        try {
-            auto file = StorageFile::GetFileFromPathAsync(path.native()).get();
-            auto props = file.Properties().GetMusicPropertiesAsync().get();
-            info.album = props.Album();
-            if (!info.albumOnly) {
-                info.title = props.Title();
-                info.artist = props.Artist();
-                info.seconds = std::chrono::duration<double>(props.Duration()).count();
-                if (props.Bitrate()) info.info.bitrate = props.Bitrate();
+        if (dsd::isFile(path)) {
+            media_file::File file(path);
+            dsd::Info source;
+            if (SUCCEEDED(dsd::inspect(file,source,stop))) {
+                info.info={stamp.bytes,source.rate*2,source.rate,2,1};
+                info.seconds=source.duration();
+                auto tags=dsd::tags(file,source,stop);
+                info.title=std::move(tags.title);
+                info.artist=std::move(tags.artist);
+                info.album=std::move(tags.album);
             }
-        } catch (const winrt::hresult_error&) {
-            // A missing tag or shell property handler must never prevent playback.
+        } else {
+            winrt::com_ptr<IShellItem2> item;
+            if (!info.albumOnly && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put())))) {
+                item->GetUInt32(PKEY_Audio_SampleRate, &info.info.sampleRate);
+                item->GetUInt32(PKEY_Audio_ChannelCount, &info.info.channels);
+                item->GetUInt32(PKEY_Audio_SampleSize, &info.info.bits);
+                item->GetUInt32(PKEY_Audio_EncodingBitrate, &info.info.bitrate);
+            }
+            try {
+                auto file = StorageFile::GetFileFromPathAsync(path.native()).get();
+                auto props = file.Properties().GetMusicPropertiesAsync().get();
+                info.album = props.Album();
+                if (!info.albumOnly) {
+                    info.title = props.Title();
+                    info.artist = props.Artist();
+                    info.seconds = std::chrono::duration<double>(props.Duration()).count();
+                    if (props.Bitrate()) info.info.bitrate = props.Bitrate();
+                }
+            } catch (const winrt::hresult_error&) {
+                // A missing tag or shell property handler must never prevent playback.
+            }
+            if (!info.albumOnly) {
+                if (auto index=SeekIndex::open(path,stop)) info.seconds=index->duration();
+            }
         }
         constexpr auto spaces=L" \t\r\n　";
         const auto first=info.album.find_first_not_of(spaces);
@@ -156,9 +174,6 @@ void Imports::details(std::filesystem::path path, FileStamp cached, std::functio
         else {
             info.album.erase(info.album.find_last_not_of(spaces)+1);
             info.album.erase(0,first);
-        }
-        if (!info.albumOnly) {
-            if (auto index=SeekIndex::open(path,stop)) info.seconds=index->duration();
         }
         return [done, info = std::move(info)]() mutable { done(std::move(info)); };
     }, false);
@@ -184,7 +199,14 @@ void Imports::cover(std::filesystem::path path,std::filesystem::path playlist,st
         }
         if (path.empty()) return complete({},{});
         ImageBytes bytes;
-        try {
+        if (dsd::isFile(path)) {
+            media_file::File file(path);
+            dsd::Info source;
+            if (SUCCEEDED(dsd::inspect(file,source,request.get_token())) && source.tag)
+                bytes=id3::cover(file,source.tag,source.tagEnd,request.get_token());
+            if (cancelled()) return {};
+        }
+        if (bytes.empty()) try {
             auto file = StorageFile::GetFileFromPathAsync(path.native()).get();
             if (cancelled()) return {};
             auto thumb = file.GetThumbnailAsync(ThumbnailMode::MusicView, covers::maxEdge,

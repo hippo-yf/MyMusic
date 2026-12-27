@@ -109,6 +109,7 @@ struct ListDrag {
     Point origin{};
     Row source{};
     DropTarget target{};
+    std::optional<float> initialDropY;
     float scroll{};
     float scrollSpeed{};
     std::chrono::steady_clock::time_point lastScroll{};
@@ -208,7 +209,12 @@ struct Layout {
     std::array<Rect, static_cast<size_t>(Control::row)> bounds{};
     Rect& operator[](Control c) { return bounds[static_cast<size_t>(c)]; }
     const Rect& operator[](Control c) const { return bounds[static_cast<size_t>(c)]; }
-    bool hasFrozenAlbum() const { return (*this)[Control::locateTrack].width()>0; }
+    // The playing header stays in the album order. Only its screen position
+    // sticks to the top edge once it would otherwise be scrolled out.
+    int playingRow=-1, frozenRow=-1;
+    Rect trackNumber{};
+    float scrollLimit(int count) const;
+    void positionRows(float offset);
     Rect scrollArea() const;
     int rowAt(float y,float offset) const;
     Rect row(int index, float offset) const;
@@ -371,7 +377,7 @@ private:
     void rebuild(bool watch=true);
     void updateRows();
     bool emptyResults() const { return filter_.active()?!filter_.total:rows_.empty(); }
-    const Playlist* frozenAlbum();
+    const Playlist* currentAlbumRow();
     void locateCurrentTrack();
     void openSearch();
     void closeSearch();

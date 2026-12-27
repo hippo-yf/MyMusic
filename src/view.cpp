@@ -77,6 +77,11 @@ std::wstring rateLabel(double value) {
 std::wstring formatInfo(const Track& item, InfoLevel level) {
     const auto& data = item.info;
     std::wstring out = fileType(item);
+    const bool dsd=data.bits==1 && data.sampleRate && (out==L"DSF" || out==L"DFF");
+    if (dsd) out+=L"  ·  DSD"+std::to_wstring(data.sampleRate/44100);
+    if (dsd && (level==InfoLevel::player || level==InfoLevel::encoding))
+        return out+L"  ·  "+decimalLabel(data.sampleRate/1.e6,4)+L" MHz  ·  "+
+            std::to_wstring((data.bitrate+500ull)/1000)+L" kbps";
     if (level!=InfoLevel::encoding) {
         if (data.bytes >= 1024*1024)
             out += L"  ·  "+decimalLabel(data.bytes/1048576.,2)+L" MB";
@@ -307,11 +312,11 @@ void App::drawAlbumRow(int i,const Playlist& album) {
         else g_.icon(Icon::folder,r.left+44,r.cy(),19,albumInk);
     }
     auto playButton=ui_.groupButton(groupPlay,i,scroll_);
-    const bool frozen=i==0 && ui_.hasFrozenAlbum();
-    const auto countBox=frozen?ui_[locateTrack]:box(stacked?r.right-22:playButton.left-20,labelY,39,labelBottom-r.top);
+    const bool current=i==ui_.playingRow;
+    const auto countBox=current?ui_.trackNumber:box(stacked?r.right-22:playButton.left-20,labelY,39,labelBottom-r.top);
     g_.text(album.name,{r.left+(stacked?30:compact?36:62),r.top,countBox.left-3,labelBottom},
             14,active?t.accent:t.ink,600);
-    if (frozen) {
+    if (current) {
         // The ordinal and total always refer to the complete, sorted album.
         const float size=Layout::countSize(album.size());
         g_.text(std::to_wstring(album.current+1),countBox,size,t.secondary,700,Align::right);
@@ -416,8 +421,8 @@ void App::drawList() {
         listButton(clearAll,Icon::trash,tight?19.f:22.f,danger,danger,hover_.control==clearAll?.22f:.11f);
     }
     const auto body=ui_.scrollArea();
-    if (ui_.hasFrozenAlbum()) {
-        if (const auto album=frozenAlbum()) drawAlbumRow(0,*album);
+    if (ui_.frozenRow>=0) {
+        if (const auto album=currentAlbumRow()) drawAlbumRow(ui_.frozenRow,*album);
     }
     if (empty && filter_.active()) {
         g_.icon(Icon::search,list.cx(),body.cy()-31,31,t.secondary);
@@ -626,7 +631,7 @@ void App::drawFocus() {
         g_.fill(box(r.cx(),r.bottom-2*s,30*s,1.5f*s),palette().accent);
         return;
     }
-    const bool scrolling=focus_.index>0 && ui_.hasFrozenAlbum();
+    const bool scrolling=focus_.index>=0 && focus_.index!=ui_.frozenRow;
     if (scrolling) g_.clip(ui_.scrollArea());
     const auto id=focus_.control;
     const bool header=id==Control::about || id==Control::theme || id==Control::appearance ||

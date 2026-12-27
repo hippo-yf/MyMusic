@@ -224,7 +224,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             endPanelDrag();
             return 0;
         }
-        if (!drag_.active() && pressed_==Hit{Control::group,0} && ui_.hasFrozenAlbum() &&
+        if (!drag_.active() && ui_.frozenRow>=0 && pressed_==Hit{Control::group,ui_.frozenRow} &&
             std::abs(point().y-drag_.origin.y)<5 && std::abs(point().x-drag_.origin.x)>=5) {
             cancelPress();
             return 0;

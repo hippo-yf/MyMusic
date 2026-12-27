@@ -498,10 +498,10 @@ public:
                 std::is_sorted(tracks.begin(),tracks.end(),[](const auto& a,const auto& b){
                     return a.info.bytes>b.info.bytes;
                 }),"async metadata completes the clicked album's size sort without interrupting playback");
-        require(app.rowIndex({existing})==0 && lib.groups.front().id==lib.defaultId,
-                "switching albums freezes the new header without reordering the library");
+        require(app.rowIndex({existing})==groupIndex && app.rows_==lib.rows() && lib.groups.front().id==lib.defaultId,
+                "switching playback preserves the displayed and saved album order");
         app.click({Control::group,app.rowIndex({existing})});
-        require(!lib.find(existing)->expanded && app.rows_[3]==Row{lib.defaultId,1},"collapse independent of singles");
+        require(!lib.find(existing)->expanded && app.rows_[2]==Row{lib.defaultId,1},"collapse independent of singles");
         app.click({Control::row,app.rowIndex({lib.defaultId,0})});
         wait([&]{return app.playing() && !app.opening_ && lib.activeId==lib.defaultId;},"play default album song");
         app.step(1);
@@ -586,7 +586,7 @@ public:
         app.seek(2.);
         wait([&]{return app.player_.state().seconds>=1.95;},"seek before locating");
         app.click({Control::group,app.rowIndex({one})});
-        require(!lib.active()->expanded && app.ui_[Control::locateTrack].width()>0,"folded album stays pinned");
+        require(!lib.active()->expanded && app.ui_[Control::locateTrack].width()>0,"folded album keeps its ordinal");
         app.click({Control::locateTrack});
         require(lib.active()->expanded && !app.opening_ && app.playing() && app.player_.state().seconds>=1.95 &&
                 lib.current()->path==shared,"locating a track keeps the live decoder and position");
@@ -594,14 +594,14 @@ public:
         require(lib.move({two},{0,0})==Row{two},"reorder the albums");
         lib.find(two)->expanded=false;
         app.rebuild(false);
-        require(app.rowIndex({one})==0 && app.rowIndex({two})>0 && lib.groups.front().id==two,
-                "the pinned album is independent of the first album for file associations");
+        require(app.rowIndex({two})==0 && app.rowIndex({one})>0 && lib.groups.front().id==two,
+                "the first displayed album agrees with the order used for file associations");
         app.add({root/L"同名"/L".."/L"03.WAV"},0,App::ImportSource::drop);
         wait([&]{return !app.opening_ && app.playing();},"play a dropped file from the first matching album");
         require(!lib.defaultId && lib.activeId==two && lib.active()->expanded && lib.current()->path==shared &&
                 lib.active()->size()==1,"dropping an existing file respects saved order without creating an album");
         app.add({shared,b},0,App::ImportSource::open);
-        require(lib.activeId==two && app.rowIndex({two})==0 && app.rowIndex({one})>0 &&
+        require(lib.activeId==two && app.rowIndex({lib.defaultId})==0 && app.rowIndex({two})<app.rowIndex({one}) &&
                 lib.current()->path==shared && lib.defaultAlbum().size()==1 &&
                 lib.defaultAlbum().items.front().path==b,"honor the new order and import only the unknown file");
         app.add({b,a,shared},0,App::ImportSource::open);
@@ -810,14 +810,86 @@ public:
                 restored.session.playing && restored.session.position>=1.9,"save playback after moves");
         restored.activate(restored.groups[2].id);
         require(restored.rate==.75 && restored.gains==Bands{-6,2,4,-1},"settings follow a reordered album");
+        // The visible headers are below two expanded tracks. Releasing at
+        // the previous header must not accidentally select the end gap.
+        drag({x},at({y}));
+        require(lib.groups[1].id==x && lib.groups[2].id==y && app.rowIndex({x})<app.rowIndex({y}),
+                "dragging one visible album up across expanded rows moves it above its neighbour");
+        drag({loose},at({x}));
+        require(lib.groups[0].id==x && lib.groups[1].id==loose && app.rows_==lib.rows() &&
+                app.ui_.playingRow==app.rowIndex({loose}) && app.ui_.frozenRow<0,
+                "a dragged playing album stays in its new position on release");
+        require(app.saveSession(),"save the moved playing album");
+        Library reordered;
+        reordered.load(app.statePath_);
+        require(reordered.groups.size()==3 && reordered.groups[0].name==L"自选" &&
+                reordered.groups[1].id==reordered.activeId && reordered.activeId==reordered.defaultId &&
+                reordered.current() && reordered.current()->path==song,
+                "reload preserves the displayed album order and the playing song");
+        drag({x},at({loose}));
+        require(lib.groups.front().id==loose && app.ui_.frozenRow==0 && app.rows_==lib.rows(),
+                "moving another album across the playing album updates its sticky position");
+        uninterrupted();
         for (int i=0;i<14;++i) lib.create(std::to_wstring(i));
         app.rebuild(false);
+        drag({y},at({x}));
+        require(lib.groups[1].id==y && lib.groups[2].id==x && app.rows_==lib.rows(),
+                "a long folded list keeps the destination under the pointer");
+        const int next=lib.groups[3].id;
+        app.scrollTo(5*Layout::rowHeight);
+        require(app.ui_.frozenRow==0 && app.rowIndex({next})==6,"scroll past the playing album");
+        drag({loose},at({next}));
+        require(lib.groups[2].id==next && lib.groups[3].id==loose && app.ui_.frozenRow<0 &&
+                app.ui_.row(app.rowIndex({next}),app.scroll_).top==app.ui_.list.top,
+                "dropping a sticky album reveals its new neighbour and natural position");
+        app.scrollTo(6*Layout::rowHeight);
+        require(app.ui_.frozenRow==app.rowIndex({loose}) && app.ui_.frozenRow>0,"pin the moved album");
+        header=at({loose});
+        mouse(WM_LBUTTONDOWN,header);
+        header.x+=8;
+        mouse(WM_MOUSEMOVE,header);
+        mouse(WM_LBUTTONUP,header);
+        require(lib.groups[3].id==loose && lib.active()->expanded && app.scroll_==6*Layout::rowHeight,
+                "a horizontal slip on a later pinned header leaves it in place");
+        drag({loose},{app.ui_.list.cx(),app.ui_.headerY});
+        require(lib.groups.front().id==loose && app.scroll_==0 && app.rows_==lib.rows(),
+                "the top drop area moves a later pinned album to the start");
+        uninterrupted();
         mouse(WM_LBUTTONDOWN,at({loose,0}));
         mouse(WM_MOUSEMOVE,{app.ui_.list.cx(),app.ui_.list.bottom-3});
         app.handle(WM_TIMER,App::dragTimer,0);
         require(app.scroll_>0,"drag at edge scrolls automatically");
         app.key(VK_ESCAPE,false);
         require(app.scroll_==0 && !app.drag_.active() && lib.defaultAlbum().size()==2,"escape restores scroll");
+        // Start below expanded songs, scroll the folded albums to both ends
+        // and release on the first insertion line without using the top bar.
+        header=at({y});
+        mouse(WM_LBUTTONDOWN,header);
+        mouse(WM_MOUSEMOVE,{header.x,header.y-8});
+        const auto list=app.ui_.list;
+        require(app.drag_.active() && app.ui_.row(0,app.scroll_).top==list.top &&
+                app.maxScroll()>0,"long folded list starts flush with the top");
+        auto scrollEdge=[&](Point p) {
+            mouse(WM_MOUSEMOVE,p);
+            for (int i=0;i<24 && app.drag_.scrollSpeed;++i) {
+                app.drag_.lastScroll-=std::chrono::milliseconds(60);
+                app.handle(WM_TIMER,App::dragTimer,0);
+            }
+            require(!app.drag_.scrollSpeed,"album edge scrolling stops at the content boundary");
+        };
+        scrollEdge({list.cx(),list.bottom-2});
+        const int last=static_cast<int>(app.rows_.size())-1;
+        require(app.scroll_==app.maxScroll() && std::abs(app.ui_.row(last,app.scroll_).bottom+2-list.bottom)<.1f,
+                "last album reaches the bottom without extra scroll space");
+        const Point top{list.cx(),list.top+2};
+        scrollEdge(top);
+        require(app.scroll_==0 && app.ui_.row(0,app.scroll_).top==list.top &&
+                app.drag_.target.slot.index==0 && app.drag_.target.line<=list.top,
+                "scrolling back to the top keeps the first insertion line on the first album");
+        mouse(WM_LBUTTONUP,top);
+        require(lib.groups.front().id==y && app.rows_==lib.rows() && app.scroll_==0,
+                "releasing at the top moves the album to the first position");
+        uninterrupted();
         app.stop();
         std::cout<<"drag, fold, sort and transfer during continuous playback OK"<<std::endl;
     }

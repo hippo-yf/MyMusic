@@ -1,5 +1,6 @@
 #include "app.h"
 #include "pcm_reader.h"
+#include "dsd_reader.h"
 #include <shellapi.h>
 #include <mferror.h>
 #include <shlobj.h>
@@ -319,7 +320,7 @@ void App::openCurrent(bool autoplay, double position,int skipsLeft) {
     stop(true);
     skipsLeft_=skipsLeft;
     auto group = lib_.active();
-    if (!frozenAlbum()) {
+    if (!currentAlbumRow()) {
         if (drag_.active()) endDrag(false);
         const bool trackFocus=focus_.control==Control::row;
         updateRows();
@@ -377,10 +378,16 @@ void App::failure(HRESULT hr) {
     stop();
     if (const auto list=lib_.active(); list && list->resumeSeconds) playback_.seconds=*list->resumeSeconds;
     error_ = true;
+    const auto track=lib_.current();
     if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
         toast(L"找不到音频文件，请检查路径");
     else if (hr == E_ACCESSDENIED) toast(L"没有权限读取此文件");
-    else if (const auto track=lib_.current(); track &&
+    else if (track && fileError && dsd::isFile(track->path)) {
+        if (hr==MF_E_TOPO_CODEC_NOT_FOUND) toast(L"暂不支持 DST 压缩的 DFF 文件");
+        else if (hr==MF_E_UNSUPPORTED_FORMAT) toast(L"仅支持双声道 DSD64、DSD128、DSD256");
+        else toast(L"无法读取 DSD 音频，请检查文件是否完整");
+    }
+    else if (track &&
              (hr==MF_E_UNSUPPORTED_BYTESTREAM_TYPE || hr==MF_E_TOPO_CODEC_NOT_FOUND || hr==MF_E_UNSUPPORTED_FORMAT) &&
              isOggAudio(track->path))
         toast(L"请检查文件或安装 Web 媒体扩展");

@@ -236,12 +236,13 @@ public:
         header.x+=6;
         mouse(WM_MOUSEMOVE,header);
         mouse(WM_LBUTTONUP,header);
-        require(lib.groups.front().id==a && lib.active()->expanded,"sideways slip on pinned header");
+        require(lib.groups.front().id==a && lib.active()->expanded,"sideways slip on the playing header");
         select(a);
         const auto song=position({b,1});
         click(song);
         click(song,true);
-        require(lib.activeId==b && lib.active()->current==1 && app.playing(),"double-click across a pin change");
+        require(lib.activeId==b && lib.active()->current==1 && app.playing() && app.rows_==lib.rows(),
+                "double-click changes playback once without reordering albums");
         auto seek=center(ui[C::seek]);
         seek.x+=ui[C::seek].width()/4;
         mouse(WM_LBUTTONDOWN,seek);

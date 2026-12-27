@@ -310,7 +310,7 @@ void App::click(Hit button) {
             lib_.targetId=entry.group;
             bool keyboard=focus_.control==Control::group;
             if (filter_.active() && !filter_.counts.contains(g->id)) {
-                // The frozen album has no search hits. Open its full list.
+                // The playing album has no search hits. Open its full list.
                 g->expanded=true;
                 closeSearch();
             } else if (filter_.active()) {
@@ -320,7 +320,10 @@ void App::click(Hit button) {
                 g->expanded=!g->expanded;
                 rebuild(false);
             }
-            if (entry.group==lib_.activeId && filter_.expanded(*g)) scrollTo(0);
+            // The expanded header can be pinned or below the restored search
+            // viewport. Reveal its first visible song in either case.
+            if (entry.group==lib_.activeId && ui_.playingRow>=0 && filter_.expanded(*g))
+                reveal(ui_.playingRow+1);
             if (keyboard) focus_={Control::group,rowIndex({entry.group})};
         }
         break;

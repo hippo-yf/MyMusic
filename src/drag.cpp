@@ -39,28 +39,38 @@ bool App::moveDrag(Point p) {
         const float dx=p.x-drag_.origin.x,dy=p.y-drag_.origin.y;
         // A sideways slip on a pinned album must not select the first saved slot.
         if (dx*dx+dy*dy<25) return false;
-        if (pressed_==Hit{Control::group,0} && ui_.hasFrozenAlbum() && std::abs(dy)<5) return false;
+        if (ui_.frozenRow>=0 && pressed_==Hit{Control::group,ui_.frozenRow} && std::abs(dy)<5) return false;
         drag_.source=rows_[pressed_.index];
         drag_.scroll=scroll_;
         if (drag_.source.track<0) {
-            // Temporarily fold collections so a long book can be moved as one row.
-            const float top=ui_.row(pressed_.index,scroll_).top;
+            // Anchor to the header reached by the first movement, if any.
+            const int over=ui_.list.contains(p)?ui_.rowAt(p.y,scroll_):-1;
+            const int anchor=over>=0 && over<int(rows_.size()) && rows_[over].track<0?over:pressed_.index;
+            const float top=ui_.row(anchor,scroll_).top;
+            const Row header=rows_[anchor];
             rows_=lib_.rows(true,&filter_);
-            int index=rowIndex(drag_.source);
-            if (index<0) {
-                // A frozen album can have no matching search results.
-                rows_.insert(rows_.begin(),drag_.source);
-                index=0;
-            }
-            scroll_=ui_.list.top+index*Layout::rowHeight-top;
-            pressed_.index=index;
+            ui_.playingRow=-1;
+            pressed_.index=rowIndex(drag_.source);
+            const float desired=ui_.list.top+rowIndex(header)*Layout::rowHeight-top;
+            scroll_=std::clamp(desired,0.f,maxScroll());
             layout();
+            // At either end the header may shift when the tracks disappear.
+            // Keep the initial drop on that header if released without moving.
+            if (over==anchor && desired!=scroll_) {
+                drag_.target=dropTarget({p.x,p.y+desired-scroll_});
+                drag_.initialDropY=p.y+scroll_;
+            }
         } else positionSearch();
         KillTimer(window_,tipTimer);
         showTip_=false;
     }
     hover_={};
-    drag_.target=dropTarget(p);
+    // Mouse-up repeats the last pointer position. A vertical move or scroll
+    // switches hit testing to the compacted rows shown on screen.
+    if (!ui_.list.contains(p) || drag_.initialDropY!=p.y+scroll_) {
+        drag_.initialDropY.reset();
+        drag_.target=dropTarget(p);
+    }
     // Only request ticks inside an edge zone, at the original speed of up to
     // 32 DIPs per 35 ms. Pauses in the message loop must not cause a large jump.
     const auto list=ui_.scrollArea();
@@ -86,6 +96,7 @@ void App::scrollDrag() {
     const std::chrono::duration<float> elapsed=now-drag_.lastScroll;
     drag_.lastScroll=now;
     scroll_=std::clamp(scroll_+drag_.scrollSpeed*std::min(.05f,elapsed.count()),0.f,maxScroll());
+    ui_.positionRows(scroll_);
     moveDrag(cursor_);
 }
 
@@ -104,10 +115,15 @@ void App::endDrag(bool commit) {
     const bool movingCurrent=lib_.activeId==src.group && lib_.active() && lib_.active()->current==src.track;
     const auto result=commit && slot.valid()?lib_.move(src,slot):Row{};
     if (result.group) {
+        if (src.track<0) scroll_=drag.scroll;
         rebuild(changingList);
         auto dest=lib_.find(result.group);
         const int index=rowIndex(filter_.expanded(*dest)?result:Row{dest->id});
-        reveal(index);
+        // Show the moved header in context even if the old scroll position
+        // would immediately pin it again and hide its new neighbour.
+        if (src.track<0 && index>=0 && index==ui_.frozenRow)
+            scrollTo((index-1)*Layout::rowHeight);
+        else reveal(index);
         if (changingList) {
             if (movingCurrent) {
                 // Library::move changed the active playlist without opening a
@@ -147,7 +163,7 @@ void App::drawDrag() {
     g_.fill(source,t.paper,10,.58f);
     g_.outline(source.inset(1),t.rail,9);
     g_.unclip();
-    g_.clip(dest.header==0?list:body);
+    g_.clip(dest.header>=0 && dest.header==ui_.frozenRow?list:body);
     if (dest.header>=0) {
         auto r=ui_.row(dest.header,scroll_).inset(1);
         g_.fill(r,t.accent,9,.09f);

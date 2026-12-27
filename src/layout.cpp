@@ -9,20 +9,40 @@ float Layout::clampSplit(float width,float x) {
     return x>=maximum-.5f?maximum:std::clamp(std::round(x),minimum,maximum);
 }
 
+void Layout::positionRows(float offset) {
+    frozenRow=-1;
+    auto& link=(*this)[Control::locateTrack];
+    link={};
+    if (playingRow<0 || !hasList() || trackNumber.width()<=0) return;
+    if (offset>=playingRow*rowHeight) frozenRow=playingRow;
+    const auto r=row(playingRow,offset);
+    const float y=stackedRows()?r.top+rowHeight/4:r.cy();
+    trackNumber.top=y-11;
+    trackNumber.bottom=y+11;
+    if (trackNumber.top<list.bottom) {
+        link=trackNumber;
+        link.bottom=std::min(link.bottom,list.bottom);
+    }
+}
+
 Rect Layout::scrollArea() const {
     auto area=list;
-    if (hasFrozenAlbum()) area.top+=rowHeight;
+    if (frozenRow>=0) area.top+=rowHeight;
     return area;
 }
 
+float Layout::scrollLimit(int count) const {
+    return std::max(0.f,count*rowHeight-list.height());
+}
+
 int Layout::rowAt(float y,float offset) const {
-    if (hasFrozenAlbum() && y<list.top+rowHeight) return 0;
-    return static_cast<int>((y-list.top+offset)/rowHeight);
+    if (frozenRow>=0 && y<list.top+rowHeight) return frozenRow;
+    return std::max(0,static_cast<int>((y-list.top+offset)/rowHeight));
 }
 
 Rect Layout::row(int index, float offset) const {
-    if (!index && hasFrozenAlbum()) offset=0;
-    const float y = list.top + index * rowHeight - offset;
+    if (index>=0 && index==frozenRow) offset=std::min(offset,index*rowHeight);
+    const float y=list.top+index*rowHeight-offset;
     return {list.left, y, list.right, y + rowHeight - 2};
 }
 
@@ -62,6 +82,8 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     width = w;
     height = h;
     bounds = {};
+    frozenRow=-1;
+    trackNumber={};
     list = {};
     panel = {};
     coverScale=playerScale=1;
@@ -321,17 +343,16 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         }
         if (playingAlbum) {
             // The numerator is a text link within the normal album count.
-            const auto r=this->row(0,0);
             const auto playButton=groupButton(groupPlay,0,0);
-            const float right=stackedRows()?r.right-10:playButton.left-6;
-            const float y=stackedRows()?r.top+rowHeight/4:r.cy();
+            const float right=stackedRows()?list.right-10:playButton.left-6;
             const float font=countSize(playingAlbum->size());
             const float digit=font*.6f;
             const float suffix=font*.45f+digit*std::to_wstring(playingAlbum->size()).size();
             const float number=2+digit*std::to_wstring(playingAlbum->current+1).size();
-            b[locateTrack]={right-suffix-number,y-11,right-suffix,y+11};
+            trackNumber={right-suffix-number,0,right-suffix,0};
         }
-        if (count*rowHeight>list.height()) b[scrollbar]={w-(tightList?12:15),scrollArea().top,w-3,list.bottom};
+        // Keep the thumb's mapping continuous when a header sticks or releases.
+        if (scrollLimit(count)>0) b[scrollbar]={w-(tightList?12:15),list.top,w-3,list.bottom};
     }
     if (open==Panel::none || open>=Panel::commands) return;
     if (open==Panel::spectrum) {
@@ -492,7 +513,9 @@ void App::layout() {
     const int previousSize=ui_.eqPageSize;
     ui_.arrange(r.right/scale_, r.bottom/scale_, static_cast<int>(rows_.size()), mini_, panel_,lib_.session,
                 lib_.gains.size(),static_cast<int>(lib_.userPresets.size()),lyricRows(),searchEdit_!=nullptr,
-                frozenAlbum(),eqCurveMode_,floating_.window!=nullptr);
+                currentAlbumRow(),eqCurveMode_,floating_.window!=nullptr);
+    if (ui_.hasList()) scroll_=std::clamp(scroll_,0.f,maxScroll());
+    ui_.positionRows(scroll_);
     if (editingFrequency() && !floating_.window) positionEditor();
     if (panel_==Panel::eq && previousSize!=ui_.eqPageSize) {
         const int first=lib_.currentPreset()?lib_.selectedPreset:eqPage_*previousSize;
@@ -500,7 +523,6 @@ void App::layout() {
     }
     if (panel_>=Panel::commands) positionPopup();
     if (floating_.window && !floating_.dragSource) placePanel();
-    if (ui_.hasList()) scroll_ = std::clamp(scroll_, 0.f, maxScroll());
     positionSearch();
     if (!lib_.session.showSpectrum && playback_.playing) syncPlaybackTimers(IsIconic(window_)!=FALSE);
 }
@@ -514,10 +536,9 @@ void App::rebuild(bool watch) {
     refresh();
 }
 
-const Playlist* App::frozenAlbum() {
-    // While reordering albums show the actual saved order, including the
-    // playing album's real insertion slot.
-    if ((drag_.active() && drag_.source.track<0) || rows_.empty() || rows_.front()!=Row{lib_.activeId})
+const Playlist* App::currentAlbumRow() {
+    const int index=ui_.playingRow;
+    if (index<0 || index>=static_cast<int>(rows_.size()) || rows_[index]!=Row{lib_.activeId})
         return nullptr;
     const auto album=lib_.active();
     return album && album->valid(album->current)?album:nullptr;
@@ -526,17 +547,7 @@ const Playlist* App::frozenAlbum() {
 void App::updateRows() {
     searchDirty_=false;
     rows_=lib_.rows(false,&filter_);
-    if (lib_.current()) {
-        // Move the album and its visible children together in the view only.
-        // Filtering can omit all children, but the header is still reachable.
-        const Row header{lib_.activeId};
-        auto first=std::find(rows_.begin(),rows_.end(),header);
-        if (first==rows_.end()) rows_.insert(rows_.begin(),header);
-        else if (first!=rows_.begin()) {
-            auto end=std::find_if(first,rows_.end(),[&](Row r){return r.group!=header.group;});
-            std::rotate(rows_.begin(),first,end);
-        }
-    }
+    ui_.playingRow=lib_.current()?rowIndex({lib_.activeId}):-1;
     if (!filter_.active() && lib_.defaultId && lib_.targetId==lib_.defaultId && rowIndex({lib_.defaultId})<0)
         lib_.targetId=rows_.empty()?0:rows_.front().group;
     // A background directory refresh should not interrupt a slider drag.
@@ -552,7 +563,7 @@ int App::rowIndex(Row row) const {
 }
 
 float App::maxScroll() const {
-    return std::max(0.f, static_cast<float>(rows_.size())*ui_.rowHeight - ui_.list.height());
+    return ui_.scrollLimit(static_cast<int>(rows_.size()));
 }
 
 Rect App::scrollThumb() const {
@@ -567,6 +578,7 @@ void App::scrollTo(float offset) {
     offset=std::clamp(offset,0.f,maxScroll());
     if (scroll_==offset) return;
     scroll_=offset;
+    ui_.positionRows(scroll_);
     if (!lib_.session.showSpectrum && playback_.playing) syncPlaybackTimers(IsIconic(window_)!=FALSE);
     hover_ = cursorHit();
     refreshList();
@@ -574,11 +586,13 @@ void App::scrollTo(float offset) {
 
 void App::reveal(int index) {
     if (!ui_.hasList() || index < 0 || index >= static_cast<int>(rows_.size())) return;
-    if (!index && ui_.hasFrozenAlbum()) return;
-    const auto area=ui_.scrollArea();
-    float y = ui_.row(index,0).top-area.top;
-    if (y < scroll_) scrollTo(y);
-    else if (y+ui_.rowHeight > scroll_+area.height()) scrollTo(y+ui_.rowHeight-area.height());
+    if (index==ui_.frozenRow) return;
+    // Reserve space only below the playing header. Rows above it must be
+    // reachable all the way back to the start of the playlist.
+    const float y=index*Layout::rowHeight;
+    const float top=y-(ui_.playingRow>=0 && index>ui_.playingRow?Layout::rowHeight:0.f);
+    if (top<scroll_) scrollTo(top);
+    else if (y+Layout::rowHeight>scroll_+ui_.list.height()) scrollTo(y+Layout::rowHeight-ui_.list.height());
 }
 
 void App::locateCurrentTrack() {
@@ -590,5 +604,8 @@ void App::locateCurrentTrack() {
     if (filter_.active()) closeSearch();
     else if (expand) updateRows();
     const int index=rowIndex({album->id,album->current});
-    if (index>=0) scrollTo(ui_.row(index,0).cy()-ui_.scrollArea().cy());
+    if (index>=0) {
+        const float center=ui_.row(index,0).cy()-ui_.list.cy();
+        scrollTo(center-(ui_.playingRow>=0 && center>=ui_.playingRow*Layout::rowHeight?Layout::rowHeight/2:0));
+    }
 }

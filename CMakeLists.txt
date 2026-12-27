@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.4.0 LANGUAGES CXX RC)
+project(MyMusic VERSION 1.4.1 LANGUAGES CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -14,6 +14,7 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc;/MP
 
 add_library(music_core STATIC src/player.cpp src/sound.cpp src/spectrum.cpp src/library.cpp src/playlist_binary.cpp src/cover_cache.cpp src/cover_image.cpp src/filename_order.cpp src/playlist_move.cpp src/levels.cpp src/pcm_reader.cpp src/seek_index.cpp src/names.cpp)
 target_sources(music_core PRIVATE src/time_stretch.cpp src/lyrics.cpp src/lyrics_tags.cpp src/iir.cpp src/fir.cpp)
+target_sources(music_core PRIVATE src/dsd_reader.cpp src/dsd_decoder.cpp src/id3.cpp)
 target_include_directories(music_core PUBLIC src)
 target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
 
@@ -34,7 +35,7 @@ set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT MyMusic)
 foreach(target IN ITEMS MyMusic music_core music_ui)
     target_compile_options(${target} PRIVATE "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O1;/Gy;/Gw;/GR->")
 endforeach()
-set_source_files_properties(src/time_stretch.cpp src/fir.cpp src/iir.cpp src/spectrum.cpp src/playlist_binary.cpp src/levels.cpp src/playlist_move.cpp src/filename_order.cpp
+set_source_files_properties(src/dsd_decoder.cpp src/dsd_reader.cpp src/time_stretch.cpp src/fir.cpp src/iir.cpp src/spectrum.cpp src/playlist_binary.cpp src/levels.cpp src/playlist_move.cpp src/filename_order.cpp
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O2>")
 target_link_options(MyMusic PRIVATE "$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>")
 
@@ -73,9 +74,12 @@ if(BUILD_TESTING)
     target_link_libraries(playlist_probe PRIVATE music_core)
     add_executable(resource_probe EXCLUDE_FROM_ALL tools/resource_probe.cpp)
     target_link_libraries(resource_probe PRIVATE music_ui psapi)
-    # Manual compatibility probe. Results depend on installed Windows codecs.
+    # Manual playback probe for Windows codecs and built-in DSD.
     add_executable(format_tests EXCLUDE_FROM_ALL tests/format_tests.cpp)
-    target_link_libraries(format_tests PRIVATE music_core)
+    target_link_libraries(format_tests PRIVATE music_ui)
+    add_executable(dsd_tests tests/dsd_tests.cpp)
+    target_link_libraries(dsd_tests PRIVATE music_core)
+    add_test(NAME dsd COMMAND dsd_tests)
     add_executable(seek_tests EXCLUDE_FROM_ALL tests/seek_tests.cpp)
     target_link_libraries(seek_tests PRIVATE music_core)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/测试音频/01-AAC-LC.aac" AND

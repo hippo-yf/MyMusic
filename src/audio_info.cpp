@@ -1,4 +1,5 @@
 #include "app.h"
+#include "dsd_reader.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -106,6 +107,8 @@ void App::prepareInfo() {
         }
         if (narrow) {line(duration,t.ink);line(details,t.ink);}
         else line(details.empty()?duration:duration+L"     "+details,t.ink);
+        if (data.bits==1 && dsd::isFile(item.path))
+            line(L"解码格式  PCM Float32  ·  "+kiloLabel(dsd::pcmRate)+L" kHz",t.ink);
         auto bytes=L"文件大小  "+std::to_wstring(data.bytes)+L" 字节";
         std::wstring level;
         if (item.level.audible())

@@ -1,4 +1,5 @@
 #include "pcm_reader.h"
+#include "dsd_decoder.h"
 #include "seek_index.h"
 #include <windows.h>
 #include <mfapi.h>
@@ -119,7 +120,15 @@ struct PcmReader::Decoder {
     }
 };
 
-PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop):decoder_(std::make_unique<Decoder>()) {
+PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop) {
+    if (dsd::isFile(path)) {
+        dsd_=std::make_unique<dsd::Decoder>(path,stop);
+        duration_=dsd_->duration();
+        rate_=dsd::pcmRate;
+        channels_=2;
+        return;
+    }
+    decoder_=std::make_unique<Decoder>();
     auto& d=*decoder_;
     auto& reader=d.reader;
     const auto hr=MFCreateSourceReaderFromURL(path.c_str(),nullptr,&reader);
@@ -160,6 +169,7 @@ PcmReader::~PcmReader()=default;
 
 void PcmReader::seek(double seconds) {
     if (!std::isfinite(seconds)) winrt::throw_hresult(E_INVALIDARG);
+    if (dsd_) return dsd_->seek(seconds);
     auto& d=*decoder_;
     d.sample.Reset();
     d.buffer.Reset();
@@ -223,14 +233,16 @@ void PcmReader::seek(double seconds) {
 }
 
 bool PcmReader::atEnd() const {
+    if (dsd_) return dsd_->atEnd();
     auto& d=*decoder_;
     return d.end && !d.buffer && d.index==d.buffers;
 }
 
 size_t PcmReader::read(std::span<float> out,std::stop_token stop) {
+    const auto capacity=std::min(out.size(),blockBytes/sizeof(float));
+    if (dsd_) return dsd_->read(out.first(capacity),stop);
     auto& d=*decoder_;
     const unsigned width=d.floating?4:2;
-    const auto capacity=std::min(out.size(),blockBytes/sizeof(float));
     const auto limit=std::min<uint64_t>(capacity-capacity%channels_,d.remaining);
     size_t written=0;
     while (written<limit && !stop.stop_requested()) {

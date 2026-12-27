@@ -1,6 +1,7 @@
-// Manual test for the twelve 48 kHz stereo clips from create_format_samples.py.
+// Manual test for create_format_samples.py or dsd_tests --fixtures.
 // Use the same core as MyMusic. No bundled codec, user playlist or visible UI.
-#include "library.h"
+#include "app.h"
+#include "dsd_reader.h"
 #include "pcm_reader.h"
 #include "player.h"
 #include <winrt/base.h>
@@ -30,7 +31,7 @@ void decode(const fs::path& file,Result& r) {
         PcmReader reader(file);
         r.rate=reader.rate();
         r.channels=reader.channels();
-        if (r.channels!=2 || r.rate!=48000) return;
+        if (r.channels!=2 || r.rate!=(dsd::isFile(file)?dsd::pcmRate:48000)) return;
         std::array<float,PcmReader::blockBytes/sizeof(float)> block;
         uint64_t frames=0;
         double power[2][2]{};
@@ -111,6 +112,19 @@ void play(Player& player,HWND window,const fs::path& file,Result& r) {
         winrt::check_hresult(player.play(true));
         wait([](auto s){return s.playing && s.seconds>.25;});
         r.play=true;
+        if (dsd::isFile(file)) {
+            r.stage="spectrum";
+            wait([&](auto){
+                const auto bars=player.spectrumAtPlayback(16);
+                return *std::max_element(bars.begin(),bars.end())>0;
+            });
+            r.stage="equalizer";
+            Bands eq{2,-3,1,0};
+            for (auto mode:{EqMode::cascade,EqMode::fittedIir,EqMode::minimumPhaseFir}) {
+                eq.mode=mode;
+                winrt::check_hresult(player.setBands(eq));
+            }
+        }
         r.stage="pause";
         winrt::check_hresult(player.play(false));
         const auto then=GetTickCount64();
@@ -123,12 +137,13 @@ void play(Player& player,HWND window,const fs::path& file,Result& r) {
         wait([&](auto s){return s.playing && s.seconds>paused+.2;});
         r.resume=true;
         r.stage="speed";
-        winrt::check_hresult(player.setRate(3.));
+        const bool preserve=dsd::isFile(file);
+        winrt::check_hresult(player.setRate(3.,preserve));
         const auto start=player.state().seconds;
         const auto at=GetTickCount64();
         wait([&](auto){return GetTickCount64()-at>=500;});
         state=player.state();
-        r.speed=std::abs(state.rate-3.)<.001 &&
+        r.speed=state.keepPitch==preserve && std::abs(state.rate-3.)<.001 &&
                 std::abs(state.seconds-start-.003*(GetTickCount64()-at))<.35;
         r.stage="end";
         wait([&](auto){return r.ended;},9000);
@@ -155,31 +170,51 @@ void play(Player& player,HWND window,const fs::path& file,Result& r) {
 
 int wmain(int argc,wchar_t** argv) {
     const bool oggOnly=argc==3 && std::wstring_view(argv[2])==L"--ogg";
-    if (argc!=2 && !oggOnly) {
-        std::cerr<<"Usage: format_tests <directory of the twelve generated clips> [--ogg]\n";
+    const bool dsdOnly=argc==3 && std::wstring_view(argv[2])==L"--dsd";
+    if (argc!=2 && !oggOnly && !dsdOnly) {
+        std::cerr<<"Usage: format_tests <clip directory> [--ogg|--dsd]\n";
         return 2;
     }
     winrt::init_apartment();
     auto hwnd=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
     if (!hwnd) return 2;
-    const int expectedFiles=oggOnly?3:12;
+    const int expectedFiles=oggOnly?3:dsdOnly?6:12;
     int passed=0;
     {
         Playlist tracks;
         auto paths=collectAudio({fs::absolute(argv[1])},false);
         if (oggOnly) std::erase_if(paths,[](const auto& path){return !isOggAudio(path);});
+        if (dsdOnly) std::erase_if(paths,[](const auto& path){return !dsd::isFile(path);});
         tracks.append(paths);
         std::cout<<"Imported "<<tracks.size()<<" files. Device gain = 0.\n";
         Player player(hwnd);
+        Imports importer(hwnd);
         for (const auto& track:tracks.items) {
             const auto& path=track.path;
+            if (dsdOnly) {
+                std::optional<Details> source;
+                importer.details(path,{},[&](Details result){source=std::move(result);});
+                const auto limit=GetTickCount64()+5000;
+                while (!source && GetTickCount64()<limit) {
+                    importer.deliver();
+                    if (!source) Sleep(5);
+                }
+                if (!source || source->info.bits!=1 || source->info.channels!=2 || source->seconds!=8. ||
+                    source->info.bitrate!=2*source->info.sampleRate) return 1;
+                Track item;
+                item.path=path;
+                item.info=source->info;
+                const auto label=formatInfo(item);
+                if (label.find(path.stem().native())==std::wstring::npos || label.find(L"MHz")==std::wstring::npos)
+                    return 1;
+            }
             Result result;
             decode(path,result);
             auto level=measureFile(path);
             result.rms=level.rms;
             result.peak=level.peak;
             play(player,hwnd,path,result);
-            const bool pass=result.pass() && (!isOggAudio(path) ||
+            const bool pass=result.pass() && (!(dsdOnly || isOggAudio(path)) ||
                 (result.decoded==8. && std::abs(result.duration-8.)<.5/result.rate && result.seekOrigin==4.));
             if (pass) ++passed;
             std::cout<<std::fixed<<std::setprecision(5)

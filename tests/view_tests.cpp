@@ -28,7 +28,8 @@ class ViewTest {
         app.panel_=panel;
         app.ui_.arrange(static_cast<float>(w),static_cast<float>(h),static_cast<int>(app.rows_.size()),
                         app.mini_,panel,app.lib_.session,app.lib_.gains.size(),static_cast<int>(app.lib_.userPresets.size()),
-                        app.lyricRows(),app.searchEdit_!=nullptr,app.frozenAlbum(),app.eqCurveMode_);
+                        app.lyricRows(),app.searchEdit_!=nullptr,app.currentAlbumRow(),app.eqCurveMode_);
+        app.ui_.positionRows(app.scroll_);
         if (panel>=Panel::commands) app.positionPopup();
         if (app.editingFrequency()) app.positionEditor();
         auto& g=app.g_;
@@ -1058,7 +1059,7 @@ class ViewTest {
         clickAt(ui.list.cx(),ui.list.bottom-8);
         require(app.searchEdit_ && app.filter_.query==L"夜","blank space preserves a nonempty search");
         require(app.filter_.total==3 && app.filter_.counts.at(album.id)==2 &&
-                app.rows_==std::vector<Row>{{album.id},{album.id,1},{album.id,2},{lib.defaultId},{lib.defaultId,1}} &&
+                app.rows_==std::vector<Row>{{lib.defaultId},{lib.defaultId,1},{album.id},{album.id,1},{album.id,2}} &&
                 !album.expanded && app.scroll_==0,"live search: ignore directory, expand matches, retain original offsets");
         render(L"search.png",856,584,Panel::none,Session::defaultTheme);
         require(ui[searchBox].right<ui[search].left && ui[searchBox].cy()==ui.headerY,"inline search in wide pane");
@@ -1072,9 +1073,10 @@ class ViewTest {
         type(L"盛夏");
         require(app.filter_.total==1 && app.rows_.back()==Row{album.id,2},"match embedded album name");
         type(L"STAR");
-        require(app.filter_.total==1 && app.rows_.back()==Row{lib.defaultId,2},"case-insensitive filename");
+        require(app.filter_.total==1 && app.rows_==std::vector<Row>{{lib.defaultId},{lib.defaultId,2},{album.id}},
+                "case-insensitive filename and unmatched current header in saved order");
         type(L"星空");
-        require(app.filter_.total==1 && app.rows_.back()==Row{lib.defaultId,2},"match title tag");
+        require(app.filter_.total==1 && app.rows_[1]==Row{lib.defaultId,2},"match title tag");
         app.drag_.source={album.id,1};
         auto filtered=app.dropTarget({ui.list.cx(),ui.row(app.rowIndex({lib.defaultId,2}),0).top+6}).slot;
         require(filtered.group==lib.defaultId && filtered.index==2,"drag accounts for hidden songs in the default album");
@@ -1086,7 +1088,7 @@ class ViewTest {
         lib.defaultAlbum().items[1].artist=L"未收录";
         app.searchDirty_=true;
         app.finishMetadataSorts();
-        require(app.filter_.total==1 && app.rows_.back()==Row{lib.defaultId,1},"metadata refreshes results");
+        require(app.filter_.total==1 && app.rows_[1]==Row{lib.defaultId,1},"metadata refreshes results");
         app.click({searchClear});
         require(!app.filter_.active() && app.rows_==original && app.searchEdit_ && app.scroll_==108,
                 "clear restores scroll, original order and folded albums");
@@ -1132,21 +1134,42 @@ class ViewTest {
         const auto beforeBook=app.playback_;
         app.playback_={52,183,1.,true,true};
         app.rebuild(false);
+        app.scrollTo(0);
+        const int header=app.rowIndex({book.id});
+        const float boundary=header*Layout::rowHeight;
+        require(header>0 && app.rows_==lib.rows() && ui.frozenRow<0 && !ui[locateTrack].width(),
+                "a later album stays below earlier albums and has no off-screen link");
+        app.scrollTo(boundary-Layout::rowHeight);
+        const auto ordinary=ui.row(header,app.scroll_);
+        const auto link=ui[locateTrack];
+        require(ui.frozenRow<0 && ordinary.top==ui.list.top+Layout::rowHeight &&
+                ui.scrollArea().top==ui.list.top && ordinary.contains({link.cx(),link.cy()}) &&
+                app.hit({link.cx(),link.cy()})==Hit{locateTrack},"the ordinal follows the natural album row");
+        const auto trackTop=ui[scrollbar].top;
+        app.scrollTo(boundary);
+        require(ui.frozenRow==header && ui.row(header,app.scroll_).top==ui.list.top &&
+                ui[scrollbar].top==trackTop,"the real header sticks at the upper edge without moving the scrollbar");
+        app.scrollTo(boundary+17);
+        require(ui.rowAt(ui.list.top+4,app.scroll_)==header &&
+                ui.rowAt(ui.scrollArea().top+1,app.scroll_)==header+1,"partial first track hit below the frozen row");
+        app.scrollTo(boundary-12);
+        require(ui.frozenRow<0 && ui.row(header,app.scroll_).top==ui.list.top+12 &&
+                ui.rowAt(ui.list.top+3,app.scroll_)==header-1,"scrolling back releases the header");
         app.scrollTo(60*Layout::rowHeight);
         render(L"playing-album-scrolled.png");
         const auto number=ui[locateTrack];
-        const auto first=ui.row(0,app.scroll_);
+        const auto first=ui.row(header,app.scroll_);
         const int index=app.rowIndex({book.id,11});
-        require(app.rows_[0]==Row{book.id} && index==12 && std::count(app.rows_.begin(),app.rows_.end(),Row{book.id})==1 &&
-                lib.groups.back().id==book.id && first.top==ui.list.top && ui[scrollbar].top==ui.scrollArea().top &&
+        require(app.rows_[header]==Row{book.id} && index==header+12 && std::count(app.rows_.begin(),app.rows_.end(),Row{book.id})==1 &&
+                lib.groups.back().id==book.id && first.top==ui.list.top && ui[scrollbar].top==ui.list.top &&
                 ui.row(index,app.scroll_).bottom<ui.list.top,"only the actual album row is frozen above its tracks");
         require(number.width()>0 && first.contains({number.cx(),number.cy()}) &&
                 app.hit({number.cx(),number.cy()})==Hit{locateTrack} &&
-                app.hit({number.right+6,number.cy()})==Hit{group,0} &&
-                app.hit({first.left+65,first.cy()})==Hit{group,0},"only the numerator links to the song");
+                app.hit({number.right+6,number.cy()})==Hit{group,header} &&
+                app.hit({first.left+65,first.cy()})==Hit{group,header},"only the numerator links to the song");
         for (auto c:{groupPlay,groupAdd,groupSort,groupMore}) {
-            auto b=ui.groupButton(c,0,app.scroll_);
-            require(app.hit({b.cx(),b.cy()})==Hit{c,0},"frozen header retains its album actions");
+            auto b=ui.groupButton(c,header,app.scroll_);
+            require(app.hit({b.cx(),b.cy()})==Hit{c,header},"frozen header retains its album actions");
         }
         clickAt(number.cx(),number.cy());
         auto visible=[&] {
@@ -1156,12 +1179,23 @@ class ViewTest {
         require(visible() && book.current==11 && app.playback_.seconds==52 && app.playing() && !app.opening_,
                 "clicking the ordinal only scrolls the playing track into view");
         render(L"playing-album.png");
-        require(ui[locateTrack].top==number.top && ui.row(0,app.scroll_).top==first.top,
+        require(ui[locateTrack].top==number.top && ui.row(header,app.scroll_).top==first.top,
                 "playing album remains fixed while scrolling");
-        app.reveal(1);
-        require(app.scroll_==0 && ui.row(1,app.scroll_).top==ui.scrollArea().top,"reveal never hides a song behind the header");
-        app.scrollTo(Layout::rowHeight*11+42);
+        app.reveal(header+1);
+        require(app.scroll_==boundary && ui.row(header+1,app.scroll_).top==ui.scrollArea().top,
+                "reveal never hides a song behind the header");
+        app.scrollTo(boundary+Layout::rowHeight*11+42);
         require(!app.playingMarkBounds().width(),"animation cannot paint through the frozen album row");
+        app.reveal(0);
+        require(app.scroll_==0 && ui.frozenRow<0 && ui.rowAt(ui.list.top+1,app.scroll_)==0,
+                "earlier albums stay reachable from a deeply scrolled track");
+        app.click({group,app.rowIndex({book.id})});
+        app.openSearch();
+        type(L"未匹配的专辑名");
+        app.click({group,app.rowIndex({book.id})});
+        require(!app.filter_.active() && book.expanded && app.rows_==lib.rows() &&
+                ui.row(header,app.scroll_).top>=ui.list.top && ui.row(header+1,app.scroll_).bottom<=ui.list.bottom,
+                "opening the unmatched header reveals its real position after leaving search");
         app.click({group,app.rowIndex({book.id})});
         app.openSearch();
         type(L"完全无匹配的关键词");
@@ -2603,24 +2637,43 @@ public:
         }
         app.rebuild(false);
         const int source=app.rowIndex({lib.defaultId,0});
-        require(app.rows_.front()==Row{lib.activeId} && app.rows_[source-1]==Row{lib.defaultId} &&
-                app.rows_[source+1]==Row{lib.defaultId,1},"default album stays with its children below the playing album");
+        const int playingHeader=app.rowIndex({lib.activeId});
+        require(app.rows_.front()==Row{lib.defaultId} && app.rows_[source-1]==Row{lib.defaultId} &&
+                app.rows_[source+1]==Row{lib.defaultId,1} && playingHeader==source+2,
+                "the default album stays with its children in saved order");
         render(L"mixed-list.png",856,622);
-        const auto src=app.ui_.row(source,0),dest=app.ui_.row(0,0);
+        const auto src=app.ui_.row(source,0),dest=app.ui_.row(playingHeader,0);
         app.mouseMove({src.left+90,src.cy()});
         render(L"drag-hint.png",856,622);
         app.pressed_={Control::row,source};
         app.drag_.origin={src.left+90,src.cy()};
         app.mouseMove({dest.left+100,dest.cy()});
-        require(app.drag_.active() && app.drag_.target.header==0,"drop songs onto the frozen album");
+        require(app.drag_.active() && app.drag_.target.header==playingHeader,"drop songs onto the active album");
         checkListRepaint(render(L"drag-target.png",856,622));
-        auto target=app.ui_.row(1,0);
+        auto target=app.ui_.row(playingHeader+1,0);
         app.mouseMove({target.left+90,target.bottom-8});
         require(app.drag_.target.slot.group==lib.activeId && app.drag_.target.slot.index==1,
                 "insert after a song");
         render(L"drag-insert.png",856,622);
         app.key(VK_ESCAPE,false);
         require(!app.drag_.active() && lib.defaultAlbum().size()==2,"cancel drag before release");
+        // Folding the two expanded albums above the last header removes six
+        // rows. Dragging to the top must not leave their height above row 0.
+        render(L"album-before-drag.png",856,622);
+        const int lastHeader=app.rowIndex({lib.groups.back().id});
+        const auto lastAlbum=app.ui_.row(lastHeader,app.scroll_);
+        app.drag_.origin={lastAlbum.left+90,lastAlbum.cy()};
+        app.pressed_=app.hit(app.drag_.origin);
+        require(app.pressed_==Hit{Control::group,lastHeader},"lower album is visible before dragging");
+        app.mouseMove({app.drag_.origin.x,app.drag_.origin.y-8});
+        app.mouseMove({app.ui_.list.cx(),app.ui_.list.top+3});
+        render(L"album-drag-top.png",856,622);
+        require(app.drag_.active() && app.rows_==lib.rows(true) &&
+                app.ui_.row(0,app.scroll_).top==app.ui_.list.top && app.maxScroll()==0 &&
+                app.drag_.target.slot.index==0 && app.drag_.target.line<=app.ui_.list.top,
+                "folded albums and their first insertion line stay at the top without a blank gap");
+        app.key(VK_ESCAPE,false);
+        require(app.rows_==lib.rows() && app.scroll_==0,"cancel restores expanded albums without a gap");
         app.hover_={};
         app.cursor_={-1,-1};
         app.click({Control::eqPreset,2});

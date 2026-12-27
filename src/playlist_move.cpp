@@ -66,6 +66,8 @@ std::vector<Row> Library::rows(bool foldGroups,PlaylistFilter* filter) const {
                 if (show) result.push_back({group.id,i});
             }
             if (hits) filter->counts.emplace(group.id,hits);
+            // Retain the current header even without hits, at its own position.
+            else if (group.id==activeId && group.valid(group.current)) result.push_back({group.id});
             filter->total+=hits;
             continue;
         }
