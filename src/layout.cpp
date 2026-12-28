@@ -400,7 +400,9 @@ void Layout::arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,
     if (open == Panel::rate) {
         rateBar = box(panel.cx(),py+81,panel.width()-52,28);
         for (int i=0;i<static_cast<int>(speeds.size());++i) speeds[i] = card(i,py+148);
-        checkBox={panel.left+21,py+251,panel.right-21,py+285};
+        // Each full-width character in the pitch label occupies one em.
+        constexpr float pitchWidth=checkTextOffset+pitchLabel.size()*checkFontSize;
+        checkBox=box(panel.left+21+pitchWidth/2,py+268,pitchWidth,18);
     } else if (open == Panel::eq) {
         // Keep the entire selector stationary as the panel changes width.
         const float shrink=std::max(0.f,450-ph);

@@ -814,15 +814,17 @@ class ViewTest {
         tap(owner,ui[speed]);
         checkIndependent();
         const auto speedBefore=app.lib_.rate;
-        require(!app.lib_.keepPitch && ui.checkBox.top>ui.speeds.back().bottom && ui.checkBox.bottom<ui.panel.bottom,
-                "pitch checkbox below speed presets");
-        tap(graphHost,ui.checkBox);
-        require(app.lib_.keepPitch && app.lib_.rate==speedBefore,"change pitch mode without changing speed");
+        require(app.lib_.keepPitch && ui.checkBox.top>ui.speeds.back().bottom && ui.checkBox.bottom<ui.panel.bottom,
+                "pitch checkbox below speed presets starts checked");
+        tap(graphHost,box(ui.panel.right-35,ui.checkBox.cy(),4,4));
+        require(app.lib_.keepPitch && app.panel_==Panel::rate,"blank space in the floating pitch row is inert");
+        tap(graphHost,ui.checkMark());
+        require(!app.lib_.keepPitch && app.lib_.rate==speedBefore,"change pitch mode without changing speed");
         tap(graphHost,ui.speeds.back());
         require(app.lib_.rate==speedChoices.back() && floating.window==graphHost,"choose speed in the detached panel");
-        require(app.lib_.keepPitch,"a speed preset retains the pitch setting");
+        require(!app.lib_.keepPitch,"a speed preset retains the pitch setting");
         SendMessageW(graphHost,WM_KEYDOWN,'P',0);
-        require(!app.lib_.keepPitch,"keyboard toggle in the floating panel");
+        require(app.lib_.keepPitch,"keyboard toggle in the floating panel");
         app.setRate(speedBefore);
         tap(owner,ui[sound]);
         require(app.panel_==Panel::volume && !floating.window && !app.movablePanel(),"volume popup remains anchored");
@@ -1258,6 +1260,11 @@ class ViewTest {
         render(L"compact-speed.png",Layout::minPlayerWidth,Layout::minHeight,Panel::rate);
         require(ui.checkBox.top>ui.speeds.back().bottom && ui.checkBox.bottom<ui.panel.bottom &&
                 app.hit({ui.checkBox.left+9,ui.checkBox.cy()})==Hit{keepPitch},"narrow speed checkbox");
+        const auto pitch=ui.checkBox;
+        require(app.hit({pitch.left+74,pitch.cy()})==Hit{keepPitch},"last character of the pitch label is clickable");
+        for (Point p: {Point{pitch.left+21,pitch.cy()},Point{pitch.left+81,pitch.cy()},
+                       Point{pitch.left+9,pitch.cy()-12},Point{pitch.left+45,pitch.cy()+12}})
+            require(app.hit(p)==Hit{panelBody},"only the pitch box and label accept clicks");
         render(L"compact-solo.png",Layout::minPlayerWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
         checkPlayerControls();
         app.openPanel(Panel::none);
@@ -2697,9 +2704,14 @@ public:
         require(lib.rate>1.6 && lib.rate<1.7,"arbitrary speed");
         app.pressed_={};
         const auto pitch=app.ui_.checkBox;
-        app.click(app.hit({pitch.left+42,pitch.cy()}));
-        require(lib.keepPitch,"toggle pitch from its label");
+        app.mouseMove({app.ui_.panel.cx(),pitch.cy()});
+        require(app.hover_==Hit{Control::panelBody},"blank space after the pitch label has no hover effect");
+        app.mouseMove({pitch.left+42,pitch.cy()});
+        require(app.hover_==Hit{Control::keepPitch},"hover on the pitch label");
+        app.click(app.hover_);
+        require(!lib.keepPitch,"toggle pitch from its label");
         render(L"speed-pitch.png",856,640,Panel::rate,Session::defaultTheme);
+        app.hover_={};
         app.click({Control::keepPitch});
         render(L"themes.png",856,584,Panel::colors,3);
         require(std::size(themes)==16 && std::count_if(std::begin(themes),std::end(themes),

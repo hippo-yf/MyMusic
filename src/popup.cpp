@@ -684,7 +684,7 @@ void App::drawPopup() {
         }
     }
     if (folder || (picker && !picker_.lyricsOnly))
-        drawCheckBox(ui_.checkBox,L"包含子文件夹",picker_.recursive,hover_.control==Control::recursive);
+        drawCheckBox(L"包含子文件夹",picker_.recursive,hover_.control==Control::recursive);
     auto ok=ui_.acceptBtn;
     auto danger=panel_==Panel::confirm && !folder;
     auto text=recovery?L"不保存并退出":picker?L"确认选择":folder?L"导入":danger?

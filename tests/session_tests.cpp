@@ -93,7 +93,7 @@ public:
         app.lib_.volume=0;
         app.lib_.setMode(Mode::reverse);
         app.lib_.rate=2.33;
-        app.lib_.keepPitch=true;
+        require(app.lib_.keepPitch,"preserve pitch by default before opening the first track");
         app.lib_.gains=presets[2].gains;
         app.add({dir/L"唱片"});
         wait([&]{return !app.opening_ && app.playing();},"folder playback");

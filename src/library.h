@@ -142,7 +142,7 @@ struct PlaybackSettings {
     double rate=1.;
     Bands gains{};
     int selectedPreset=-1;
-    bool keepPitch{};
+    bool keepPitch=true;
     bool operator==(const PlaybackSettings&) const = default;
 };
 
@@ -261,7 +261,7 @@ public:
     int activeId{}, targetId{}, defaultId{};
     Mode mode = Mode::order;
     double rate = 1., volume = .65;
-    bool keepPitch{};
+    bool keepPitch=true;
     VolumeMatch match;
     int theme{Session::defaultTheme};
     bool recursive = true;

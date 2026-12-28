@@ -189,6 +189,10 @@ struct Layout {
     std::array<Rect,2> aboutLinks{};
     Rect updateBtn;
     Rect acceptBtn,cancelBtn,retryBtn,saveCopyBtn,editBox,browser,places,upBtn,currentBtn,checkBox;
+    static constexpr std::wstring_view pitchLabel=L"保持音调";
+    static constexpr float checkTextOffset=26,checkFontSize=13;
+    Rect checkMark() const { return box(checkBox.left+9,checkBox.cy(),17,17); }
+    Rect checkText() const { return {checkBox.left+checkTextOffset,checkBox.top,checkBox.right,checkBox.bottom}; }
     std::array<Rect, speedChoices.size()> speeds{};
     Rect spectrumBar, spectrumHeightBar, spectrumWidthBar;
     float miniPlotHeight{},plotScale=1;
@@ -398,7 +402,7 @@ private:
     void drawOverlay(bool onFloating=false);
     void drawCover();
     void drawPanel();
-    void drawCheckBox(Rect area,std::wstring_view label,bool checked,bool hot);
+    void drawCheckBox(std::wstring_view label,bool checked,bool hot);
     void drawMini();
     void drawSlider(Rect r, double value, bool large, bool hot);
     void drawFocus();

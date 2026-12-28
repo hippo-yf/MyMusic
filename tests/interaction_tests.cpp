@@ -201,7 +201,10 @@ public:
         app.setRate(3);
         auto curve=presets[2].gains;
         curve.mode=EqMode::minimumPhaseFir;
-        require(app.setBands(curve) && app.player_.eqSampleRate()==132300,"high rate FIR playback");
+        require(lib.keepPitch && app.setBands(curve) && app.player_.eqSampleRate()==44100,
+                "preserving pitch keeps the source FIR rate");
+        app.setRate(3,false);
+        require(app.player_.eqSampleRate()==132300,"high rate FIR playback");
         app.openPanel(Panel::eq);
         app.eqClick({C::eqCurve});
         auto q=EqPlot(ui.eqPlot,curve).point(curve.frequency(3));
@@ -226,7 +229,7 @@ public:
         const auto until=GetTickCount64()+60;
         wait([&]{return GetTickCount64()>=until;});
         require(player.applyPreview()==S_FALSE && app.playing() && !app.error_,"stale FIR discarded on mode switch");
-        app.setRate(1);
+        app.setRate(1,true);
         app.openPanel(Panel::none);
     }
     void playlist() {

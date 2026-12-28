@@ -437,6 +437,8 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
     }
     if (flags&64) {
         auto& settings=list.savedPlayback.emplace();
+        // MyMusic4 omits the per-album pitch byte when all saved albums have it off.
+        settings.keepPitch=false;
         in.fields(settings.rate,settings.selectedPreset);
         check(settings.rate>=minRate && settings.rate<=maxRate);
         check(settings.selectedPreset==-1 || static_cast<size_t>(settings.selectedPreset)<presetCount);
@@ -535,7 +537,6 @@ static bool serialize(Output& out,Library& lib) {
     const auto widths=spectrum::widthPercent;
     const bool customWidth=lib.session.spectrumWidth!=widths.initial || lib.session.miniSpectrumWidth!=widths.initial;
     // Only extend album records when a saved album uses pitch preservation.
-    // Default settings keep the original MyMusic4 record layout.
     const bool savedPitch=lib.hasSavedPitch();
     const uint8_t flags=int(lib.recursive) | (lib.match.enabled<<1) | (customSize<<2) | (customWidth<<3)
                         | (lib.session.flatSpectrum<<4) | (lib.keepPitch<<5) | (savedPitch<<6) | (lib.session.customLayout()<<7);

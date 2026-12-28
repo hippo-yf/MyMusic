@@ -32,7 +32,8 @@ void upgrade(const fs::path& dir) {
     lib.volume=0;
     require(lib.load(file) && lib.volume==0,"absent state respects caller mute");
     store(file,{});
-    require(lib.load(file) && lib.volume==0 && lib.save(file) && lib.load(file) && !fs::exists(backup),
+    require(lib.load(file) && lib.volume==0 && lib.keepPitch && lib.save(file) && lib.load(file) &&
+            lib.keepPitch && !fs::exists(backup),
             "empty portable marker and binary without backup");
     lib.defaultAlbum().append({L"relative file.mp3",L"relative file 2.flac"});
     require(lib.save(file) && lib.load(file) && lib.defaultAlbum().size()==2 &&
@@ -81,7 +82,7 @@ void migrateBinary(const fs::path& dir) {
             "legacy loose queue, placement and album selection");
     require(lib.session.position==8.75 && lib.rate==1.75 && lib.gains==Bands{3,4,5} &&
             lib.groups[0].resumeSeconds==12.5 &&
-            lib.groups[0].savedPlayback==PlaybackSettings{.75,Bands{2,0,-1},-1},
+            !lib.keepPitch && lib.groups[0].savedPlayback==PlaybackSettings{.75,Bands{2,0,-1},-1,false},
             "legacy position and album sound");
     lib.defaultAlbum().name=L"重命名";
     lib.groups[2].name=L"默认专辑";
@@ -210,6 +211,7 @@ void customFrequencies(const fs::path& dir) {
     const int a=plain.create(L"A").id;
     plain.create(L"B");
     plain.activate(a);
+    plain.keepPitch=false; // Start with the pre-pitch layout for the upgrade checks below.
     require(plain.save(path) && lib.load(path) && !lib.gains.customFrequencies(),"read standard EQ layout");
     const auto before=contents(path);
     // Both first and second centres have moved past the old second centre.
@@ -219,6 +221,8 @@ void customFrequencies(const fs::path& dir) {
     lib.userPresets.push_back({L"自选",curve});
     lib.gains=curve;
     lib.activate(lib.groups[1].id);
+    require(lib.keepPitch,"an unplayed album defaults to preserving pitch even if the previous one opted out");
+    lib.keepPitch=false;
     lib.eqSource()=curve;
     lib.gains=curve.resample(3);
     require(lib.gains.setFrequency(1,1234) && lib.save(path) && copy.load(path),"store custom curves");
@@ -265,6 +269,7 @@ void spectrumShape(const fs::path& dir) {
     const auto file=dir/L"spectrum.playlist";
     const auto backup=file.native()+L".bak";
     Library original,flat,copy;
+    original.keepPitch=false; // Exercise the older spectrum-only format.
     original.session.spectrumStyle=spectrum::Style::wave;
     original.session.spectrumWidth=64;
     require(original.save(file) && flat.load(file) && !flat.session.flatSpectrum,"default rounded spectrum");
@@ -309,10 +314,11 @@ void albumBookmarks(const fs::path& dir) {
             "dragging the bookmarked song keeps its time");
     lib.activate(a);
     lib.rate=minRate;
-    lib.keepPitch=true;
+    require(lib.keepPitch,"the first album preserves pitch by default");
     lib.gains={-12,4,12};
     lib.activate(b);
     lib.rate=maxRate;
+    lib.keepPitch=false;
     lib.gains={1,2,3,4,5,6,7,8,9,10,11,12};
     lib.find(a)->sortByFilename();
     lib.find(a)->append({one});

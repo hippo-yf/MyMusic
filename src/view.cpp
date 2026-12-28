@@ -510,15 +510,15 @@ void App::drawVertical(Rect r,double value,bool hot,bool bipolar) {
     g_.circle(r.cx(),pos,2.4f,onAccent());
 }
 
-void App::drawCheckBox(Rect area,std::wstring_view label,bool checked,bool hot) {
+void App::drawCheckBox(std::wstring_view label,bool checked,bool hot) {
     const auto& t=palette();
-    const auto mark=box(area.left+9,area.cy(),17,17);
+    const auto mark=ui_.checkMark();
     const float x=mark.cx(),y=mark.cy();
     if (checked) {
         g_.fill(mark,hot?t.hot:t.accent,5);
         g_.path({{x-4,y},{x-1,y+3},{x+5,y-4}},onAccent(),1.7f);
     } else g_.outline(mark,hot?t.accent:t.secondary,5,1.3f);
-    g_.text(label,{area.left+26,area.top,area.right,area.bottom},13,hot?t.accent:t.ink);
+    g_.text(label,ui_.checkText(),Layout::checkFontSize,hot?t.accent:t.ink);
 }
 
 void App::drawPanel() {
@@ -591,10 +591,7 @@ void App::drawPanel() {
         g_.text(L"3.0×",{bar.cx(),bar.cy()+8,bar.right,bar.cy()+32},12,t.secondary,400,Align::right);
         for (int i=0;i<static_cast<int>(speedChoices.size());++i)
             option(ui_.speeds[i],{ratePreset,i},rateLabel(speedChoices[i]),std::abs(lib_.rate-speedChoices[i])<.0001);
-        const auto row=ui_.checkBox;
-        drawCheckBox(row,L"保持音调",lib_.keepPitch,hover_.control==keepPitch);
-        if (row.width()>=180)
-            g_.text(L"按专辑保存",{row.left+94,row.top,row.right-2,row.bottom},12,t.secondary,400,Align::right);
+        drawCheckBox(Layout::pitchLabel,lib_.keepPitch,hover_.control==keepPitch);
     } else if (panel_ == Panel::eq) {
         drawEqualizer();
     } else {

@@ -32,7 +32,7 @@ Hit App::hit(Point p,bool onFloating) {
         }
         if (panel_ == Panel::rate) {
             if (ui_.rateBar.inset(-5).contains(p)) return {rateSlider};
-            if (ui_.checkBox.contains(p)) return {keepPitch};
+            if (ui_.checkMark().contains(p) || ui_.checkText().contains(p)) return {keepPitch};
             return match(ui_.speeds,ratePreset);
         }
         if (panel_==Panel::eq) return eqHit(p);
