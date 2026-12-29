@@ -64,6 +64,8 @@ bool Graphics::begin(HWND window, float scale, bool& partial) {
 void Graphics::end() {
     if (FAILED(target_->EndDraw())) {
         gradient_.Reset();
+        glow_.Reset();
+        mist_.Reset();
         cover_.Reset();
         fallback_.Reset();
         brush_.Reset();
@@ -129,11 +131,11 @@ bool Graphics::presentPanel(HWND window) {
     return UpdateLayeredWindow(window,nullptr,nullptr,&panelSize_,panelDC_,&origin,0,&blend,ULW_ALPHA)!=FALSE;
 }
 
-Graphics::ScaleScope::ScaleScope(Graphics& owner,float scale) {
+Graphics::ScaleScope::ScaleScope(Graphics& owner,float scale,Point pivot) {
     if (scale==1.f) return;
     target_=owner.target_.Get();
     target_->GetTransform(&previous_);
-    target_->SetTransform(Matrix3x2F::Scale(scale,scale)*previous_);
+    target_->SetTransform(Matrix3x2F::Scale(scale,scale,pivot)*previous_);
 }
 
 Graphics::ScaleScope::~ScaleScope() {
@@ -153,7 +155,7 @@ void Graphics::fill(Rect r, Color c, float radius, float opacity) {
     else target_->FillRoundedRectangle(RoundedRect(r.native(), radius, radius), brush(c, opacity));
 }
 
-void Graphics::gradient(Rect r, Color top, Color bottom) {
+void Graphics::gradient(Rect r, Color top, Color bottom, float opacity) {
     if (!gradient_ || gradientTop_!=top || gradientBottom_!=bottom || !windowTarget_) {
         D2D1_GRADIENT_STOP colors[]{{0, ColorF(top)}, {1, ColorF(bottom)}};
         Ptr<ID2D1GradientStopCollection> stops;
@@ -165,7 +167,26 @@ void Graphics::gradient(Rect r, Color top, Color bottom) {
     }
     gradient_->SetStartPoint({0,r.top});
     gradient_->SetEndPoint({0,r.bottom});
+    gradient_->SetOpacity(opacity);
     target_->FillRectangle(r.native(),gradient_.Get());
+}
+
+void Graphics::lyricGlow(Rect bounds,Color accent,float opacity) {
+    if (bounds.width()<=0 || bounds.height()<=0) return;
+    const Point center{bounds.cx(),bounds.cy()};
+    if (!glow_ || glowColor_!=accent || !windowTarget_) {
+        const D2D1_GRADIENT_STOP colors[]{{0,ColorF(accent)}, {.5f,ColorF(accent,.38f)}, {1,ColorF(accent,0)}};
+        Ptr<ID2D1GradientStopCollection> stops;
+        check_hresult(target_->CreateGradientStopCollection(colors,3,&stops));
+        check_hresult(target_->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(center,{0,0},1,1),stops.Get(),glow_.ReleaseAndGetAddressOf()));
+        glowColor_=accent;
+    }
+    glow_->SetCenter(center);
+    glow_->SetRadiusX(bounds.width()*.5f);
+    glow_->SetRadiusY(bounds.height()*.5f);
+    glow_->SetOpacity(opacity);
+    target_->FillRectangle(bounds.native(),glow_.Get());
 }
 
 void Graphics::outline(Rect r, Color c, float radius, float width) {
@@ -228,12 +249,11 @@ void Graphics::wave(std::span<const Point> points,Color color,float width,float 
     target_->DrawGeometry(curve.Get(),brush(color,opacity),width,stepped?nullptr:rounded_.Get());
 }
 
-IDWriteTextFormat* Graphics::textFormat(std::wstring_view value,float size,int weight,Align align,TextFace face) {
-    const bool yaHei=face==TextFace::yaHei ||
-        std::any_of(value.begin(),value.end(),[](wchar_t ch) { return ch>=0x3000; });
-    auto& format = formats_[{size, weight, align, yaHei}];
+IDWriteTextFormat* Graphics::textFormat(std::wstring_view value,float size,int weight,Align align) {
+    const int script=value.empty()?UiFonts::english:UiFonts::script(value.front());
+    auto& format = formats_[{size, weight, align, script==UiFonts::chinese}];
     if (!format) {
-        check_hresult(fonts_->CreateTextFormat(yaHei ? L"Microsoft YaHei UI" : L"Segoe UI",
+        check_hresult(fonts_->CreateTextFormat(uiFonts_.family(script),
             nullptr, static_cast<DWRITE_FONT_WEIGHT>(weight), DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &format));
         format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -248,39 +268,63 @@ IDWriteTextFormat* Graphics::textFormat(std::wstring_view value,float size,int w
     return format.Get();
 }
 
-void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align, TextFace face) {
-    if (value.empty() || r.width() < 1) return;
-    auto format=textFormat(value,size,weight,align,face);
-    if (value.size()>128 || r.height()<=0) {
-        target_->DrawText(value.data(),static_cast<UINT32>(value.size()),format,r.native(),
-                          brush(color),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+Graphics::Ptr<IDWriteTextLayout> Graphics::makeLayout(std::wstring_view value,IDWriteTextFormat* format,
+                                                    float width,float height) {
+    Ptr<IDWriteTextLayout> layout;
+    check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),format,width,height,&layout));
+    // Only split runs when building a layout. Cache hits never scan the string.
+    UiFonts::runs(value,[&](size_t begin,size_t end,int script) {
+        if (script!=UiFonts::script(value.front()))
+            check_hresult(layout->SetFontFamilyName(uiFonts_.family(script),
+                          {static_cast<UINT32>(begin),static_cast<UINT32>(end-begin)}));
+    });
+    return layout;
+}
+
+void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align,
+                    bool smooth,float opacity) {
+    if (value.empty() || r.width()<1 || r.height()<=0) return;
+    const auto options=smooth?D2D1_DRAW_TEXT_OPTIONS_CLIP|D2D1_DRAW_TEXT_OPTIONS_NO_SNAP:D2D1_DRAW_TEXT_OPTIONS_CLIP;
+    auto format=textFormat(value,size,weight,align);
+    if (value.size()>128) {
+        auto layout=makeLayout(value,format,r.width(),r.height());
+        target_->DrawTextLayout({r.left,r.top},layout.Get(),brush(color,opacity),options);
         return;
     }
     // DirectWrite text shaping is independent of position, DPI and ink.
     // Reuse it across slider moves, scrolling and floating panel repaints.
+    const bool fit=uiFonts_.custom() && !smooth && value.size()<=20 && r.width()<size*(value.size()+1);
     auto run=std::find_if(textRuns_.begin(),textRuns_.end(),[&](const TextRun& label) {
-        return label.format==format && label.width==r.width() && label.height==r.height() && label.text==value;
+        return label.format==format && label.width==r.width() && label.height==r.height() &&
+               label.fit==fit && label.text==value;
     });
     if (run==textRuns_.end()) {
         run=textRuns_.begin()+nextRun_;
         nextRun_=(nextRun_+1)%textRuns_.size();
-        Ptr<IDWriteTextLayout> layout;
-        check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),format,
-                                                r.width(),r.height(),&layout));
-        run->layout=std::move(layout);
+        // A wider family can clip short labels such as the app name or a
+        // duration. Fit modest overflows once per layout, keeping long titles
+        // readable with the usual ellipsis and lyric measurements unchanged.
+        run->layout=makeLayout(value,format,fit?4096.f:r.width(),r.height());
+        if (fit) {
+            DWRITE_TEXT_METRICS metrics{};
+            check_hresult(run->layout->GetMetrics(&metrics));
+            if (metrics.width>r.width() && metrics.width<=r.width()*1.35f)
+                check_hresult(run->layout->SetFontSize(size*(r.width()-.5f)/metrics.width,
+                                                       {0,static_cast<UINT32>(value.size())}));
+            check_hresult(run->layout->SetMaxWidth(r.width()));
+        }
+        run->fit=fit;
         run->format=format;
         run->width=r.width();
         run->height=r.height();
         run->text=value;
     }
-    target_->DrawTextLayout({r.left,r.top},run->layout.Get(),brush(color),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    target_->DrawTextLayout({r.left,r.top},run->layout.Get(),brush(color,opacity),options);
 }
 
 Graphics::Ptr<IDWriteTextLayout> Graphics::infoLayout(std::wstring_view value,float width,float size,bool heading) {
-    Ptr<IDWriteTextLayout> layout;
     const auto format=textFormat(value,size,heading?600:400,Align::left);
-    check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),format,
-                                          width,1e6f,&layout));
+    auto layout=makeLayout(value,format,width,1e6f);
     layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     return layout;
@@ -308,8 +352,7 @@ void Graphics::trackTags(Rect bounds,std::wstring_view artist,std::wstring_view 
         if (label.layout && label.fontSize==size && label.value==value) return;
         label.value=value;
         label.fontSize=size;
-        check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),
-            textFormat(value,size,400,Align::left),4096,64,&label.layout));
+        label.layout=makeLayout(value,textFormat(value,size,400,Align::left),4096,64);
         DWRITE_TEXT_METRICS metrics{};
         check_hresult(label.layout->GetMetrics(&metrics));
         label.width=std::ceil(metrics.width)+1;
@@ -333,13 +376,46 @@ void Graphics::trackTags(Rect bounds,std::wstring_view artist,std::wstring_view 
     draw(albumLabel_,Icon::album,right);
 }
 
+float Graphics::lyricWidth(std::wstring_view text,float size) {
+    if (text.empty()) return 0;
+    DWRITE_TEXT_METRICS metrics{};
+    check_hresult(infoLayout(text,100000.f,size,true)->GetMetrics(&metrics));
+    return metrics.width;
+}
+
+std::vector<UINT> Graphics::lyricBreaks(std::wstring_view text,float width,float size) {
+    // DirectWrite wraps at word and glyph-cluster boundaries. Keep UTF-16
+    // offsets into the original phrase so its timestamps remain unchanged.
+    auto layout=infoLayout(text,std::max(1.f,width-2),size,true);
+    DWRITE_TEXT_METRICS metrics{};
+    check_hresult(layout->GetMetrics(&metrics));
+    if (metrics.lineCount<=1) return {static_cast<UINT>(text.size())};
+    std::vector<DWRITE_LINE_METRICS> lines(metrics.lineCount);
+    UINT count{};
+    check_hresult(layout->GetLineMetrics(lines.data(),metrics.lineCount,&count));
+    // Balance a short trailing fragment without increasing the number of rows.
+    if (count<=5 && lines.back().length*2<lines.front().length) {
+        const float tail=float(lines.back().length)/lines.front().length;
+        const float target=width*(count-1+tail)/count+size;
+        if (target<width-2) {
+            check_hresult(layout->SetMaxWidth(target));
+            check_hresult(layout->GetMetrics(&metrics));
+            if (metrics.lineCount==count) check_hresult(layout->GetLineMetrics(lines.data(),count,&count));
+        }
+    }
+    std::vector<UINT> ends;
+    ends.reserve(count);
+    UINT end=0;
+    for (const auto& line:lines) ends.push_back(end+=line.length);
+    return ends;
+}
+
 bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                         const lyrics::Highlight& progress,float pan) {
+                         const lyrics::Highlight& progress,float pan,float opacity) {
     if (value.empty() || r.width()<1) return false;
     // Keep the shaped glyphs intact as the playback position moves through a word.
     if (!lyricLayout_ || value!=lyricValue_ || size!=lyricSize_ || r.height()!=lyricHeight_) {
-        check_hresult(fonts_->CreateTextLayout(value.data(),static_cast<UINT32>(value.size()),
-            textFormat(value,size,600,Align::left),100000.f,r.height(),lyricLayout_.ReleaseAndGetAddressOf()));
+        lyricLayout_=makeLayout(value,textFormat(value,size,600,Align::left),100000.f,r.height());
         lyricValue_=value;
         lyricSize_=size;
         lyricHeight_=r.height();
@@ -363,7 +439,7 @@ bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Co
     auto part=[&](float left,float right,Color color) {
         if (right<=left) return;
         clip({left,r.top,right,r.bottom});
-        target_->DrawTextLayout({x,r.top},lyricLayout_.Get(),brush(color),D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        target_->DrawTextLayout({x,r.top},lyricLayout_.Get(),brush(color,opacity),D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
         unclip();
     };
     part(r.left,cut,accent);
@@ -639,7 +715,6 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
 }
 
 namespace {
-// Original mountain-and-lake artwork, rasterized once at high resolution.
 struct RGB {
     float r, g, b;
     Color pixel(float grain) const {
@@ -648,11 +723,50 @@ struct RGB {
     }
 };
 
+RGB rgb(Color c) {
+    return {float((c>>16)&255),float((c>>8)&255),float(c&255)};
+}
+
 RGB mix(RGB a, RGB b, float t) {
     t = std::clamp(t, 0.f, 1.f);
     return {a.r + t * (b.r - a.r), a.g + t * (b.g - a.g), a.b + t * (b.b - a.b)};
 }
 
+constexpr int mistWidth=MistField::viewWidth,mistHeight=MistField::viewHeight;
+
+// Prepare the per-theme colour ramp only when the theme or density changes.
+// Interpolate the two concentration fields before the 8-bit colour lookup.
+void mistTints(const MistPalette& p,std::vector<Color>& tints) {
+    tints.resize(mistHeight*256);
+    const bool dark=p.paper<0x808080;
+    const auto sky=rgb(p.sky);
+    const auto dusk=mix(rgb(p.dusk),rgb(p.accent),.5f);
+    const auto glow=mix(rgb(p.horizon),rgb(0xF8F8FF),.68f);
+    const float strength=p.density*.01f;
+    // Keep the lower half of the control unchanged, including the 50% default.
+    const float upper=std::max(0.f,2*strength-1);
+    const float boost=upper*upper;
+    const float skyWeight=strength*(dark?.08f:.24f+.14f*boost);
+    for (int j=0;j<mistHeight;++j) {
+        const float y=float(j)/mistHeight;
+        const auto paper=mix(mix(rgb(p.top),rgb(p.bottom),y),rgb(p.paper),.52f);
+        const auto base=mix(paper,sky,skyWeight*(1-.45f*y));
+        const auto shade=mix(sky,dusk,.16f+.15f*y);
+        const auto light=dark?mix(glow,dusk,.10f+.2f*y):rgb(0xFFFFFF);
+        for (int i=0;i<256;++i) {
+            const float cloud=i/255.f;
+            const auto color=mix(base,shade,strength*(dark?.26f:.32f)*cloud*(1-cloud));
+            // Lift wisps against dark backgrounds. Against a brighter sky,
+            // preserve gradations in cloud tops that would otherwise clip to white.
+            const float highlight=strength*(dark?.36f:2.25f)*cloud*cloud;
+            const float amount=dark?highlight+.12f*boost*cloud:
+                std::lerp(std::min(1.f,highlight),cloud*(2-cloud),boost);
+            tints[j*256+i]=mix(color,light,amount).pixel(.5f);
+        }
+    }
+}
+
+// Original mountain-and-lake artwork, rasterized once at high resolution.
 std::vector<Color> landscape(int n,const CoverPalette& palette) {
     std::vector<Color> pixels(n * n);
     std::mt19937 rng(72);
@@ -669,7 +783,6 @@ std::vector<Color> landscape(int n,const CoverPalette& palette) {
         {.52f,.58f,.62f,.65f,.68f,.69f,.72f,.75f,.74f,.74f,.74f},
         {.79f,.78f,.76f,.74f,.72f,.695f,.665f,.64f,.615f,.56f,.54f}
     };
-    auto rgb=[](Color c) { return RGB{float(c>>16),float((c>>8)&255),float(c&255)}; };
     const RGB sky=rgb(palette.sky), dusk=rgb(palette.dusk), glow=rgb(palette.horizon), sun=rgb(palette.sun);
     const RGB distant=rgb(palette.distant), middle=rgb(palette.middle), bank=rgb(palette.nearShore);
     const RGB dark=rgb(palette.foreground);
@@ -728,6 +841,35 @@ std::vector<Color> landscape(int n,const CoverPalette& palette) {
     }
     return pixels;
 }
+}
+
+void Graphics::lyricMist(Rect bounds,const MistPalette& palette,const MistField& field,float opacity) {
+    float dpiX,dpiY;
+    target_->GetDpi(&dpiX,&dpiY);
+    bounds.left=std::round(bounds.left*dpiX/96)*(96/dpiX);
+    if (!palette.density) {
+        // Reuse the player's gradient and paper tint without preparing any
+        // cloud data. Preserve their combined opacity during the header fade.
+        const float paper=.52f*opacity;
+        gradient(bounds,palette.top,palette.bottom,(opacity-paper)/(1-paper));
+        fill(bounds,palette.paper,0,paper);
+        return;
+    }
+    // A paused field keeps its pixels even if the render target is recreated.
+    const bool recolour=mistTints_.empty() || mistPalette_!=palette;
+    if (recolour) mistTints(palette,mistTints_);
+    if (recolour || mistRevision_!=field.revision) {
+        field.tint(mistTints_,mistPixels_);
+        if (mist_) check_hresult(mist_->CopyFromMemory(nullptr,mistPixels_.data(),mistWidth*4));
+        mistPalette_=palette;
+        mistRevision_=field.revision;
+    }
+    if (!mist_) {
+        const auto props=BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE));
+        check_hresult(target_->CreateBitmap(SizeU(mistWidth,mistHeight),mistPixels_.data(),mistWidth*4,
+                                            props,&mist_));
+    }
+    target_->DrawBitmap(mist_.Get(),bounds.native(),opacity,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
 Graphics::Ptr<ID2D1Bitmap> Graphics::artwork() {

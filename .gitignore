@@ -10,6 +10,7 @@
 *.mp4
 *.playlist
 *.playlist.*
+*.hotkeys
 *.tmp
 *.bak
 *.log

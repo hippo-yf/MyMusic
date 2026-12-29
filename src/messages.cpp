@@ -53,6 +53,14 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     }
     case WM_NCHITTEST: return nonClient(lParam);
+    case WM_NCMOUSEMOVE:
+        // The draggable gaps between the caption buttons are non-client.
+        if (ui_.sideLyrics && !onFloating) {
+            POINT p=pixel;
+            ScreenToClient(window_,&p);
+            if (ui_.lyricHeader().contains({p.x/scale_,p.y/scale_})) revealLyricHeader();
+        }
+        break;
     case WM_NCLBUTTONDOWN:
         // Empty header space doubles as the window's drag area.
         if (wParam==HTCAPTION) closeEmptySearch();
@@ -75,11 +83,23 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         }
         if (mini_ && (wParam & 0xfff0) == SC_MAXIMIZE) { toggleMini(); return 0; }
         break;
+    case WM_SHOWWINDOW:
+        if (!onFloating) syncMist(wParam && !IsIconic(window_));
+        break;
     case WM_SIZE:
         syncPlaybackTimers(wParam==SIZE_MINIMIZED);
-        if (wParam==SIZE_MINIMIZED) return 0;
+        if (wParam==SIZE_MINIMIZED) {syncMist(false);stopLyricHeader();resetLyricPage();return 0;}
         layout();
         refresh();
+        return 0;
+    case WM_FONTCHANGE:
+        // Re-resolve the saved preferences, including fonts that previously
+        // fell back to defaults on this machine. Keep any search in progress.
+        applyFonts(lib_.session.uiFonts,true);
+        if (panel_==Panel::fonts) {
+            fontPanel_.lists=g_.fontChoices();
+            filterFonts(fontPanel_.query);
+        } else fontPanel_.lists={};
         return 0;
     case WM_DPICHANGED: {
         scale_ = HIWORD(wParam)/96.f;
@@ -93,7 +113,10 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         BeginPaint(window_, &ps);
-        if (!IsIconic(window_)) draw(ps.rcPaint);
+        if (!IsIconic(window_)) {
+            if (!mist_.period && canAnimateMist() && IsWindowVisible(window_)) syncMist(true);
+            draw(ps.rcPaint);
+        }
         EndPaint(window_, &ps);
         return 0;
     }
@@ -143,6 +166,10 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     case WM_LBUTTONDBLCLK: {
         auto target=targetAt();
+        if (target==Hit{Control::lyricTiming,0}) {
+            adjustLyricSetting(Control::lyricTiming,0);
+            return 0;
+        }
         // The first click can pin a different album or remove the row. Never
         // reinterpret the second click at the same list coordinates.
         if (!onFloating && ui_.list.contains(point()) &&
@@ -164,6 +191,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return handle(WM_LBUTTONDOWN,wParam,lParam,source);
     }
     case WM_LBUTTONDOWN: {
+        if (panel_==Panel::hotkeys && targetAt().control!=Control::hotkeyField) cancelRecording();
         if (editingFrequency()) finishFrequency(false);
         if (panelTitle(point(),targetAt())) {
             beginPanelDrag(source,pixel,point());
@@ -172,12 +200,12 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         SetFocus(source);
         focus_ = {};
         if (!floating_.window && panel_!=Panel::none && !ui_.panel.contains(point())) {
-            if (panel_>=Panel::commands || panel_==Panel::colors || panel_==Panel::eq) {
+            if (panel_>=Panel::commands || panel_==Panel::colors || panel_==Panel::fonts || panel_==Panel::eq) {
                 auto control=hit(point()).control;
                 bool toolbar=control==Control::theme || control==Control::appearance || control==Control::equalizer ||
                              control==Control::playlist;
                 bool passThrough=panel_<Panel::commands && toolbar;
-                bool same=(panel_==Panel::colors && control==Control::theme) ||
+                bool same=((panel_==Panel::colors || panel_==Panel::fonts) && control==Control::theme) ||
                           (panel_==Panel::eq && control==Control::equalizer);
                 cancelPopup();
                 if (!passThrough || same) return 0;
@@ -187,6 +215,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
                 openPanel(Panel::none);
         }
         pressed_=targetAt();
+        if (pressed_.control==Control::seek && ui_.sideLyrics) resetLyricPage();
         if (pressed_.control==Control::coverGrip) coverGrab_=point().y-ui_.art.bottom;
         if (pressed_.control==Control::infoLine) info_.anchor=info_.caret=info_.position(point());
         drag_.origin=point();
@@ -198,6 +227,10 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         SetCapture(source);
+        if (pressed_.control==Control::fontScroll) {
+            const auto thumb=fontPanel_.thumb(ui_.fontLists[pressed_.index],pressed_.index);
+            fontPanel_.grab=point().y>=thumb.top && point().y<thumb.bottom?point().y-thumb.top:thumb.height()*.5f;
+        }
         if (pressed_.control==Control::eqPoint || pressed_.control==Control::eqInsert)
             beginEqGesture(pressed_,point());
         if (pressed_.control==Control::browseScroll) {
@@ -237,7 +270,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (action.control == Control::volume || action.control == Control::rateSlider || action.control==Control::infoLine ||
             action.control == Control::spectrumSlider || action.control == Control::spectrumHeight ||
             action.control == Control::spectrumWidth ||
-            action.control == Control::band || action.control == Control::scrollbar ||
+            action.control == Control::band || action.control == Control::scrollbar || action.control==Control::fontScroll ||
             action.control==Control::splitter || action.control==Control::coverGrip || action.control==Control::browseScroll)
             mouseMove(point(),onFloating);
         pressed_ = {};
@@ -289,20 +322,17 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         const int steps=wheelRemainder_/WHEEL_DELTA;
         wheelRemainder_%=WHEEL_DELTA;
         if (volumeInput) {
-            if (steps) {
-                if (!mini_ && (panel_==Panel::none || !panelInput)) {
-                    showTip_=false;
-                    KillTimer(window_,tipTimer);
-                    showWheelVolume_=true;
-                    SetTimer(window_,volumeTimer,900,nullptr);
-                }
-                setVolume(lib_.volume+steps*.01);
-            }
+            if (steps) adjustVolume(steps*.01);
             return 0;
         }
         if (drag_.active()) {
             scrollTo(scroll_-delta*ui_.rowHeight*2);
             mouseMove(pos);
+            return 0;
+        }
+        if (panelInput && panel_==Panel::fonts) {
+            const int script=pos.x<ui_.panel.cx()?UiFonts::chinese:UiFonts::english;
+            scrollFonts(script,fontPanel_.scroll[script]-delta*FontPanel::rowHeight*3);
             return 0;
         }
         if (panelInput && panel_==Panel::picker) {
@@ -318,12 +348,17 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         if (panelInput && panel_>=Panel::commands) {
-            if ((control.control==Control::lyricSize || control.control==Control::lyricSpacing) &&
-                steps && pressed_.control==Control::none) adjustLyricSetting(control.control,steps);
+            if (!steps || pressed_.control!=Control::none) return 0;
+            if (control.control==Control::lyricSize || control.control==Control::lyricSpacing ||
+                control.control==Control::mistDensity || control.control==Control::mistSpeed)
+                adjustLyricSetting(control.control,steps);
+            else if (control.control==Control::lyricTiming)
+                adjustLyricSetting(Control::lyricTiming,-steps);
             return 0;
         }
         if (control.control==Control::lyric) {
             if (steps && lyrics_.timed && timing) adjustLyrics(lyricDelay_-steps*100);
+            else if (steps && ui_.sideLyrics && shifted) adjustLyricSetting(Control::lyricSize,steps);
             else if (steps) scrollLyrics(-steps);
             return 0;
         }
@@ -369,14 +404,28 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     }
     case WM_CONTEXTMENU: {
         if (drag_.active()) {endDrag(false);return 0;}
-        if (mini_ || panel_>=Panel::confirm) return 0;
+        if (panel_>=Panel::confirm) return 0;
         POINT screen{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
         Point pos{ui_.list.cx(),ui_.list.cy()};
         Hit target=focus_;
-        if (screen.x!=-1 || screen.y!=-1) {
+        const bool pointer=screen.x!=-1 || screen.y!=-1;
+        if (pointer) {
             ScreenToClient(window_,&screen);
             pos={screen.x/scale_,screen.y/scale_};
             target=hit(pos);
+        }
+        if (target.control==Control::theme) {
+            SetFocus(window_);
+            openPanel(Panel::fonts);
+            return 0;
+        }
+        if (target.control==Control::play) {
+            SetFocus(window_);
+            openPanel(Panel::hotkeys);
+            return 0;
+        }
+        if (mini_) return 0;
+        if (pointer) {
             if (target.control==Control::lyric || target.control==Control::lyricMenu) {
                 lyricOptions();
                 return 0;
@@ -388,11 +437,20 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         return 0;
     }
     case WM_ACTIVATE:
+        if (!onFloating && LOWORD(wParam)!=WA_INACTIVE && retryHotkeys_ && !closing_) retryPlaybackHotkeys();
         if (LOWORD(wParam)==WA_INACTIVE && drag_.active()) endDrag(false);
         if (!floating_.window && LOWORD(wParam)==WA_INACTIVE && panel_!=Panel::none && panel_<Panel::confirm)
             openPanel(Panel::none);
         break;
     case WM_COMMAND:
+        if (lParam && HIWORD(wParam)==EN_CHANGE &&
+            (reinterpret_cast<HWND>(lParam)==edit_ || reinterpret_cast<HWND>(lParam)==searchEdit_))
+            styleInput(reinterpret_cast<HWND>(lParam),false);
+        if (edit_ && reinterpret_cast<HWND>(lParam)==edit_ && panel_==Panel::fonts) {
+            if (HIWORD(wParam)==EN_CHANGE) filterFonts(editorText());
+            if (HIWORD(wParam)==EN_KILLFOCUS) PostMessageW(window_,editBlur,0,lParam);
+            return 0;
+        }
         if (edit_ && reinterpret_cast<HWND>(lParam)==edit_ && editingFrequency()) {
             if (HIWORD(wParam)==EN_CHANGE) {
                 updateFrequency();
@@ -419,11 +477,21 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         }
         break;
     case editBlur:
+        if (panel_==Panel::fonts && edit_ && reinterpret_cast<HWND>(lParam)==edit_ &&
+            GetFocus()!=edit_ && fontPanel_.query.empty()) {
+            closeEditor();
+            refreshSurface(floating_.window!=nullptr);
+        }
         if (editingFrequency() && reinterpret_cast<HWND>(lParam)==edit_ && GetFocus()!=edit_) finishFrequency(false);
         return 0;
     case editEsc:
     case editEnter:
         if (lParam && reinterpret_cast<HWND>(lParam)!=edit_) return 0;
+        if (panel_==Panel::fonts) {
+            if (message==editEsc) click({Control::fontClear});
+            else SetFocus(panelHost());
+            return 0;
+        }
         if (editingFrequency()) {
             if (message==editEnter && invalidFrequency()) {SetFocus(edit_);return 0;}
             finishFrequency(message==editEsc);
@@ -438,10 +506,37 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             else navigate(path);
         } else if (panel_==Panel::edit) acceptPopup();
         return 0;
-    case WM_KEYDOWN:
+    case WM_KILLFOCUS:
+        if (source==panelHost() && recordingKey_>=0) cancelRecording();
+        break;
+    case WM_KEYUP: case WM_SYSKEYUP:
+        if (panel_==Panel::hotkeys && source==panelHost()) {
+            if (recordingKey_>=0) refreshSurface(onFloating);
+            if (wParam==VK_MENU) return 0;
+        }
+        break;
+    case WM_SYSCHAR:
+        if (panel_==Panel::hotkeys && source==panelHost()) return 0;
+        break;
+    case WM_SYSKEYDOWN: case WM_KEYDOWN:
+        if (panel_==Panel::hotkeys && source==panelHost()) {
+            if (recordingKey_>=0) {
+                if (!(lParam & (1 << 30))) recordHotkey(static_cast<UINT>(wParam),hotkeys::modifiers());
+                return 0;
+            }
+            if (message==WM_KEYDOWN) {
+                if (wParam==VK_ESCAPE && !(lParam & (1 << 30))) cancelPopup();
+                return 0;
+            }
+        }
+        if (message==WM_SYSKEYDOWN) break;
         key(static_cast<UINT>(wParam), (lParam & (1 << 30)) != 0,source);
         return 0;
+    case WM_HOTKEY:
+        if (!onFloating && !closing_) playbackHotkey(wParam,lParam);
+        return 0;
     case WM_APPCOMMAND:
+        if (recordingKey_>=0) return TRUE;
         switch (GET_APPCOMMAND_LPARAM(lParam)) {
         case APPCOMMAND_MEDIA_NEXTTRACK: step(1); return TRUE;
         case APPCOMMAND_MEDIA_PREVIOUSTRACK: step(-1); return TRUE;
@@ -519,6 +614,15 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (player_.accepts(wParam)) failure(static_cast<HRESULT>(lParam));
         return 0;
     case WM_TIMER:
+        if (wParam==mistTimer) {updateMist();return 0;}
+        if (wParam==lyricHeaderTimer) {
+            fadeLyricHeader(GetTickCount64());
+            return 0;
+        }
+        if (wParam==lyricSlideTimer) {
+            advanceLyricSlide(std::chrono::steady_clock::now());
+            return 0;
+        }
         if (wParam==volumeTimer) {
             KillTimer(window_,volumeTimer);
             showWheelVolume_=false;
@@ -573,6 +677,10 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case WM_DESTROY:
         if (!closing_) saveSession();
         closing_=true;
+        syncMist(false);
+        stopLyricHeader();
+        resetLyricPage();
+        releasePlaybackHotkeys();
         releaseWindowIcons();
         stop();
         PostQuitMessage(0);

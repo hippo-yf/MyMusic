@@ -3,6 +3,7 @@
 #include "spectrum.h"
 #include "levels.h"
 #include "playlist_binary.h"
+#include "ui_fonts.h"
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
@@ -241,12 +242,29 @@ struct Session {
     std::filesystem::path directory;
     static constexpr int defaultTheme=11; // 石墨黑, using the saved palette index
     int lightTheme{}, darkTheme{defaultTheme};
+    UiFonts uiFonts;
     int spectrumBands{spectrum::initial};
     spectrum::Style spectrumStyle{spectrum::Style::mirror};
     bool showSpectrum{true},showLyrics{true},flatSpectrum{};
     static constexpr int minLyricSize=12,defaultLyricSize=16,maxLyricSize=30;
     static constexpr int minLyricSpacing=0,defaultLyricSpacing=4,maxLyricSpacing=20;
     int lyricSize{defaultLyricSize},lyricSpacing{defaultLyricSpacing};
+    bool lyricsPane{};
+    static constexpr int defaultSideSize=22,maxSideSize=64,defaultSideSpacing=12,maxSideSpacing=48;
+    int sideLyricSize{defaultSideSize},sideLyricSpacing{defaultSideSpacing};
+    static constexpr int defaultMistDensity=50,maxMistDensity=100,mistDensityStep=5;
+    static constexpr int defaultMistSpeed=10,maxMistSpeed=30; // tenths of normal speed
+    int mistDensity{defaultMistDensity},mistSpeed{defaultMistSpeed};
+    bool customMist() const {return mistDensity!=defaultMistDensity || mistSpeed!=defaultMistSpeed;}
+    int& lyricSetting(bool side,bool spacing) {
+        return side?(spacing?sideLyricSpacing:sideLyricSize):(spacing?lyricSpacing:lyricSize);
+    }
+    static constexpr int lyricLimit(bool side,bool spacing) {
+        return side?(spacing?maxSideSpacing:maxSideSize):(spacing?maxLyricSpacing:maxLyricSize);
+    }
+    bool customSidebar() const {
+        return lyricsPane || sideLyricSize!=defaultSideSize || sideLyricSpacing!=defaultSideSpacing || customMist();
+    }
     float coverSplit{}; // Bottom edge as a fraction of the client height, zero for automatic layout.
     bool customLayout() const { return coverSplit!=0 || lyricSpacing!=defaultLyricSpacing; }
     int spectrumHeight{spectrum::mainHeight.initial};
@@ -298,7 +316,7 @@ public:
 private:
     Playlist& insertDefault(Playlist list,size_t preceding);
     bool loadText(std::istream& in,const std::filesystem::path& file);
-    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout };
+    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts };
     PlaylistEncoding playlistEncoding() const;
     int nextId_ = 1;
     std::optional<Bands> initialEqSource_;

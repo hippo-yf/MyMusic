@@ -1,5 +1,6 @@
 #pragma once
 #include "graphics.h"
+#include "hotkeys.h"
 #include "imports.h"
 #include "player.h"
 #include "monitor.h"
@@ -14,20 +15,24 @@ LRESULT CALLBACK playerWindowProc(HWND,UINT,WPARAM,LPARAM);
 enum class Control {
     none, sound, mute, volume, matchVolume, splitter, coverGrip, seek, spectrumToggle, lyricToggle, visualizer, mode, previous, play, next, speed,
     search, searchClear, searchBox, add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
+    listTab, lyricsTab,
     lyricMenu, lyric, scrollbar, locateTrack, row, remove, group, groupPlay, groupSort, groupMore, groupAdd,
     panelBody, dismiss, rateSlider, ratePreset, keepPitch, spectrumSlider, spectrumHeight, spectrumWidth, spectrumPreset, spectrumStyle, spectrumShape,
     band, eqCount, eqFrequency, eqSliders, eqCurve, eqInterpolation, eqFilter, eqPoint, eqInsert, eqLeft, eqRight,
     eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
-    color, choice, sortAsc, sortDesc, lyricSize, lyricSpacing, projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
+    color, themePage, fontPage, fontChinese, fontEnglish, fontScroll, fontDefaults, fontSearch, fontClear,
+    hotkeyField, hotkeySwitch, hotkeyReset, hotkeyDefaults,
+    choice, sortAsc, sortDesc, lyricSize, lyricSpacing, lyricTiming, mistDensity, mistSpeed,
+    projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
     browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine
 };
-enum class Panel { none, rate, eq, colors, volume, spectrum, commands, confirm, info, about, edit, picker };
+enum class Panel { none, rate, eq, colors, fonts, volume, spectrum, hotkeys, commands, confirm, info, about, edit, picker };
 inline constexpr std::array sortIcons{Icon::letter,Icon::number,Icon::fileSize,Icon::calendar,Icon::artist,Icon::album,Icon::clock,Icon::shuffle};
 static_assert(sortIcons.size()==sortNames.size());
 std::wstring sortLabel(TrackSort order);
 enum class Action { start, details, sortNumbers, sortAlbum, refreshAlbum, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
                     togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset, discardExit,
-                    chooseLyrics, automaticLyrics, reloadLyrics, lyricSize, lyricSpacing, earlierLyrics, laterLyrics, resetLyrics };
+                    chooseLyrics, automaticLyrics, reloadLyrics, lyricSize, lyricSpacing, lyricTiming, mistDensity, mistSpeed };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
     static constexpr float sortHeader=42;
@@ -175,6 +180,9 @@ struct Layout {
     static constexpr int minWidth=minPlayerWidth+minListWidth, minHeight=400;
     static float clampSplit(float width,float x);
     bool hasList() const { return list.width()>0; }
+    bool hasSidebar() const { return sideLyrics || hasList(); }
+    bool sideLyrics{};
+    Rect lyricHeader() const {return {split,0,width,headerY+30};}
     bool stackedRows() const { return list.width()<260; }
     float trackMarkX() const { return list.left+(stackedRows()?18.f:34.f); }
     bool singleLyric{};
@@ -186,6 +194,9 @@ struct Layout {
     Rect playerRect(Control c) const { return (*this)[c].scaled(1.f/playerScale); }
     float lyricFont{},lyricContextFont{};
     Rect art, title, artist, list, panel, panelClose, rateBar;
+    struct ShortcutRow { Rect field, toggle, reset; };
+    std::array<ShortcutRow,hotkeys::count> shortcuts{};
+    Rect shortcutDefaults;
     std::array<Rect,2> aboutLinks{};
     Rect updateBtn;
     Rect acceptBtn,cancelBtn,retryBtn,saveCopyBtn,editBox,browser,places,upBtn,currentBtn,checkBox;
@@ -209,6 +220,8 @@ struct Layout {
     std::array<Rect,5> eqTags{};
     Rect eqSaveBtn,eqSaveAsBtn,eqRenameBtn,eqDeleteBtn,eqPrevBtn,eqNextBtn;
     std::array<Rect, std::size(themes)> colors{};
+    Rect themePage,fontPage,fontDefaults,fontSearch;
+    std::array<Rect,2> fontLists{};
     std::array<float,2> themeHeadings{};
     std::array<Rect, static_cast<size_t>(Control::row)> bounds{};
     Rect& operator[](Control c) { return bounds[static_cast<size_t>(c)]; }
@@ -237,6 +250,7 @@ public:
     ~App();
     int initialShow(int show) const;
     void start(Paths files);
+    void enablePlaybackHotkeys();
     static constexpr ULONG_PTR launchTag=0x4D4D4F50; // MMOP
     bool isMini() const { return mini_; }
     bool playlistHidden() const { return lib_.session.playlistHidden(); }
@@ -252,6 +266,22 @@ private:
     void updateWindowIcons(UINT dpi);
     void publishWindowIcons();
     void releaseWindowIcons();
+    hotkeys::Bindings playbackHotkeys_=hotkeys::defaults;
+    std::array<bool,hotkeys::count> hotkeyRegistered_{};
+    std::filesystem::path hotkeyFile_;
+    bool retryHotkeys_{};
+    int recordingKey_=-1, hotkeyIssue_=-1;
+    std::wstring hotkeyError_;
+    void installHotkeys(const hotkeys::Bindings& keys);
+    void retryPlaybackHotkeys();
+    void releasePlaybackHotkeys();
+    void playbackHotkey(WPARAM id,LPARAM chord);
+    void changeHotkeys(hotkeys::Bindings keys,int index);
+    void hotkeyClick(Hit target);
+    void recordHotkey(UINT key,UINT modifiers);
+    void cancelRecording();
+    void drawHotkeys();
+    std::wstring shortcutTip(hotkeys::Action action) const;
     Graphics g_;
     Player player_;
     Imports imports_;
@@ -265,6 +295,8 @@ private:
     Picker picker_;
     HWND edit_{};
     HFONT editFont_{};
+    HWND textInput(HWND parent,const wchar_t* text,DWORD style);
+    void styleInput(HWND input,bool theme);
     HWND searchEdit_{};
     HFONT searchFont_{};
     int searchFontHeight_{};
@@ -360,7 +392,7 @@ private:
     void closeFloating();
     void positionEditor(bool moveOnly=false);
     static constexpr UINT_PTR clockTimer = 1, tipTimer = 2, noticeTimer = 3, cacheTimer=4, dragTimer=5, spectrumTimer=6,
-                              lyricTimer=7,sortTimer=8,volumeTimer=9;
+                              lyricTimer=7,sortTimer=8,volumeTimer=9,lyricSlideTimer=10,lyricHeaderTimer=11,mistTimer=12;
 
     void refresh() {
         InvalidateRect(window_,nullptr,FALSE);
@@ -373,6 +405,25 @@ private:
     const Theme& palette() const { return themes[lib_.theme]; }
     Color onAccent() const { return palette().dark() ? palette().paper : 0xFFFFFF; }
     void selectTheme(int index);
+    struct FontPanel {
+        static constexpr float rowHeight=29;
+        FontLists lists;
+        std::array<std::vector<int>,2> matches;
+        std::wstring query;
+        std::array<float,2> scroll{};
+        int active=UiFonts::chinese;
+        float grab{};
+        float limit(Rect rect,int script) const;
+        Rect thumb(Rect rect,int script) const;
+    } fontPanel_;
+    void openFonts();
+    void filterFonts(std::wstring query);
+    void drawFonts();
+    Hit fontHit(Point p) const;
+    void scrollFonts(int script,float position);
+    void chooseFont(int script,int index);
+    void fontKey(UINT key);
+    void applyFonts(const UiFonts& fonts,bool refreshInstalled=false);
     void drawSwatch(Point point, const Theme& theme, Color background, float radius, bool checked=false);
     bool playing() const { return opening_ ? playOnOpen_ : playback_.playing; }
     double duration();
@@ -389,10 +440,15 @@ private:
     void positionSearch();
     static LRESULT CALLBACK searchProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
     void draw(const RECT& dirty);
-    void compose(bool listOnly=false);
+    bool canDrawPartial(bool listOnly=false,bool mistOnly=false) const;
+    void compose(bool listOnly=false,bool mistOnly=false);
     Rect listBounds() const { return {ui_.split+4,0,ui_.width,ui_.height}; }
     void drawPlayer();
     void drawList();
+    void drawSidebarTabs();
+    void drawTopControls();
+    void drawLyricBackground(float opacity=1);
+    RECT mistBounds() const;
     void drawAlbumRow(int index,const Playlist& album);
     void drawDrag();
     DropTarget dropTarget(Point p);
@@ -444,6 +500,54 @@ private:
     bool lyricLoading_{};
     int64_t lyricPaintTime_{};
     bool lyricOverflow_{};
+    struct LyricRow {
+        int line,part;
+        UINT begin,end;
+    };
+    struct LyricPage {
+        struct Slide {
+            std::vector<LyricRow> rows;
+            std::chrono::steady_clock::time_point start;
+            float fromTop{},toTop{},fromFocus{},progress{},windSpan{};
+            bool active() const {return !rows.empty();}
+        } slide;
+        std::vector<LyricRow> rows;
+        std::vector<UINT> centerBreaks;
+        int center=-1,part=-1,capacity{};
+        float width{},height{},step{},font{},top{},focusY{};
+        const auto& visibleRows() const {return slide.active()?slide.rows:rows;}
+        float displayedTop() const;
+        float displayedFocus() const;
+        int rowAt(float y) const;
+    } lyricPage_;
+    int lyricBrowsePart_{};
+    struct MistMotion {
+        MistField field;
+        std::chrono::steady_clock::time_point last{};
+        UINT period{};
+    } mist_;
+    bool canAnimateMist() const {
+        return ui_.sideLyrics && !closing_ && lib_.session.mistDensity>0 && lib_.session.mistSpeed>0;
+    }
+    void syncMist(bool visible);
+    void updateMist();
+    ULONGLONG lyricHeaderDeadline_{};
+    float headerOpacity_{1};
+    static bool headerControl(Control id);
+    float lyricHeaderOpacity() const;
+    void revealLyricHeader();
+    void stopLyricHeader();
+    void fadeLyricHeader(ULONGLONG now);
+    bool lyricsVisible() const;
+    void showLyricsPane(bool right);
+    bool sideMenuVisible() const;
+    void syncLyricPane(bool wasVisible);
+    enum class LyricPaint { rows,word,mist };
+    void drawSideLyrics(LyricPaint paint=LyricPaint::rows);
+    bool arrangeLyricPage(int center,float position,bool animate);
+    void resetLyricPage();
+    void advanceLyricSlide(std::chrono::steady_clock::time_point now);
+    int lyricRowAt(Point point) const;
     int lyricRows();
     void toggleLyrics();
     void loadLyrics(std::optional<std::filesystem::path> selected=std::nullopt);
@@ -476,7 +580,7 @@ private:
     void stop(bool switching=false);
     void failure(HRESULT hr);
     void step(int direction, bool automatic = false);
-    void toggle();
+    void toggle(bool allowPicker=true);
     void seek(double seconds);
     void setRate(double speed,bool keepPitch);
     void setRate(double speed) { setRate(speed,lib_.keepPitch); }
@@ -502,6 +606,7 @@ private:
     void changeEqPage(int delta);
     void commitPreset(Action action);
     void setVolume(double level);
+    void adjustVolume(double delta);
     void toast(std::wstring text);
     void scrollTo(float offset);
     int rowIndex(Row row) const;

@@ -34,6 +34,7 @@ void App::placeMini(int x,int y) {
 
 void App::togglePlaylist() {
     if (mini_ || drag_.active()) return;
+    const bool wasVisible=lyricsVisible();
     if (!floating_.window) openPanel(Panel::none);
     hover_=focus_=pressed_={};
     if (GetCapture()==window_) ReleaseCapture();
@@ -68,8 +69,7 @@ void App::togglePlaylist() {
     SetWindowPos(window_,nullptr,area.left,area.top,area.right-area.left,area.bottom-area.top,
                  SWP_NOZORDER|SWP_NOACTIVATE);
     if (maximize) ShowWindow(window_,SW_MAXIMIZE);
-    layout();
-    refresh();
+    syncLyricPane(wasVisible);
 }
 
 void App::restoreSession() {

@@ -21,10 +21,18 @@ Rect optionBox(Rect r,int i,const Popup& popup) {
 Control lyricControl(Action action) {
     if (action==Action::lyricSize) return Control::lyricSize;
     if (action==Action::lyricSpacing) return Control::lyricSpacing;
+    if (action==Action::mistDensity) return Control::mistDensity;
+    if (action==Action::mistSpeed) return Control::mistSpeed;
+    if (action==Action::lyricTiming) return Control::lyricTiming;
     return Control::none;
 }
-Rect sizeButton(Rect row,int change) {
-    return box(row.right-58+change*34,row.cy(),32,row.height());
+Rect lyricButton(Rect row,int change) {
+    // Align the columns and leave room for a signed offset up to +60.0s.
+    return box(row.right-62+change*38,row.cy(),change?30.f:44.f,row.height());
+}
+bool timingEnabled(bool timed,int delay,int change) {
+    if (!change) return true;
+    return timed && (change<0?delay>-lyrics::maxDelay:delay<lyrics::maxDelay);
 }
 LRESULT CALLBACK editorProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
     if (msg==WM_KEYDOWN && (wp==VK_RETURN || wp==VK_ESCAPE)) {
@@ -55,11 +63,10 @@ void App::startEditor(std::wstring text) {
     closeEditor();
     auto parent=editorParent();
     if (!parent) return;
-    edit_=CreateWindowExW(0,L"EDIT",text.c_str(),WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|(editingFrequency()?ES_CENTER:0),
-                          0,0,1,1,parent,nullptr,GetModuleHandleW(nullptr),nullptr);
+    edit_=textInput(parent,text.c_str(),WS_VISIBLE|(editingFrequency()?ES_CENTER:0));
     if (!edit_) {closeEditor();return;}
     SetWindowSubclass(edit_,editorProc,1,0);
-    SendMessageW(edit_,EM_SETLIMITTEXT,editingFrequency()?32:panel_==Panel::edit?80:32767,0);
+    SendMessageW(edit_,EM_SETLIMITTEXT,editingFrequency()?32:panel_==Panel::fonts?128:panel_==Panel::edit?80:32767,0);
     positionEditor();
     SetFocus(edit_);
     SendMessageW(edit_,EM_SETSEL,0,-1);
@@ -88,7 +95,10 @@ void App::positionPopup() {
         if (popup_.action==Action::chooseLyrics) {
             // Anchor to the pane rather than the changing lyric bounds so
             // repeated clicks and wheel steps stay over the same control.
-            if (ui_.hasList()) {
+            if (ui_.sideLyrics) {
+                x=ui_.split-width-6;
+                y+=20;
+            } else if (ui_.hasList()) {
                 x=ui_.split+6;
                 y-=height/2;
             } else {
@@ -191,12 +201,16 @@ void App::positionEditor(bool moveOnly) {
     }
     LOGFONTW font{};
     const LONG fontHeight=-std::lround((frequency?12:14)*scale);
-    if (!editFont_ || !GetObjectW(editFont_,sizeof(font),&font) || font.lfHeight!=fontHeight) {
+    const auto family=g_.uiFonts().family(frequency?UiFonts::english:UiFonts::chinese);
+    if (!editFont_ || !GetObjectW(editFont_,sizeof(font),&font) || font.lfHeight!=fontHeight ||
+        wcsncmp(font.lfFaceName,family,LF_FACESIZE-1)!=0) {
         auto old=editFont_;
         editFont_=CreateFontW(fontHeight,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+                              OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,
+                              family);
         SendMessageW(edit_,WM_SETFONT,reinterpret_cast<WPARAM>(editFont_),FALSE);
         if (old) DeleteObject(old);
+        styleInput(edit_,true);
     }
     const int width=std::lround((b.width()-(frequency?8:20))*scale),height=std::lround((frequency?17:21)*scale);
     if (auto parent=floating_.editWindow) {
@@ -214,7 +228,7 @@ void App::windowMenu(Point pos) {
     popup_.anchor=pos;
     auto& items=popup_.options;
     if (!mini_) items.push_back({L"窗口置顶",Action::togglePin,pinned_});
-    if (!mini_) items.push_back({playlistHidden()?L"展开播放列表":L"收起播放列表",Action::togglePlaylist});
+    if (!mini_) items.push_back({playlistHidden()?L"展开右栏":L"收起右栏",Action::togglePlaylist});
     items.push_back({mini_?L"恢复主窗口":L"小窗模式",Action::toggleMini});
     items.push_back({L"最小化",Action::minimize});
     if (!mini_) items.push_back({IsZoomed(window_)?L"还原":L"最大化",Action::maximize});
@@ -264,8 +278,11 @@ Hit App::popupHit(Point point) {
             if (popup_.action==Action::sortAlbum && static_cast<SortField>(i)!=SortField::random)
                 return {point.x<sortButton(row,true).left-2?sortAsc:sortDesc,i};
             if (const auto setting=lyricControl(popup_.options[i].action);setting!=none) {
-                for (int change=-1;change<=1;++change)
-                    if (sizeButton(row,change).contains(point)) return {setting,change};
+                for (int change=-1;change<=1;++change) {
+                    if (!lyricButton(row,change).contains(point)) continue;
+                    if (setting==lyricTiming && !timingEnabled(lyrics_.timed,lyricDelay_,change)) return {panelBody};
+                    return {setting,change};
+                }
                 return {panelBody};
             }
             return {choice,i};
@@ -330,7 +347,6 @@ void App::runOption(int index,bool descending) {
     }
     switch (action) {
     case Action::chooseLyrics: case Action::automaticLyrics: case Action::reloadLyrics:
-    case Action::earlierLyrics: case Action::laterLyrics: case Action::resetLyrics:
         lyricAction(action);break;
     case Action::togglePin: click({Control::pin});break;
     case Action::togglePlaylist: togglePlaylist();break;
@@ -448,7 +464,8 @@ void App::popupClick(Hit hit) {
     }
     case choice: runOption(hit.index);break;
     case sortAsc: case sortDesc: runOption(hit.index,hit.control==sortDesc);break;
-    case lyricSize: case lyricSpacing:
+    case lyricSize: case lyricSpacing: case lyricTiming: case mistDensity: case mistSpeed:
+        if (hit.control==lyricTiming && !hit.index) break; // Double-click resets the offset.
         adjustLyricSetting(hit.control,hit.index);
         break;
     case cancel: cancelPopup();break;
@@ -586,20 +603,24 @@ void App::drawPopup() {
             }
             bool hot=hover_==Hit{Control::choice,i} || (hover_.control!=Control::choice && popup_.highlight==i);
             if (const auto setting=lyricControl(opt.action);setting!=Control::none) {
-                const bool spacing=setting==Control::lyricSpacing;
-                const auto value=spacing?lib_.session.lyricSpacing:lib_.session.lyricSize;
-                const int low=spacing?Session::minLyricSpacing:Session::minLyricSize;
-                const int high=spacing?Session::maxLyricSpacing:Session::maxLyricSize;
                 if (hot) g_.fill(b,t.hover,8);
+                const bool density=setting==Control::mistDensity,speed=setting==Control::mistSpeed;
+                const bool spacing=setting==Control::lyricSpacing,timing=setting==Control::lyricTiming;
+                auto& s=lib_.session;
+                const int value=timing?lyricDelay_:density?s.mistDensity:speed?s.mistSpeed:s.lyricSetting(ui_.sideLyrics,spacing);
+                const int low=density || speed?0:spacing?Session::minLyricSpacing:Session::minLyricSize;
+                const int high=density?Session::maxMistDensity:speed?Session::maxMistSpeed:Session::lyricLimit(ui_.sideLyrics,spacing);
+                const auto label=timing?decimalLabel(value/1000.,1,value>0)+L"s":
+                                 speed?decimalLabel(value*.1,1)+L"×":std::to_wstring(value)+(density?L"%":L"");
                 g_.text(opt.label,{b.left+14,b.top,b.left+82,b.bottom},14,t.ink);
                 for (int change=-1;change<=1;++change) {
-                    const auto slot=sizeButton(b,change);
+                    const auto slot=lyricButton(b,change);
                     const bool over=hover_==Hit{setting,change};
-                    const bool disabled=value+change<low || value+change>high;
+                    const bool disabled=timing?!timingEnabled(lyrics_.timed,value,change):value+change<low || value+change>high;
                     const auto ink=disabled?t.secondary:over?onAccent():t.accent;
                     const float x=slot.cx(),y=slot.cy();
-                    if (change || over) g_.fill(box(x,y,28,26),disabled?t.hover:over?t.accent:t.light,7);
-                    if (!change) g_.text(std::to_wstring(value),slot,14,over?ink:t.ink,600,center);
+                    if (change || over) g_.fill(box(x,y,change?28:slot.width()-4,26),disabled?t.hover:over?t.accent:t.light,7);
+                    if (!change) g_.text(label,slot,timing || density || speed?13.f:14.f,over?ink:t.ink,600,center);
                     else {
                         g_.line({x-5,y},{x+5,y},ink);
                         if (change>0) g_.line({x,y-5},{x,y+5},ink);

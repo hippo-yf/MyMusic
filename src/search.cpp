@@ -6,17 +6,19 @@
 void App::openSearch() {
     if (mini_) toggleMini();
     if (playlistHidden()) togglePlaylist();
+    if (lib_.session.lyricsPane) showLyricsPane(false);
     if (panel_!=Panel::none) openPanel(Panel::none);
     if (!searchEdit_) {
-        searchEdit_=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|ES_AUTOHSCROLL,
-                                    0,0,1,1,window_,nullptr,GetModuleHandleW(nullptr),nullptr);
+        searchEdit_=textInput(window_,L"",0);
         if (!searchEdit_) return;
         SetWindowSubclass(searchEdit_,searchProc,1,reinterpret_cast<DWORD_PTR>(this));
-        // The font survives closing search, but each new EDIT starts with the
+        // The font survives closing search, but each new input starts with the
         // system font. Bind the cached font before layout checks for DPI changes.
-        if (searchFont_) SendMessageW(searchEdit_,WM_SETFONT,reinterpret_cast<WPARAM>(searchFont_),FALSE);
+        if (searchFont_) {
+            SendMessageW(searchEdit_,WM_SETFONT,reinterpret_cast<WPARAM>(searchFont_),FALSE);
+            styleInput(searchEdit_,true);
+        }
         SendMessageW(searchEdit_,EM_SETLIMITTEXT,256,0);
-        SendMessageW(searchEdit_,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"搜索歌曲或专辑"));
         layout();
     }
     focus_={};
@@ -74,12 +76,13 @@ void App::positionSearch() {
     if (!searchFont_ || height!=searchFontHeight_) {
         auto font=CreateFontW(-height,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH,L"Microsoft YaHei UI");
+                              DEFAULT_PITCH,g_.uiFonts().family(UiFonts::chinese));
         if (font) {
             SendMessageW(searchEdit_,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
             if (searchFont_) DeleteObject(searchFont_);
             searchFont_=font;
             searchFontHeight_=height;
+            styleInput(searchEdit_,true);
         }
     }
     const int x=std::lround((field.left+10)*scale_);
@@ -96,6 +99,25 @@ void App::positionSearch() {
 
 LRESULT CALLBACK App::searchProc(HWND hwnd,UINT message,WPARAM key,LPARAM data,UINT_PTR,DWORD_PTR context) {
     auto& app=*reinterpret_cast<App*>(context);
+    // Rich Edit has no cue banner. Paint the hint without inserting it into
+    // the query or shifting the native caret and selection.
+    if ((message==WM_PAINT || message==WM_PRINTCLIENT) && app.searchFont_ && !GetWindowTextLengthW(hwnd)) {
+        const auto result=DefSubclassProc(hwnd,message,key,data);
+        const auto dc=key?reinterpret_cast<HDC>(key):GetDC(hwnd);
+        if (dc) {
+            const int saved=SaveDC(dc);
+            RECT r{};
+            GetClientRect(hwnd,&r);
+            const auto color=app.palette().secondary;
+            SetBkMode(dc,TRANSPARENT);
+            SetTextColor(dc,RGB(color>>16,color>>8,color));
+            SelectObject(dc,app.searchFont_);
+            DrawTextW(dc,L"搜索歌曲或专辑",-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+            RestoreDC(dc,saved);
+            if (!key) ReleaseDC(hwnd,dc);
+        }
+        return result;
+    }
     if (message==WM_KEYDOWN) {
         const bool ctrl=GetKeyState(VK_CONTROL)<0;
         if (ctrl && (key=='A' || key=='F')) {

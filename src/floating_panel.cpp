@@ -8,8 +8,8 @@ constexpr wchar_t panelClass[]=L"MyMusic.FloatingPanel";
 }
 
 bool App::movablePanel() const {
-    return panel_==Panel::colors || panel_==Panel::eq || panel_==Panel::rate ||
-           panel_==Panel::spectrum || panel_>=Panel::confirm;
+    return panel_==Panel::colors || panel_==Panel::fonts || panel_==Panel::eq || panel_==Panel::rate ||
+           panel_==Panel::spectrum || panel_==Panel::hotkeys || panel_>=Panel::confirm;
 }
 
 bool App::panelTitle(Point p,Hit target) const {
@@ -250,6 +250,7 @@ LRESULT CALLBACK App::floatingProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
     case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_SETCURSOR:
     case WM_COMMAND: case WM_CTLCOLOREDIT: case WM_KEYDOWN: case WM_APPCOMMAND:
+    case WM_SYSKEYDOWN: case WM_SYSCHAR: case WM_KEYUP: case WM_SYSKEYUP: case WM_KILLFOCUS:
     case editEnter: case editEsc:
         return app->handle(msg,wp,lp,hwnd);
     }

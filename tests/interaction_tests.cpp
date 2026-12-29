@@ -89,6 +89,152 @@ public:
     ~ViewTest() {
         if (IsWindow(window)) SetWindowLongPtrW(window,GWLP_USERDATA,0);
     }
+    void playbackHotkeys() {
+        // Exercise real registrations without competing with a running MyMusic.
+        using namespace hotkeys;
+        const Bindings testKeys{{{VK_F13},{VK_F14},{VK_F15},{VK_F16},{VK_F17}}};
+        app.hotkeyFile_=app.statePath_.parent_path()/L"MyMusic.hotkeys";
+        auto press=[&](hotkeys::Action action) {
+            const auto& key=testKeys[action];
+            SendMessageW(window,WM_HOTKEY,action+1,MAKELPARAM(key.modifiers,key.key));
+            wait([&]{return !app.opening_;});
+        };
+        require(RegisterHotKey(nullptr,1,MOD_CONTROL|MOD_ALT,VK_F15),"reserve next-track shortcut");
+        app.installHotkeys(testKeys);
+        press(next);
+        require(app.retryHotkeys_ && lib.active()->current==0 && !app.playing(),"ignore unavailable hotkey");
+        press(play);
+        require(app.playing(),"available hotkeys work even with a conflict");
+        require(UnregisterHotKey(nullptr,1),"release conflicting shortcut");
+        SendMessageW(window,WM_ACTIVATE,WA_ACTIVE,0);
+        require(!app.retryHotkeys_,"reactivation retries unavailable shortcuts");
+        customizeHotkeys(testKeys);
+        ShowWindow(window,SW_SHOWMINNOACTIVE);
+        press(play);
+        require(!app.playing(),"pause while minimized");
+        press(play);
+        require(app.playing(),"resume while minimized");
+        press(next);
+        require(lib.active()->current==1 && app.playing(),"global next track");
+        press(previous);
+        require(lib.active()->current==0 && app.playing(),"global previous track");
+        press(volumeUp);
+        require(lib.volume==.05 && !app.showWheelVolume_,"global volume up without a minimized hint");
+        press(volumeDown);
+        press(volumeDown);
+        require(lib.volume==0,"global volume down stops at zero");
+        require(IsIconic(window) && !app.spectrumRunning_,"background playback keeps visuals suspended");
+        app.stop();
+        lib.clear();
+        app.updateRows();
+        press(play);
+        require(IsIconic(window) && app.panel_==Panel::none && !app.playing(),"empty library stays in the background");
+    }
+    void customizeHotkeys(const hotkeys::Bindings& original) {
+        using namespace hotkeys;
+        auto open=[&] {
+            const auto p=center(ui[C::play]);
+            POINT screen{std::lround(p.x*app.scale_),std::lround(p.y*app.scale_)};
+            ClientToScreen(window,&screen);
+            SendMessageW(window,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(window),MAKELPARAM(screen.x,screen.y));
+            require(app.panel_==Panel::hotkeys && app.floating_.window && app.drawFloatingPanel(),
+                    "right-click play opens themed floating shortcuts");
+        };
+        auto clickTool=[&](Rect rect) {
+            mouse(WM_LBUTTONDOWN,center(rect),true);
+            mouse(WM_LBUTTONUP,center(rect),true);
+        };
+        auto capturing=[] {
+            RAWINPUTDEVICE devices[16]{};
+            UINT count=16;
+            auto found=GetRegisteredRawInputDevices(devices,&count,sizeof(RAWINPUTDEVICE));
+            require(found!=UINT(-1),"query keyboard capture");
+            for (UINT i=0;i<found;++i) {
+                const auto& d=devices[i];
+                if (d.usUsagePage==1 && d.usUsage==6 && (d.dwFlags&RIDEV_NOHOTKEYS))
+                    return !d.hwndTarget && !(d.dwFlags&RIDEV_INPUTSINK);
+            }
+            return false;
+        };
+        open();
+        auto panel=app.panelHost();
+        clickTool(ui.shortcuts[play].field);
+        require(app.recordingKey_==play && capturing(),"click to record only in the foreground");
+        SendMessageW(window,WM_HOTKEY,next+1,MAKELPARAM(MOD_CONTROL|MOD_ALT,VK_F15));
+        require(app.hotkeyIssue_==play && lib.active()->current==0 && app.playbackHotkeys_==original,
+                "duplicate reports conflict instead of skipping during recording");
+        SendMessageW(panel,WM_KEYDOWN,VK_ESCAPE,0);
+        require(app.recordingKey_<0 && !capturing() && app.hotkeyError_.empty() && app.panel_==Panel::hotkeys,
+                "escape cancels only the pending edit");
+        clickTool(ui.shortcuts[volumeDown].field);
+        SendMessageW(panel,WM_KEYDOWN,'A',0);
+        require(app.hotkeyIssue_==volumeDown && app.playbackHotkeys_==original,"do not take over plain letters");
+        require(RegisterHotKey(nullptr,1,0,VK_F18),"reserve a new key in another registration");
+        SendMessageW(panel,WM_KEYDOWN,VK_F18,0);
+        require(app.hotkeyIssue_==volumeDown && app.hotkeyRegistered_[volumeDown] && app.playbackHotkeys_==original,
+                "conflicting shortcut preserves the old one");
+        require(UnregisterHotKey(nullptr,1),"release new key");
+        SendMessageW(panel,WM_KEYDOWN,VK_F18,0);
+        require(app.recordingKey_<0 && app.shortcutTip(volumeDown)==L"F18","new key and tooltip applied");
+        clickTool(ui.shortcuts[volumeUp].field);
+        // Only this test thread's keyboard state changes. Send no desktop input.
+        BYTE saved[256]{},simulated[256]{};
+        require(GetKeyboardState(saved),"read thread keyboard state");
+        simulated[VK_CONTROL]=simulated[VK_SHIFT]=0x80;
+        require(SetKeyboardState(simulated),"simulate local modifiers");
+        SendMessageW(panel,WM_KEYDOWN,VK_F18,0);
+        require(SetKeyboardState(saved),"restore thread keyboard state");
+        require(app.hotkeyRegistered_[volumeUp] && app.shortcutTip(volumeUp)==L"Ctrl+Shift+F18",
+                "different modifiers on the same key are independent");
+        simulated[VK_SHIFT]=0;
+        simulated[VK_MENU]=0x80;
+        require(SetKeyboardState(simulated),"simulate Ctrl+Alt");
+        SendMessageW(window,WM_KEYDOWN,VK_UP,0);
+        require(SetKeyboardState(saved),"restore thread modifiers");
+        require(lib.volume==0,"unbound Ctrl+Alt+Up does not become a local arrow key");
+        SendMessageW(window,WM_HOTKEY,volumeUp+1,MAKELPARAM(MOD_CONTROL|MOD_ALT,VK_F16));
+        require(lib.volume==0,"ignore stale notification after changing a shortcut");
+        SendMessageW(window,WM_HOTKEY,volumeUp+1,MAKELPARAM(MOD_CONTROL|MOD_SHIFT,VK_F18));
+        require(lib.volume==.05,"custom volume-up shortcut applied immediately");
+        SendMessageW(window,WM_HOTKEY,volumeDown+1,MAKELPARAM(0,VK_F18));
+        require(lib.volume==0,"custom volume-down shortcut applied immediately");
+        app.showWheelVolume_=false;
+        clickTool(ui.shortcuts[previous].toggle);
+        require(!app.hotkeyRegistered_[previous] && !app.playbackHotkeys_[previous].enabled,"disable just one shortcut");
+        const auto expected=app.playbackHotkeys_;
+        app.releasePlaybackHotkeys();
+        app.playbackHotkeys_=defaults;
+        app.enablePlaybackHotkeys();
+        require(expected==app.playbackHotkeys_ && !app.hotkeyRegistered_[previous] && app.hotkeyRegistered_[volumeUp],
+                "portable shortcuts and enabled flags reload");
+        clickTool(ui.shortcuts[previous].toggle);
+        require(app.hotkeyRegistered_[previous],"reenable shortcut");
+        clickTool(ui.shortcuts[play].field);
+        SendMessageW(panel,WM_KILLFOCUS,0,0);
+        require(app.recordingKey_<0 && !capturing(),"leaving the panel ends recording");
+        {
+            const auto before=app.playbackHotkeys_;
+            winrt::handle locked{CreateFileW(app.hotkeyFile_.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                                            OPEN_EXISTING,0,nullptr)};
+            require(locked.get()!=INVALID_HANDLE_VALUE,"lock shortcuts file");
+            clickTool(ui.shortcuts[next].toggle);
+            require(app.hotkeyIssue_==next && app.hotkeyRegistered_[next] && app.playbackHotkeys_==before,
+                    "failed save rolls back the live key and switch");
+        }
+        clickTool(ui.shortcuts[play].reset);
+        require(app.hotkeyRegistered_[play] && (app.playbackHotkeys_[play]==defaults[play] ||
+                (app.hotkeyIssue_==play && app.playbackHotkeys_[play]==original[play])),
+                "single reset uses the default or reports an occupied key");
+        clickTool(ui.shortcutDefaults);
+        require(app.playbackHotkeys_==defaults,"reset all shortcuts");
+        app.changeHotkeys(original,-1);
+        SendMessageW(panel,WM_KEYDOWN,VK_ESCAPE,0);
+        app.toggleMini();
+        open();
+        require(ui.panel.width()>=350 && ui.panel.height()>ui.height,"full controls from the mini player");
+        SendMessageW(app.panelHost(),WM_CLOSE,0,0);
+        app.toggleMini();
+    }
     void manyFolders(const fs::path& dir) {
         // Pass the Win32 multiple-wait limit, trigger a change in the last
         // directory, then change it again to verify that its wait is rearmed.
@@ -373,9 +519,19 @@ int main() {
     HWND hwnd{};
     try {
         require(RegisterClassW(&wc),"register hidden window");
-        hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,L"",WS_POPUP,0,0,856,584,
-                             nullptr,nullptr,wc.hInstance,nullptr);
-        require(hwnd,"create hidden window");
+        auto createWindow=[&] {
+            hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,L"",WS_POPUP,0,0,856,584,
+                                 nullptr,nullptr,wc.hInstance,nullptr);
+            require(hwnd,"create hidden window");
+        };
+        createWindow();
+        ViewTest(hwnd,dir).playbackHotkeys();
+        for (int key:{VK_F13,VK_F14,VK_F15,VK_F16,VK_F17}) {
+            require(RegisterHotKey(nullptr,key,MOD_CONTROL|MOD_ALT,key),"destroying player frees shortcut");
+            UnregisterHotKey(nullptr,key);
+        }
+        DestroyWindow(hwnd);
+        createWindow();
         ViewTest test(hwnd,dir);
         test.manyFolders(dir);
         test.cachedCovers();

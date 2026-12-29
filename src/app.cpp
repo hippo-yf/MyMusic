@@ -28,6 +28,7 @@ App::App(HWND window,std::array<HICON,2> classIcons)
 }
 
 App::~App() {
+    releasePlaybackHotkeys();
     if (searchEdit_) DestroyWindow(searchEdit_);
     if (searchFont_) DeleteObject(searchFont_);
     closeEditor();
@@ -80,8 +81,8 @@ void App::selectTheme(int index) {
     lib_.theme=std::clamp(index,0,static_cast<int>(std::size(themes))-1);
     auto& s=lib_.session;
     (palette().dark()?s.darkTheme:s.lightTheme)=lib_.theme;
-    if (edit_) InvalidateRect(edit_,nullptr,TRUE);
-    if (searchEdit_) InvalidateRect(searchEdit_,nullptr,TRUE);
+    if (edit_) styleInput(edit_,true);
+    if (searchEdit_) styleInput(searchEdit_,true);
     updateWindowIcons(GetDpiForWindow(window_));
 }
 
@@ -93,6 +94,7 @@ void App::start(Paths files) {
     if (!valid(s.lightTheme) || themes[s.lightTheme].dark()) s.lightTheme=0;
     if (!valid(s.darkTheme) || !themes[s.darkTheme].dark()) s.darkTheme=Session::defaultTheme;
     selectTheme(valid(lib_.theme)?lib_.theme:Session::defaultTheme);
+    g_.setFonts(s.uiFonts);
     restoreSession();
     rebuild();
     const bool explicitFiles=!files.empty();
@@ -406,7 +408,7 @@ void App::step(int direction, bool automatic) {
     }
 }
 
-void App::toggle() {
+void App::toggle(bool allowPicker) {
     pendingPlay_.clear();
     if (!lib_.current()) {
         auto group = lib_.find(lib_.targetId);
@@ -414,7 +416,7 @@ void App::toggle() {
         else {
             auto it=std::find_if(lib_.groups.begin(),lib_.groups.end(),[](const auto& list){return list.size()>0;});
             if (it!=lib_.groups.end()) playGroup(it->id);
-            else choose(false);
+            else if (allowPicker) choose(false);
         }
     } else if (opening_) {
         playOnOpen_ = !playOnOpen_;
@@ -434,6 +436,7 @@ void App::toggle() {
 
 void App::seek(double seconds) {
     if (duration() <= 0) return;
+    if (ui_.sideLyrics) resetLyricPage();
     if (lyrics_.timed) lyricBrowse_=-1;
     seconds = std::clamp(seconds, 0., duration());
     if (opening_) pendingSeek_ = seconds;
@@ -485,6 +488,16 @@ bool App::setBands(Bands bands) {
         refreshSurface(true);
     else refresh();
     return true;
+}
+
+void App::adjustVolume(double delta) {
+    if (!mini_ && !IsIconic(window_) && (panel_==Panel::none || floating_.window)) {
+        showTip_=false;
+        KillTimer(window_,tipTimer);
+        showWheelVolume_=true;
+        SetTimer(window_,volumeTimer,900,nullptr);
+    }
+    setVolume(lib_.volume+delta);
 }
 
 void App::setVolume(double level) {

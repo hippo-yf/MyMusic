@@ -85,6 +85,8 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     frozenRow=-1;
     trackNumber={};
     list = {};
+    sideLyrics=!compact && !session.playlistHidden() && session.lyricsPane;
+    if (sideLyrics) lyricRows=0; // The left pane gets its entire cover and control area back.
     panel = {};
     coverScale=playerScale=1;
     minCoverBottom=maxCoverBottom=0;
@@ -169,7 +171,7 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         }
         if (open==Panel::spectrum && !detached) spectrumPopup(w/2,h/2,w-16,116);
         if (open==Panel::volume) volumePopup(w-77,h/2,h-16);
-        if (open==Panel::eq || open==Panel::rate || open==Panel::colors)
+        if (open==Panel::eq || open==Panel::rate || open==Panel::colors || open==Panel::fonts || open==Panel::hotkeys)
             arrangeTools(open,eqBands,presetCount,curveMode,true);
         b[seek] = {b[equalizer].right+12,bar-12,w-116,bar+12};
         return;
@@ -253,7 +255,16 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
     }
     headerY = tightList?66.f:76.f;
     emptyY = h/2+22;
-    if (!solo) list = tightList?Rect{split+8,94,w-12,h-12}:Rect{split+18,109,w-18,h-12};
+    if (!solo) {
+        const float left=split+(tightList?8:18),right=w-(tightList?12:18);
+        b[listTab]=box(left+41,headerY,82,36);
+        b[lyricsTab]=box(left+112,headerY,54,36);
+        if (!sideLyrics) {
+            // Keep both tabs stationary across views, even with the search field open.
+            if (w-split<412 || (searching && w-split<588)) headerY+=40;
+            list={left,headerY+(tightList?28:33),right,h-12};
+        }
+    }
     const bool tightCaption=solo?tightTop:tightList;
     const float actionsY=solo?(tightTop?52.f:61.f):21.f;
     const float captionStep=tightCaption?32.f:38.f;
@@ -322,7 +333,16 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
                       spectrumToggle,lyricToggle,equalizer,mode,previous,play,next,sound})
             b[id]=b[id].scaled(playerScale);
     }
-    if (!solo) {
+    if (sideLyrics) {
+        lyricFont=static_cast<float>(session.sideLyricSize);
+        lyricContextFont=std::max(12.f,std::round(lyricFont*.85f));
+        const float margin=tightList?12.f:20.f;
+        // Keep the lyric lines stationary as the toolbar fades. Large windows
+        // can leave as much space below the lyrics as above them.
+        const float lyricBottomGap=std::clamp(14.f+(h-minHeight)*.29f,14.f,lyricHeader().bottom);
+        b[lyric]={split+margin,lyricHeader().bottom,w-margin,h-lyricBottomGap};
+        b[lyricMenu]=box(b[lyricsTab].right+16,headerY,32,b[lyricsTab].height());
+    } else if (!solo) {
         const bool narrowList=w-split<240;
         const float side=narrowList?28.f:tightList?32.f:36.f;
         const float last=w-(narrowList?22:tightList?26:40), stride=narrowList?32.f:tightList?37.f:44.f;
@@ -333,7 +353,7 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
         b[search]=box(plus-stride,headerY,side,side);
         if (searching) {
             // On a narrow pane give the search field a line of its own.
-            const float left=list.left+86,right=b[search].left-8;
+            const float left=(b[listTab].cy()==headerY?b[lyricsTab].right+10:list.left)+86,right=b[search].left-8;
             if (right-left>=134) b[searchBox]={left,headerY-17,right,headerY+17};
             else {
                 b[searchBox]={list.left,list.top-4,list.right,list.top+30};
@@ -379,11 +399,27 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
 
 void Layout::arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,bool detached) {
     const float available=width-(width<400?16:44);
+    if (open==Panel::hotkeys) {
+        constexpr float w=384,h=302;
+        panel=detached?Rect{0,0,w,h}:box(width/2,height/2,std::min(available,w),h);
+        panelClose=box(panel.right-26,panel.top+26,32,32);
+        const bool slim=panel.width()<314;
+        shortcutDefaults=box(panel.right-(slim?78:96),panel.top+27,slim?62.f:94.f,28);
+        for (int i=0;i<hotkeys::count;++i) {
+            const float y=panel.top+71+i*42.f;
+            const float right=panel.right-(slim?3:12);
+            auto& row=shortcuts[i];
+            row.reset=box(right-(slim?11:16),y,slim?22.f:32.f,30);
+            row.toggle=box(row.reset.left-(slim?19:28),y,slim?34.f:48.f,32);
+            row.field={panel.left+(slim?64:112),y-16,row.toggle.left-(slim?2:9),y+16};
+        }
+        return;
+    }
     const bool twoColumns=!detached && available<400;
     eqBands=std::clamp(eqBands,Bands::minimum,Bands::maximum);
     const float desiredWidth=open==Panel::rate?370.f:open==Panel::eq?(curveMode?704.f:236.f+38.f*eqBands):
                              twoColumns?288.f:500.f;
-    const float desiredHeight=open==Panel::eq?486.f:open==Panel::rate?298.f:twoColumns?356.f:292.f;
+    const float desiredHeight=open==Panel::eq?486.f:open==Panel::rate?298.f:open==Panel::fonts?380.f:twoColumns?356.f:292.f;
     const float ph=detached?desiredHeight:std::min(height-16,desiredHeight);
     // Detached controls use panel-local coordinates. Only placePanel() fits
     // their native window to its monitor, independently of the player.
@@ -393,6 +429,24 @@ void Layout::arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,
     else panel=box(width/2,height/2,std::min(available,desiredWidth),ph);
     const float py=panel.top;
     panelClose=box(panel.right-26,py+26,32,32);
+    if (open==Panel::colors || open==Panel::fonts) {
+        const bool slim=panel.width()<320;
+        const float tab=slim?65.f:84.f;
+        themePage=box(panel.left+(slim?6:12)+tab*.5f,py+26,tab,32);
+        fontPage=box(themePage.right+tab*.5f,py+26,tab,32);
+        fontDefaults=box(panelClose.left-(slim?16:48),py+26,slim?28.f:84.f,28);
+        const float inset=slim?9.f:19.f;
+        fontLists[0]={panel.left+inset,py+93,panel.cx()-5,panel.bottom-54};
+        fontLists[1]={panel.cx()+5,py+93,panel.right-inset,panel.bottom-54};
+        if (open==Panel::fonts) {
+            fontSearch={};
+            if (fontDefaults.left-fontPage.right>140) {
+                fontSearch={fontPage.right+12,py+12,fontDefaults.left-6,py+40};
+                editBox={fontSearch.left+17,fontSearch.top,fontSearch.right-17,fontSearch.bottom};
+            }
+            return;
+        }
+    }
     const float column = (panel.width()-32)/3;
     auto card = [&](int i, float y) {
         return box(panel.left+16+column*(.5f+i%3),y+39.f*(i/3),column-7,32);
@@ -513,12 +567,22 @@ void App::layout() {
     GetClientRect(window_, &r);
     if (r.right <= 0 || r.bottom <= 0) return;
     const int previousSize=ui_.eqPageSize;
+    const bool wasSideLyrics=ui_.sideLyrics;
     ui_.arrange(r.right/scale_, r.bottom/scale_, static_cast<int>(rows_.size()), mini_, panel_,lib_.session,
                 lib_.gains.size(),static_cast<int>(lib_.userPresets.size()),lyricRows(),searchEdit_!=nullptr,
                 currentAlbumRow(),eqCurveMode_,floating_.window!=nullptr);
+    if (wasSideLyrics!=ui_.sideLyrics) {
+        if (ui_.sideLyrics) revealLyricHeader();
+        else {stopLyricHeader();resetLyricPage();}
+    }
+    syncMist(IsWindowVisible(window_)!=FALSE);
     if (ui_.hasList()) scroll_=std::clamp(scroll_,0.f,maxScroll());
     ui_.positionRows(scroll_);
     if (editingFrequency() && !floating_.window) positionEditor();
+    if (panel_==Panel::fonts && !floating_.window && edit_) {
+        if (ui_.fontSearch.width()>0) positionEditor();
+        else {closeEditor();filterFonts({});}
+    }
     if (panel_==Panel::eq && previousSize!=ui_.eqPageSize) {
         const int first=lib_.currentPreset()?lib_.selectedPreset:eqPage_*previousSize;
         eqPage_=std::min(first/ui_.eqPageSize,lastEqPage());

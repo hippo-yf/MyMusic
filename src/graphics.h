@@ -1,4 +1,5 @@
 #pragma once
+#include "ui_fonts.h"
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -16,7 +17,34 @@ struct CoverPalette {
     Color sky, dusk, horizon, sun, distant, middle, nearShore, foreground;
     bool operator==(const CoverPalette&) const = default;
 };
+struct MistPalette {
+    Color top,bottom,paper,accent,sky,dusk,horizon;
+    int density;
+    bool operator==(const MistPalette&) const = default;
+};
 using Point = D2D1_POINT_2F;
+struct MistField {
+    // Simulate beyond every edge. Only the centre is uploaded to Direct2D.
+    static constexpr int viewWidth=144,viewHeight=192,margin=16;
+    static constexpr int width=viewWidth+2*margin,height=viewHeight+2*margin;
+    static constexpr float step=.125f;
+    std::vector<float> current,next;
+    DWORD seed=GetTickCount()^GetCurrentProcessId();
+    ULONGLONG frame{},revision{};
+    float blend{};
+    struct Updraft {
+        static_assert(width%2==0 && height%2==0);
+        static constexpr int cols=width/2,rows=height/2;
+        static constexpr float maxLift=112.f; // density cells per second
+        std::vector<float> velocity,scratch,shifted,shiftedNext;
+        void clear() { velocity.clear(); }
+        void push(float y,float span,float font,float distance);
+        void transport(float dt,MistField& clouds);
+        void advance(float seconds,MistField& clouds);
+    } updraft;
+    void advance(float seconds,float speed=1.f);
+    void tint(const std::vector<Color>& tints,std::vector<Color>& pixels) const;
+};
 struct Rect {
     float left{}, top{}, right{}, bottom{};
     float width() const { return right - left; }
@@ -36,7 +64,11 @@ inline Rect box(float x, float y, float w, float h) {
 
 enum class Align { left, center, right };
 enum class LineStyle { solid, dashed, dotted };
-enum class TextFace { automatic, yaHei };
+struct FontChoice {
+    std::wstring family,label;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> preview;
+};
+using FontLists=std::array<std::vector<FontChoice>,2>;
 enum class Icon {
     wave, search, edit, add, folder, folderPlus, trash, more, close, minimize, maximize, restore,
     play, pause, previous, next, order, loop, repeat, shuffle, speaker, muted, note,
@@ -66,7 +98,7 @@ public:
         ID2D1RenderTarget* target_{};
         D2D1::Matrix3x2F previous_;
     public:
-        ScaleScope(Graphics& owner,float scale);
+        ScaleScope(Graphics& owner,float scale,Point pivot={});
         ~ScaleScope();
         ScaleScope(const ScaleScope&)=delete;
         ScaleScope& operator=(const ScaleScope&)=delete;
@@ -76,7 +108,12 @@ public:
     void clip(Rect r);
     void unclip();
     void fill(Rect r, Color c, float radius = 0, float opacity = 1);
-    void gradient(Rect r, Color top, Color bottom);
+    void gradient(Rect r, Color top, Color bottom, float opacity = 1);
+    void lyricGlow(Rect bounds, Color accent, float opacity);
+    void lyricMist(Rect bounds,const MistPalette& palette,const MistField& field,float opacity);
+    bool occluded() const {
+        return windowTarget_ && (windowTarget_->CheckWindowState()&D2D1_WINDOW_STATE_OCCLUDED);
+    }
     void outline(Rect r, Color c, float radius, float width = 1);
     void circle(float x, float y, float radius, Color c, float opacity = 1);
     void line(Point a, Point b, Color c, float width = 1.6f,LineStyle style=LineStyle::solid);
@@ -86,15 +123,22 @@ public:
         path(std::span<const Point>(points),c,stroke);
     }
     void wave(std::span<const Point> points,Color color,float width,float opacity,bool stepped);
+    void setFonts(UiFonts fonts,bool refreshInstalled=false);
+    const UiFonts& uiFonts() const { return uiFonts_; }
+    FontLists fontChoices();
+    void fontPreview(FontChoice& choice,int script,Rect rect,Color color);
     void text(std::wstring_view value, Rect r, float size, Color color,
-              int weight = 400, Align align = Align::left, TextFace face = TextFace::automatic);
+              int weight = 400, Align align = Align::left,
+              bool smooth = false, float opacity = 1);
     Microsoft::WRL::ComPtr<IDWriteTextLayout> infoLayout(std::wstring_view value,float width,
                                                          float size,bool heading);
     void drawInfoLine(IDWriteTextLayout* layout,Rect r,Color color,Color highlight,
                       UINT32 start,UINT32 count);
     void trackTags(Rect bounds,std::wstring_view artist,std::wstring_view album,float size,Color color);
     bool lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                   const lyrics::Highlight& progress,float pan=-1);
+                   const lyrics::Highlight& progress,float pan=-1,float opacity=1);
+    std::vector<UINT> lyricBreaks(std::wstring_view text,float width,float size);
+    float lyricWidth(std::wstring_view text,float size);
     void icon(Icon icon, float x, float y, float size, Color color);
     void logo(Rect bounds,Color background,Color ink);
     HICON windowIcon(int size,Color background,Color ink) const;
@@ -115,8 +159,9 @@ private:
         if (style==LineStyle::dotted) return dotted_.Get();
         return rounded_.Get();
     }
-    IDWriteTextFormat* textFormat(std::wstring_view value,float size,int weight,Align align,
-                                  TextFace face=TextFace::automatic);
+    IDWriteTextFormat* textFormat(std::wstring_view value,float size,int weight,Align align);
+    Ptr<IDWriteTextLayout> makeLayout(std::wstring_view value,IDWriteTextFormat* format,float width,float height);
+    UiFonts uiFonts_;
     Ptr<ID2D1Bitmap> artwork();
     Ptr<ID2D1Factory> factory_;
     Ptr<IDWriteFactory> fonts_;
@@ -138,9 +183,15 @@ private:
     Ptr<ID2D1RenderTarget> target_;
     Ptr<ID2D1SolidColorBrush> brush_;
     Ptr<ID2D1LinearGradientBrush> gradient_;
+    Ptr<ID2D1RadialGradientBrush> glow_;
+    Color glowColor_{};
     Color gradientTop_{},gradientBottom_{};
     Ptr<ID2D1StrokeStyle> rounded_,dashed_,dotted_;
     Ptr<ID2D1Bitmap> cover_, fallback_;
+    Ptr<ID2D1Bitmap> mist_;
+    MistPalette mistPalette_{};
+    ULONGLONG mistRevision_{};
+    std::vector<Color> mistPixels_,mistTints_;
     CoverPalette fallbackPalette_{};
     std::vector<unsigned char> encoded_;
     std::string coverKey_;
@@ -150,6 +201,7 @@ private:
         Ptr<IDWriteTextLayout> layout;
         IDWriteTextFormat* format{}; // owned by formats_
         float width{},height{};
+        bool fit{};
         std::wstring text;
     };
     // Bounded by visible controls, independent of library length.

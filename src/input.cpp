@@ -15,6 +15,21 @@ Hit App::hit(Point p,bool onFloating) {
             return {panelBody};
         }
         if (ui_.panelClose.contains(p)) return {dismiss};
+        if (panel_==Panel::colors || panel_==Panel::fonts) {
+            if (ui_.themePage.contains(p)) return {panel_==Panel::colors?panelBody:themePage};
+            if (ui_.fontPage.contains(p)) return {panel_==Panel::fonts?panelBody:fontPage};
+            if (panel_==Panel::fonts) return fontHit(p);
+        }
+        if (panel_==Panel::hotkeys) {
+            if (ui_.shortcutDefaults.contains(p)) return {hotkeyDefaults};
+            for (int i=0;i<hotkeys::count;++i) {
+                const auto& row=ui_.shortcuts[i];
+                if (row.field.contains(p)) return {hotkeyField,i};
+                if (row.toggle.contains(p)) return {hotkeySwitch,i};
+                if (row.reset.contains(p)) return {hotkeyReset,i};
+            }
+            return {panelBody};
+        }
         auto match = [p](const auto& buttons, Control id) -> Hit {
             for (int i=0;i<static_cast<int>(buttons.size());++i)
                 if (buttons[i].contains(p)) return {id,i};
@@ -39,10 +54,13 @@ Hit App::hit(Point p,bool onFloating) {
         return match(ui_.colors,color);
     }
     if (onFloating || (!floating_.window && panel_>=Panel::confirm)) return {};
+    const bool hiddenHeader=ui_.sideLyrics && !lyricHeaderOpacity();
     for (int i=1;i<static_cast<int>(row);++i) {
         auto c=static_cast<Control>(i);
+        if (hiddenHeader && headerControl(c)) continue;
         if (c==details && !lib_.current()) continue;
         if (c==clearAll && emptyResults()) continue;
+        if (c==lyricMenu && ui_.sideLyrics && !sideMenuVisible()) continue;
         if (ui_[c].width()>0 && ui_[c].contains(p)) return {c};
     }
     if (ui_.list.contains(p)) {
@@ -80,7 +98,10 @@ LRESULT App::nonClient(LPARAM coordinates) {
         if (top) return HTTOP;
         if (bottom) return HTBOTTOM;
     }
-    const bool listHeader=ui_.hasList() && p.x>ui_.split && p.y<ui_.list.top;
+    // A hidden caption must still receive the first mouse move.
+    if (ui_.sideLyrics && !lyricHeaderOpacity() && ui_.lyricHeader().contains(p)) return HTCLIENT;
+    const bool listHeader=ui_.hasSidebar() && p.x>ui_.split &&
+        p.y<(ui_.sideLyrics?ui_[Control::lyric].top:ui_.list.top);
     const bool header=mini_ || listHeader || (p.x<=ui_.split && p.y<(playlistHidden()?80.f:47.f)*ui_.coverScale);
     const bool narrowCover=ui_.split<292 && ui_.art.contains(p);
     if ((panel_==Panel::none || floating_.window) && (header || narrowCover) && hit(p).control==Control::none) return HTCAPTION;
@@ -88,6 +109,11 @@ LRESULT App::nonClient(LPARAM coordinates) {
 }
 
 void App::openPanel(Panel requested) {
+    if (panel_==Panel::hotkeys) cancelRecording();
+    if (panel_==Panel::fonts) {
+        // Retain the catalog, but release layout and font resources used for previews.
+        for (auto& list:fontPanel_.lists) for (auto& face:list) face.preview.Reset();
+    }
     wheelRemainder_=0;
     endPanelDrag();
     if (eqGesture_) finishEqGesture(true);
@@ -96,6 +122,7 @@ void App::openPanel(Panel requested) {
     if (panel_==Panel::picker) {++browseId_;imports_.cancelBrowse();}
     if (panel_==Panel::info) info_={};
     panel_ = requested == panel_ && requested<Panel::commands ? Panel::none : requested;
+    if (panel_==Panel::hotkeys && retryHotkeys_) retryPlaybackHotkeys();
     if (!movablePanel()) closeFloating();
     if (panel_==Panel::eq) {
         eqSelected_=std::clamp(eqSelected_,0,lib_.gains.size()-1);
@@ -105,6 +132,7 @@ void App::openPanel(Panel requested) {
     showTip_ = false;
     KillTimer(window_,tipTimer);
     layout();
+    if (panel_==Panel::fonts) openFonts();
     if (movablePanel() && !floating_.window && !IsIconic(window_)) openFloating();
     if (floating_.window && IsWindowVisible(floating_.window) && GetFocus()==window_)
         SetFocus(floating_.window);
@@ -113,6 +141,7 @@ void App::openPanel(Panel requested) {
 }
 
 void App::toggleMini() {
+    const bool wasVisible=lyricsVisible();
     if (!floating_.window) openPanel(Panel::none);
     hover_=focus_=pressed_={};
     if (!mini_) {
@@ -127,8 +156,7 @@ void App::toggleMini() {
         mini_=false;
         SetWindowPlacement(window_,&big_);
     }
-    layout();
-    refresh();
+    syncLyricPane(wasVisible);
 }
 
 void App::cancelPress() {
@@ -152,6 +180,8 @@ void App::mouseMove(Point p,bool onFloating) {
     const bool previousSurface=floating_.cursorInside;
     cursor_=p;
     floating_.cursorInside=onFloating;
+    if (ui_.sideLyrics && !onFloating && ui_.lyricHeader().contains(p) &&
+        (previousSurface || previous.x!=p.x || previous.y!=p.y)) revealLyricHeader();
     if (eqGesture_) {moveEqGesture(p);return;}
     if (pressed_.control==Control::coverGrip && !mini_) {
         const float bottom=std::clamp(p.y-coverGrab_,ui_.minCoverBottom,ui_.maxCoverBottom);
@@ -161,17 +191,16 @@ void App::mouseMove(Point p,bool onFloating) {
     if (!onFloating && moveDrag(p)) return;
     auto h=hit(p,onFloating);
     if (h==hover_ && h.control==Control::lyric && !lyrics_.lines.empty()) {
-        const auto area=ui_[Control::lyric];
-        auto row=[&](Point pos){return int(3*(pos.y-area.top)/area.height());};
-        if ((!ui_.singleLyric && row(previous)!=row(p)) ||
-            (!lyrics_.timed && lyricOverflow_ && previous.x!=p.x && (ui_.singleLyric || row(p)==1)))
+        if (lyricRowAt(previous)!=lyricRowAt(p) ||
+            (!ui_.sideLyrics && !lyrics_.timed && lyricOverflow_ && previous.x!=p.x && (ui_.singleLyric || lyricRowAt(p)==1)))
             refreshSurface(false);
     }
     if (h!=hover_ || panelTitle(p,h)!=panelTitle(previous,hover_)) {
         hover_=h;
         showTip_=false;
         KillTimer(window_,tipTimer);
-        if (h.control!=Control::none && h.control!=Control::infoLine && pressed_.control==Control::none)
+        if (h.control!=Control::none && h.control!=Control::infoLine && pressed_.control==Control::none &&
+            !(ui_.sideLyrics && (h.control==Control::lyric || h.control==Control::lyricsTab)) && h.control!=Control::listTab)
             SetTimer(window_,tipTimer,600,nullptr);
         if (previousSurface!=onFloating) refreshSurface(previousSurface);
         refreshSurface(onFloating);
@@ -179,6 +208,13 @@ void App::mouseMove(Point p,bool onFloating) {
     auto fraction = [p](Rect r) { return std::clamp((p.x-r.left)/r.width(),0.f,1.f); };
     auto vertical=[p](Rect r){return std::clamp((r.bottom-p.y)/r.height(),0.f,1.f);};
     switch (pressed_.control) {
+    case Control::fontScroll: {
+        const int script=pressed_.index;
+        const auto r=ui_.fontLists[script];
+        const auto span=r.height()-fontPanel_.thumb(r,script).height();
+        if (span>0) scrollFonts(script,(p.y-r.top-fontPanel_.grab)*fontPanel_.limit(r,script)/span);
+        break;
+    }
     case Control::infoLine: {
         const auto caret=info_.position(p);
         if (caret!=info_.caret) {info_.caret=caret;refreshSurface(onFloating);}
@@ -251,6 +287,8 @@ void App::click(Hit button) {
                          SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)) pinned_=!pinned_;
         break;
     case Control::playlist: togglePlaylist(); break;
+    case Control::listTab: showLyricsPane(false); break;
+    case Control::lyricsTab: showLyricsPane(true); break;
     case Control::locateTrack: locateCurrentTrack(); break;
     case Control::lyric: clickLyrics(); break;
     case Control::lyricMenu: lyricOptions(); break;
@@ -262,6 +300,8 @@ void App::click(Hit button) {
     case Control::previous: step(-1); break;
     case Control::next: step(1); break;
     case Control::play: toggle(); break;
+    case Control::hotkeyField: case Control::hotkeySwitch:
+    case Control::hotkeyDefaults: case Control::hotkeyReset: hotkeyClick(button); break;
     case Control::speed: openPanel(Panel::rate); break;
     case Control::spectrumToggle: toggleSpectrum(); break;
     case Control::lyricToggle: toggleLyrics(); break;
@@ -276,7 +316,27 @@ void App::click(Hit button) {
         openPanel(Panel::about);
         break;
     case Control::equalizer: openPanel(Panel::eq); break;
-    case Control::theme: openPanel(Panel::colors); break;
+    case Control::theme: openPanel(panel_==Panel::fonts?Panel::none:Panel::colors); break;
+    case Control::themePage: if (panel_!=Panel::colors) openPanel(Panel::colors); break;
+    case Control::fontPage: if (panel_!=Panel::fonts) openPanel(Panel::fonts); break;
+    case Control::fontChinese: chooseFont(UiFonts::chinese,button.index); break;
+    case Control::fontEnglish: chooseFont(UiFonts::english,button.index); break;
+    case Control::fontDefaults:
+        if (edit_) closeEditor();
+        applyFonts({});
+        openFonts();
+        break;
+    case Control::fontSearch:
+        if (ui_.fontSearch.width()>0) {
+            if (!edit_) startEditor(fontPanel_.query);
+            else SetFocus(edit_);
+        }
+        break;
+    case Control::fontClear:
+        if (edit_) closeEditor();
+        filterFonts({});
+        SetFocus(panelHost());
+        break;
     case Control::dismiss: cancelPopup(); break;
     case Control::color: selectTheme(button.index); break;
     case Control::appearance:
@@ -345,7 +405,8 @@ void App::click(Hit button) {
 void App::changeFocus(int direction) {
     using enum Control;
     const Control order[]{play,next,previous,mode,speed,sound,seek,spectrumToggle,lyricToggle,equalizer,visualizer,theme,appearance,
-                          lyricMenu,about,playlist,pin,mini,search,add,newGroup,clearAll,locateTrack,group};
+                          about,playlist,pin,mini,listTab,lyricsTab,lyricMenu,
+                          search,add,newGroup,clearAll,locateTrack,group};
     std::vector<Hit> available;
     int current=-1;
     for (auto id:order) {
@@ -363,6 +424,9 @@ void App::changeFocus(int direction) {
 }
 
 void App::key(UINT code,bool repeat,HWND source) {
+    // Ctrl+Alt can arrive as WM_KEYDOWN. A disabled or reassigned global
+    // shortcut must not fall through to Ctrl+arrow or plain arrow handling.
+    if (GetKeyState(VK_MENU)<0) return;
     // A tool can stay open while the user works in the main window.
     const bool ownerInput=source==window_ && floating_.window;
     const auto keyPanel=ownerInput?Panel::none:panel_;
@@ -373,6 +437,11 @@ void App::key(UINT code,bool repeat,HWND source) {
     if (ownerInput && (panel_==Panel::confirm || panel_==Panel::edit) && code==VK_RETURN) return;
     if (keyPanel>=Panel::commands) {
         if (!repeat || code!=VK_RETURN) popupKey(code);
+        return;
+    }
+    if (keyPanel==Panel::fonts) {
+        if (ctrl && code=='F') click({Control::fontSearch});
+        else if (!ctrl) fontKey(code);
         return;
     }
     if (repeat && code!=VK_LEFT && code!=VK_RIGHT && code!=VK_UP && code!=VK_DOWN) return;

@@ -24,7 +24,7 @@ static_assert(std::endian::native==std::endian::little && sizeof(wchar_t)==2 &&
               sizeof(float)==4 && sizeof(double)==8);
 constexpr uint32_t blockSize=64*1024;
 constexpr DWORD algorithm=COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW;
-constexpr uint32_t schema=1;
+constexpr uint32_t schema=1,sidebarSchema=2,mistSchema=3,fontSchema=4;
 constexpr uint32_t maxText=1024*1024, maxPath=32767, maxRecords=10000000;
 // Append new fields here. The original codes for duration (5) and shuffle
 // (6) must not change when items move in the sort menu.
@@ -497,7 +497,10 @@ void writeSession(Output& out,const Session& s) {
         if (e.maximized) out.fields(e.x,e.y,e.height);
     }
 }
-void readSession(Input& in,Session& s) {
+Session readSession(Input& in,uint32_t version,uint8_t libraryFlags) {
+    // Start with the same defaults as a new installation. Only overlay
+    // fields present in this schema, including explicit zero/false values.
+    Session s{};
     uint8_t flags;
     int style;
     in.fields(flags,s.x,s.y,s.width,s.height,s.dpi,s.miniX,s.miniY,s.position,s.lastVolume,s.split,s.scroll,
@@ -518,7 +521,6 @@ void readSession(Input& in,Session& s) {
     s.miniSpectrumHeight=std::clamp(s.miniSpectrumHeight,spectrum::miniHeight.low,spectrum::miniHeight.high);
     s.directory=in.path();
     auto& e=s.expanded;
-    e={};
     if (flags&32) {
         in.fields(e.width,e.dpi);
         check(e.width>0 && e.width<=20000 && e.dpi>=72 && e.dpi<=768);
@@ -528,11 +530,46 @@ void readSession(Input& in,Session& s) {
             check(e.height>0 && e.height<=16000);
         }
     }
+    if (version>=sidebarSchema) {
+        const auto pane=in.value<uint8_t>();
+        s.sideLyricSize=in.value<uint8_t>();
+        s.sideLyricSpacing=in.value<uint8_t>();
+        check(pane<=1 && s.sideLyricSize>=Session::minLyricSize && s.sideLyricSize<=Session::maxSideSize &&
+              s.sideLyricSpacing<=Session::maxSideSpacing);
+        s.lyricsPane=pane!=0;
+        if (version>=mistSchema) {
+            s.mistDensity=in.value<uint8_t>();
+            s.mistSpeed=in.value<uint8_t>();
+            check(s.mistDensity<=Session::maxMistDensity && s.mistSpeed<=Session::maxMistSpeed);
+        }
+        if (version>=fontSchema)
+            for (auto& family:s.uiFonts.names) family=in.text(UiFonts::maxName);
+    }
+    s.flatSpectrum=(libraryFlags&16)!=0;
+    if (libraryFlags&4) {
+        s.lyricSize=in.value<uint8_t>();
+        check(s.lyricSize>=Session::minLyricSize && s.lyricSize<=Session::maxLyricSize);
+    }
+    if (libraryFlags&8) {
+        for (int* width:{&s.spectrumWidth,&s.miniSpectrumWidth}) {
+            *width=in.value<uint8_t>();
+            check(*width>=spectrum::widthPercent.low && *width<=spectrum::widthPercent.high);
+        }
+    }
+    if (libraryFlags&128) {
+        s.coverSplit=in.value<float>();
+        s.lyricSpacing=in.value<uint8_t>();
+        check(s.coverSplit>=0 && s.coverSplit<1 && s.lyricSpacing<=Session::maxLyricSpacing);
+    }
+    return s;
 }
 }
 
 static bool serialize(Output& out,Library& lib) {
-    out.fields(schema,AudioLevel::revision,seekRevision);
+    const bool sidebar=lib.session.customSidebar();
+    const auto version=lib.session.uiFonts.custom()?fontSchema:
+                       lib.session.customMist()?mistSchema:sidebar?sidebarSchema:schema;
+    out.fields(version,AudioLevel::revision,seekRevision);
     const bool customSize=lib.session.lyricSize!=Session::defaultLyricSize;
     const auto widths=spectrum::widthPercent;
     const bool customWidth=lib.session.spectrumWidth!=widths.initial || lib.session.miniSpectrumWidth!=widths.initial;
@@ -542,6 +579,19 @@ static bool serialize(Output& out,Library& lib) {
                         | (lib.session.flatSpectrum<<4) | (lib.keepPitch<<5) | (savedPitch<<6) | (lib.session.customLayout()<<7);
     out.fields(flags,static_cast<uint8_t>(lib.mode),lib.rate,lib.volume,lib.theme,lib.match.reference);
     writeSession(out,lib.session);
+    if (version>=sidebarSchema) {
+        const auto& s=lib.session;
+        check(s.sideLyricSize>=Session::minLyricSize && s.sideLyricSize<=Session::maxSideSize &&
+              s.sideLyricSpacing>=0 && s.sideLyricSpacing<=Session::maxSideSpacing);
+        out.fields(uint8_t(s.lyricsPane),uint8_t(s.sideLyricSize),uint8_t(s.sideLyricSpacing));
+        if (version>=mistSchema) {
+            check(s.mistDensity>=0 && s.mistDensity<=Session::maxMistDensity &&
+                  s.mistSpeed>=0 && s.mistSpeed<=Session::maxMistSpeed);
+            out.fields(uint8_t(s.mistDensity),uint8_t(s.mistSpeed));
+        }
+        if (version>=fontSchema)
+            for (const auto& family:s.uiFonts.names) out.text(family,UiFonts::maxName);
+    }
     if (customSize) {
         check(lib.session.lyricSize>=Session::minLyricSize && lib.session.lyricSize<=Session::maxLyricSize);
         out.value(static_cast<uint8_t>(lib.session.lyricSize));
@@ -602,7 +652,8 @@ bool write(std::ostream& file,Library& lib,covers::Writer& artwork,Fingerprints&
 
 bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     Input in(file,blocks);
-    check(in.value<uint32_t>()==schema);
+    const auto version=in.value<uint32_t>();
+    check(version>=schema && version<=fontSchema);
     Revisions current{in.value<unsigned>()==AudioLevel::revision,in.value<unsigned>()==seekRevision};
     uint8_t flags,mode;
     in.fields(flags,mode,lib.rate,lib.volume,lib.theme,lib.match.reference);
@@ -614,24 +665,7 @@ bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     lib.rate=std::clamp(lib.rate,minRate,maxRate);
     lib.volume=std::clamp(lib.volume,0.,1.);
     lib.setMode(static_cast<Mode>(mode));
-    readSession(in,lib.session);
-    lib.session.flatSpectrum=(flags&16)!=0;
-    if (flags&4) {
-        lib.session.lyricSize=in.value<uint8_t>();
-        check(lib.session.lyricSize>=Session::minLyricSize && lib.session.lyricSize<=Session::maxLyricSize);
-    }
-    if (flags&8) {
-        for (int* width:{&lib.session.spectrumWidth,&lib.session.miniSpectrumWidth}) {
-            *width=in.value<uint8_t>();
-            check(*width>=spectrum::widthPercent.low && *width<=spectrum::widthPercent.high);
-        }
-    }
-    if (flags&128) {
-        auto& s=lib.session;
-        s.coverSplit=in.value<float>();
-        s.lyricSpacing=in.value<uint8_t>();
-        check(s.coverSplit>=0 && s.coverSplit<1 && s.lyricSpacing<=Session::maxLyricSpacing);
-    }
+    lib.session=readSession(in,version,flags);
     lib.gains=readCurve(in);
     lib.selectedPreset=in.value<int>();
     for (auto n=in.count();n;--n) {

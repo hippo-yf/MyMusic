@@ -52,6 +52,7 @@ static int run(HINSTANCE instance, int show, Paths files) {
     SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE |
                  SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE);
     app.start(std::move(files));
+    app.enablePlaybackHotkeys();
     ShowWindow(window, app.initialShow(show));
     UpdateWindow(window);
     MSG msg{};

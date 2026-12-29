@@ -185,6 +185,5 @@ void App::drawDrag() {
     float y=cursor_.y+65<list.bottom?cursor_.y+48:cursor_.y-48;
     auto badge=box(x,y,w,32);
     g_.fill(badge,t.ink,9,.98f);
-    g_.text(text,{badge.left+12,badge.top,badge.right-12,badge.bottom},13,t.paper,header?500:400,Align::center,
-            header?TextFace::automatic:TextFace::yaHei);
+    g_.text(text,{badge.left+12,badge.top,badge.right-12,badge.bottom},13,t.paper,header?500:400,Align::center);
 }

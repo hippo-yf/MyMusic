@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.4.1 LANGUAGES CXX RC)
+project(MyMusic VERSION 1.5.0 LANGUAGES CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -19,23 +19,25 @@ target_include_directories(music_core PUBLIC src)
 target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
 
 add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp src/search.cpp src/audio_info.cpp
-    src/graphics.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/lyrics_ui.cpp src/floating_panel.cpp
+    src/hotkeys.cpp src/ui_fonts.cpp
+    src/graphics.cpp src/mist.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/lyrics_ui.cpp src/floating_panel.cpp
     src/popup.cpp src/updates.cpp src/picker.cpp src/visualizer.cpp src/drag.cpp src/equalizer.cpp src/eq_curve.cpp src/meter.cpp src/matching.cpp)
 target_include_directories(music_ui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(music_ui PUBLIC music_core winhttp d2d1 dwrite windowscodecs comctl32 shlwapi)
+target_link_libraries(music_ui PUBLIC music_core winhttp d2d1 dwrite windowscodecs comctl32 shlwapi oleaut32)
 add_executable(MyMusic WIN32 src/main.cpp src/MyMusic.rc src/MyMusic.ico)
 set_property(SOURCE src/MyMusic.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/MyMusic.ico")
 target_link_libraries(MyMusic PRIVATE music_ui dwmapi)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT MyMusic)
 
 # Keep the portable /MT runtime. Prefer size in control and UI code,
-# while retaining speed optimization in the audio and storage loops.
+# while retaining speed optimization in audio, storage and animation loops.
 # The player uses COM interfaces and no C++ run-time type queries. /GR-
 # avoids unused RTTI without generating large link-time optimization objects.
 foreach(target IN ITEMS MyMusic music_core music_ui)
     target_compile_options(${target} PRIVATE "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O1;/Gy;/Gw;/GR->")
 endforeach()
 set_source_files_properties(src/dsd_decoder.cpp src/dsd_reader.cpp src/time_stretch.cpp src/fir.cpp src/iir.cpp src/spectrum.cpp src/playlist_binary.cpp src/levels.cpp src/playlist_move.cpp src/filename_order.cpp
+    src/mist.cpp
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O2>")
 target_link_options(MyMusic PRIVATE "$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>")
 

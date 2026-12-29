@@ -2,6 +2,8 @@
 #include "eq_curve.h"
 #include "wave.h"
 #include <wincodec.h>
+#include <richedit.h>
+#include <tom.h>
 #include <winrt/base.h>
 #include <algorithm>
 #include <iostream>
@@ -37,6 +39,7 @@ class ViewTest {
         g.target_.Reset();
         g.cover_.Reset();
         g.fallback_.Reset();
+        g.mist_.Reset();
         ComPtr<IWICBitmap> bitmap;
         check_hresult(factory->CreateBitmap(w,h,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,&bitmap));
         check_hresult(g.factory_->CreateWicBitmapRenderTarget(bitmap.Get(),D2D1::RenderTargetProperties(),&g.target_));
@@ -299,7 +302,7 @@ class ViewTest {
             app.playback_.duration=before.duration;
         }
         draw(false);
-        for (const double position:{123.,2.,51.2,51.8,52.2,53.1,188.,0.}) {
+        for (const double position:{123.,2.,51.2,51.8,52.2,53.1,80.4,80.7,188.,0.}) {
             app.playback_.seconds=position;
             const auto tick=draw(true);
             const auto full=draw(false);
@@ -717,6 +720,64 @@ class ViewTest {
         require(drag(x-350,y+110)==host,"reposition the same floating window");
         tap(host,ui.colors[3]);
         require(app.lib_.theme==3 && floating.window==host,"change theme on the detached surface");
+        tap(host,ui.fontPage);
+        require(app.panel_==Panel::fonts && floating.window==host && app.drawFloatingPanel(),
+                "switch from themes to UI fonts in the same detached window");
+        const auto& choices=app.fontPanel_.lists;
+        require(!choices[0].empty() && choices[1].size()>1,"font lists include defaults and installed fonts");
+        for (int script:{0,1}) {
+            if (choices[script].size()<2) continue;
+            const auto r=ui.fontLists[script];
+            tap(host,box(r.cx(),r.top+46,12,12));
+            require(app.g_.uiFonts().names[script]==choices[script][1].family &&
+                    app.lib_.session.uiFonts==app.g_.uiFonts(),"font choice applies immediately to the whole UI");
+        }
+        auto mixed=app.g_.infoLayout(L"音A乐12，B",380,16,false);
+        for (UINT32 i=0;i<7;++i) {
+            wchar_t name[256]{};
+            check_hresult(mixed->GetFontFamilyName(i,name,256));
+            const int script=i==0 || i==2 || i==5?0:1;
+            require(std::wstring_view(name)==app.g_.uiFonts().family(script),"mixed scripts have distinct font ranges");
+        }
+        SendMessageW(host,WM_KEYDOWN,VK_END,0);
+        require(app.fontPanel_.scroll[1]>0 && app.lib_.session.uiFonts.names[1]==choices[1].back().family,
+                "keyboard selection reveals the last English family");
+        auto scrollPoint=pixels(host,{ui.fontLists[1].cx(),ui.fontLists[1].cy()});
+        ClientToScreen(host,&scrollPoint);
+        const auto oldScroll=app.fontPanel_.scroll[1];
+        SendMessageW(host,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),MAKELPARAM(scrollPoint.x,scrollPoint.y));
+        require(app.fontPanel_.scroll[1]<oldScroll && app.fontPanel_.scroll[0]==0,
+                "the two font lists scroll independently");
+        tap(host,ui.fontSearch);
+        require(app.edit_ && floating.editWindow,"font search has a native IME editor");
+        SetWindowTextW(app.edit_,L"微软雅黑");
+        require(!app.fontPanel_.matches[0].empty() && !app.fontPanel_.matches[0].front(),
+                "search UI fonts by localized family name");
+        SetWindowTextW(app.edit_,L"GeOrGiA");
+        require(!app.fontPanel_.matches[1].empty() && app.fontPanel_.matches[0].empty(),
+                "filter installed family names without regard to case");
+        require(app.drawFloatingPanel(),"render filtered font counts");
+        for (int script:{0,1}) {
+            const auto label=std::to_wstring(app.fontPanel_.matches[script].size())+L"/"+
+                             std::to_wstring(choices[script].size());
+            const auto& runs=app.g_.textRuns_;
+            require(std::any_of(runs.begin(),runs.end(),[&](const auto& run){return run.text==label;}),
+                    "each font column displays its matches and total, including zero matches");
+        }
+        tap(host,box(ui.fontLists[1].cx(),ui.fontLists[1].top+12,12,12));
+        require(app.g_.uiFonts().names[1]==L"Georgia","select the filtered font rather than its display index");
+        app.g_.setFonts({}); // Simulate the fallback in use before the family was installed.
+        SendMessageW(owner,WM_FONTCHANGE,0,0);
+        require(app.g_.uiFonts()==app.lib_.session.uiFonts && app.g_.uiFonts().names[1]==L"Georgia" &&
+                app.fontPanel_.query==L"GeOrGiA" && app.fontPanel_.matches[0].empty() &&
+                !app.fontPanel_.matches[1].empty() && app.drawFloatingPanel(),
+                "system font changes refresh active fonts without losing the filter");
+        tap(host,box(ui.fontSearch.right-12,ui.fontSearch.cy(),12,12));
+        require(!app.edit_ && app.fontPanel_.matches[1].size()==choices[1].size(),"clear font filter");
+        tap(host,ui.fontDefaults);
+        require(!app.g_.uiFonts().custom() && !app.lib_.session.uiFonts.custom(),"reset both UI fonts");
+        tap(host,ui.themePage);
+        require(app.panel_==Panel::colors && app.lib_.theme==3,"font settings preserve the theme");
         require(app.hit({ui.colors[3].cx(),ui.colors[3].cy()}).control<panelBody,"no stale hit area behind a detached panel");
         const auto volumeBefore=app.lib_.volume;
         const int direction=volumeBefore>=.5?-1:1;
@@ -1003,10 +1064,12 @@ class ViewTest {
         const auto& ui=app.ui_;
         auto checkSearchFont=[&](const char* reason) {
             // Inspect the native edit itself, not the fallback drawn by render().
-            auto font=reinterpret_cast<HFONT>(SendMessageW(app.searchEdit_,WM_GETFONT,0,0));
-            LOGFONTW info{};
-            require(font && GetObjectW(font,sizeof(info),&info) &&
-                    info.lfHeight==-std::lround(14*app.scale_),reason);
+            // Rich Edit reports the actual character height in twips.
+            CHARFORMAT2W cf{};
+            cf.cbSize=sizeof(cf);
+            SendMessageW(app.searchEdit_,EM_GETCHARFORMAT,SCF_DEFAULT,reinterpret_cast<LPARAM>(&cf));
+            require((cf.dwMask&CFM_SIZE) && MulDiv(cf.yHeight,GetDpiForWindow(app.searchEdit_),1440)==
+                    std::lround(14*app.scale_),reason);
         };
         auto clickAt=[&](float x,float y) {
             auto point=MAKELPARAM(std::lround(x*app.scale_),std::lround(y*app.scale_));
@@ -1057,6 +1120,30 @@ class ViewTest {
             checkSearchFont("search font tracks display scale changes");
         }
         auto type=[&](const wchar_t* text) {SetWindowTextW(app.searchEdit_,text);};
+        type(L"夜Music");
+        require(app.filter_.query==L"夜Music","native mixed-script search reaches the playlist");
+        SendMessageW(app.searchEdit_,EM_SETSEL,1,3);
+        auto trial=lib.session.uiFonts;
+        trial.names[1]=L"Arial";
+        app.applyFonts(trial);
+        ComPtr<IUnknown> ole;
+        ComPtr<ITextDocument> doc;
+        SendMessageW(app.searchEdit_,EM_GETOLEINTERFACE,0,reinterpret_cast<LPARAM>(ole.GetAddressOf()));
+        require(ole && SUCCEEDED(ole.As(&doc)),"native search supports mixed fonts");
+        for (int i:{0,1}) {
+            ComPtr<ITextRange> range;
+            ComPtr<ITextFont> face;
+            check_hresult(doc->Range(i,i+1,&range));
+            check_hresult(range->GetFont(&face));
+            BSTR name{};
+            check_hresult(face->GetName(&name));
+            const std::wstring actual(name,SysStringLen(name));
+            SysFreeString(name);
+            require(actual==trial.family(i),"search uses the selected Chinese and English fonts");
+        }
+        require(SendMessageW(app.searchEdit_,EM_GETSEL,0,0)==MAKELONG(1,3),"font change preserves search selection");
+        app.applyFonts({});
+        type(L"");
         SendMessageW(app.searchEdit_,WM_CHAR,L'夜',0);
         clickAt(ui.list.cx(),ui.list.bottom-8);
         require(app.searchEdit_ && app.filter_.query==L"夜","blank space preserves a nonempty search");
@@ -1065,6 +1152,13 @@ class ViewTest {
                 !album.expanded && app.scroll_==0,"live search: ignore directory, expand matches, retain original offsets");
         render(L"search.png",856,584,Panel::none,Session::defaultTheme);
         require(ui[searchBox].right<ui[search].left && ui[searchBox].cy()==ui.headerY,"inline search in wide pane");
+        const auto searchRows=app.rows_;
+        app.click({lyricsTab});
+        require(ui.sideLyrics && !ui[searchBox].width() && !IsWindowVisible(app.searchEdit_) &&
+                app.filter_.query==L"夜","hide the editor, retain the current search");
+        app.openSearch();
+        require(ui.hasList() && !ui.sideLyrics && ui[searchBox].width()>0 && app.rows_==searchRows,
+                "search from side lyrics restores the filtered list");
         render(L"search-narrow.png",Layout::minWidth,Layout::minHeight);
         require(ui[searchBox].top>ui[add].bottom && ui[searchBox].bottom<ui.list.top &&
                 app.hit({ui[searchClear].cx(),ui[searchClear].cy()})==Hit{searchClear},"compact search and clear");
@@ -1502,6 +1596,650 @@ class ViewTest {
         s=saved;
     }
 
+    static void checkMistDiffusion() {
+        MistField base;
+        base.seed=5029;
+        base.advance(.03125f);
+        const auto first=base;
+        base.advance(.03125f);
+        require(base.blend==.5f && !base.frame && base.next==first.next && base.current==first.current,
+                "interpolated frames do not rerun transport");
+        base.advance(.0625f);
+        require(base.frame==1 && base.blend==0 && base.current==first.next,
+                "a keyframe becomes the start of the next interval without a jump");
+        // Transport across both former band boundaries and the central row.
+        std::fill(base.next.begin(),base.next.end(),0.f);
+        auto pulse=base;
+        constexpr int w=MistField::width,h=MistField::height;
+        for (int y:{h/3,h/2,2*h/3}) pulse.next[y*w+w/2]=1;
+        // Follow isolated cells in free air, at the obstacle and on either
+        // flank. Subtract the source-only run to measure actual transport.
+        constexpr int freeAir=h/4*w+w/2,centre=h/2*w+w/2;
+        constexpr int upper=(h/2-14)*w+w/3,lower=(h/2+14)*w+w/3;
+        constexpr int downstream=upper+w/3;
+        for (int k:{freeAir,upper,lower,downstream}) pulse.next[k]=1;
+        base.advance(MistField::step);
+        pulse.advance(MistField::step);
+        for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x)
+            require(base.next[y*w+x]==0,"empty interior receives no replacement cloud shapes");
+        auto moved=[&](int k){return pulse.next[k]-base.next[k];};
+        require(moved(freeAir+1)>moved(freeAir-1) && moved(freeAir+1)>moved(centre+1),
+                "crosswind carries clouds east and slows near lyrics");
+        require(moved(upper-w)>moved(upper+w) && moved(lower+w)>moved(lower-w) &&
+                moved(downstream+w)>moved(downstream-w),"air divides and rejoins around the lyrics");
+        for (int y:{h/3,h/2,2*h/3}) {
+            const int k=y*w+w/2;
+            require(pulse.next[k-w]>base.next[k-w] && pulse.next[k+w]>base.next[k+w],
+                    "the field crosses the former boundaries and the active lyric");
+        }
+        auto slow=pulse;
+        pulse.advance(0);
+        require(pulse.current==slow.current && pulse.revision==slow.revision,"zero speed preserves the displayed field");
+        pulse.advance(1.5f);
+        for (int i=0;i<96;++i) slow.advance(1.f/64);
+        require(pulse.current==slow.current && pulse.next==slow.next && pulse.blend==slow.blend,
+                "the same time gives the same motion regardless of presentation rate");
+        MistField other;
+        other.seed=944271;
+        other.advance(.03125f);
+        require(first.next!=other.next,"different random seeds vary the wind");
+        for (int i=0;i<480;++i) {
+            // Simulate a line change every three seconds for the last 12 s.
+            if (i>=384 && i%24==0) other.updraft.push(.47f,.55f,.035f,.067f);
+            other.advance(MistField::step);
+        }
+        const auto [lo,hi]=std::minmax_element(other.current.begin(),other.current.end());
+        require(*lo>=0 && *hi<=1 && *hi-*lo>.35f,"clouds stay bounded and varied during continuous playback");
+        constexpr int pad=MistField::margin,visible=MistField::viewWidth*MistField::viewHeight;
+        int open=0;
+        for (int y=pad;y<h-pad;++y) for (int x=pad;x<w-pad;++x)
+            open+=other.current[y*w+x]<.12f;
+        require(open>visible*.25f && open<visible*.90f,"cloud banks keep both open sky and visible volume");
+    }
+
+    void checkMistMotion(ComPtr<IWICBitmap> frame) {
+        auto& motion=app.mist_;
+        auto& g=app.g_;
+        const auto saved=motion;
+        const auto texture=g.mist_;
+        motion.field.seed=5029;
+        const auto& ui=app.ui_;
+        UINT w,h;
+        check_hresult(frame->GetSize(&w,&h));
+        auto pixels=[&] {
+            std::vector<DWORD> data(w*h);
+            check_hresult(frame->CopyPixels(nullptr,4*w,4*w*h,reinterpret_cast<BYTE*>(data.data())));
+            return data;
+        };
+        const auto before=pixels();
+        auto drift=[&] {
+            g.target_->BeginDraw();
+            app.compose(false,true);
+            check_hresult(g.target_->EndDraw());
+        };
+        motion.field.advance(1.f/64);
+        drift();
+        const auto intermediate=pixels();
+        motion.field.advance(1.f/64);
+        drift();
+        require(intermediate!=before && intermediate!=pixels() && motion.field.frame==0,
+                "adjacent interpolation frames visibly differ between solver steps");
+        for (int i=0;i<40;++i) motion.field.advance(MistField::step);
+        drift();
+        require(texture.Get()==g.mist_.Get(),"interpolation reuses the tinted bitmap");
+        const auto after=pixels();
+        std::array<int,3> changed{};
+        for (UINT y=0;y<h;++y) for (UINT x=0;x<w;++x) {
+            if (before[y*w+x]==after[y*w+x]) continue;
+            require(x>=std::floor(ui.split),"mist leaves the player untouched");
+            ++changed[3*y/h];
+        }
+        for (int count:changed) require(count>100,"the top, centre and bottom of the pane all flow");
+        g.target_->BeginDraw();
+        app.compose();
+        check_hresult(g.target_->EndDraw());
+        const auto full=pixels();
+        for (UINT y=0;y<h;++y) for (UINT x=UINT(std::ceil(ui.split));x<w;++x)
+            require(full[y*w+x]==after[y*w+x],"mist redraw must match full composition");
+        motion=saved;
+    }
+
+    static void checkOpenMistEdges() {
+        constexpr int w=MistField::width,h=MistField::height,pad=MistField::margin;
+        // Mark a small patch just inside each edge. A wide rising pulse
+        // fans out near its top and draws air down along its flanks.
+        auto cross=[](int x,int y,float line,int dx,int dy) {
+            MistField cloud;
+            cloud.current.assign(w*h,0.f);
+            for (int j=y-1;j<=y+1;++j) std::fill_n(cloud.current.begin()+j*w+x-1,3,1.f);
+            cloud.next=cloud.current;
+            cloud.updraft.push(line,.9f,.035f,.067f);
+            for (int n=0;n<6;++n) cloud.advance(1.f/60);
+            float beyond=0,opposite=0;
+            for (int j=0;j<h;++j) for (int i=0;i<w;++i) {
+                const int side=dx?(dx<0?i:w-1-i):(dy<0?j:h-1-j);
+                if (side<pad) beyond+=cloud.current[j*w+i];
+                if (side>=(dx?w:h)-pad) opposite+=cloud.current[j*w+i];
+            }
+            require(beyond>4.5f && opposite==0 && cloud.current==cloud.next,
+                    "clouds can cross every edge without wrapping or sticking");
+        };
+        cross(w/2,pad+1,.06f,0,-1);
+        cross(pad+1,h/2-22,.5f,-1,0);
+        cross(w-pad-2,h/2-22,.5f,1,0);
+        cross(w-pad-8,h-pad-2,.96f,0,1);
+
+        // A pulse from the usual reading position should reach the top
+        // without a second push. Isolate it from the prevailing crosswind.
+        MistField lifted;
+        lifted.current.assign(w*h,0.f);
+        for (int y=pad+2;y<pad+6;++y)
+            std::fill_n(lifted.current.begin()+y*w+w/2-4,9,1.f);
+        lifted.next=lifted.current;
+        lifted.updraft.push(.47f,.33f,.035f,.067f);
+        lifted.updraft.advance(2.f,lifted);
+        const auto top=lifted.current.begin()+pad*w;
+        const auto n=std::count_if(lifted.current.begin(),top,[](float c){return c>.25f;});
+        require(n>=9,"a normal line change carries cloud beyond the top of the pane");
+    }
+
+    static void checkMistInterpolation() {
+        constexpr int w=MistField::width,h=MistField::height,cols=MistField::Updraft::cols;
+        // A quadratic and a bilinear surface have known values even between
+        // cells. This exercises both animation endpoints across a flow reversal.
+        auto layers=[](float x,float dy) {
+            const float u=x/w,v=.5f+.25f*dy;
+            return std::array{.5f*(u*u+v*v),(1-u)*(1-v)};
+        };
+        MistField field;
+        field.current.resize(w*h);
+        field.next.resize(w*h);
+        for (int j=-1;j<=1;++j) for (int x=0;x<w;++x) {
+            const auto values=layers(float(x),float(j));
+            const int k=(h/2+j)*w+x;
+            field.current[k]=values[0];
+            field.next[k]=values[1];
+        }
+        // A uniform 16 cells/s lift plus a slightly faster row below it
+        // produces a quarter-cell rise and horizontal flow away from centre.
+        auto& wind=field.updraft;
+        wind.velocity.assign(cols*wind.rows,16.f);
+        wind.scratch.resize(wind.velocity.size());
+        std::fill_n(wind.velocity.begin()+(wind.rows/2+1)*cols,cols,18.f);
+        wind.transport(1.f/64,field);
+        for (int x=2;x<w-3;++x) {
+            const auto expected=layers(x-.7f*(x-w*.5f)/128,.25f);
+            const int k=h/2*w+x;
+            require(std::abs(field.current[k]-expected[0])<5e-7f &&
+                    std::abs(field.next[k]-expected[1])<5e-7f,
+                    "backtracing agrees on scalar edges, adjacent cells and both sides of the gust");
+        }
+    }
+
+    static void checkLyricWind() {
+        constexpr int w=MistField::width,h=MistField::height,k=(h/2)*w+w/2;
+        constexpr int cols=MistField::Updraft::cols;
+        MistField wind;
+        wind.seed=5029;
+        wind.current.assign(w*h,0);
+        wind.current[k]=1;
+        wind.next=wind.current;
+        const auto still=wind;
+        // Follow the crest of a small cloud through a typical one-line slide.
+        auto liftAt=[&](int fps) {
+            auto bank=still;
+            for (int y=-4;y<=4;++y) std::fill_n(bank.current.begin()+k+y*w-8,17,1.f);
+            bank.next=bank.current;
+            float previous=0;
+            for (int n=1;n<=fps;++n) {
+                const float u=std::min(1.f,n/(.26f*fps));
+                const float progress=u*u*(3-2*u);
+                bank.updraft.push(.5f,.33f,.035f,.067f*(progress-previous));
+                bank.advance(1.f/fps);
+                previous=progress;
+            }
+            int crest=0;
+            for (int i=1;i<=h/2;++i)
+                if (bank.current[k-i*w]>bank.current[k-crest*w]) crest=i;
+            require(crest>h/12 && bank.current[k-crest*w]>.6f && bank.current[k]<.35f,
+                    "the whole cloud rises beyond the lyric step and stays distinct after the slide");
+            return std::pair{crest,std::move(bank)};
+        };
+        auto [crest,plume]=liftAt(60);
+        require(std::abs(liftAt(30).first-crest)<=2,"lyric lift stays consistent at both mist timer rates");
+        // Keep the off-screen inlets outside the measured region.
+        auto profile=[&] {
+            struct Profile { double mass{},x{},y{},spread{},peak{}; } p;
+            constexpr int pad=MistField::margin;
+            for (int y=pad;y<h-pad;++y) for (int x=w/3;x<w-pad;++x) {
+                const double c=plume.current[y*w+x];
+                p.mass+=c;
+                p.x+=x*c;
+                p.y+=y*c;
+                p.spread+=(x*x+y*y)*c;
+                p.peak=std::max(p.peak,c);
+            }
+            require(p.mass>0,"the lifted cloud still exists");
+            p.x/=p.mass;
+            p.y/=p.mass;
+            p.spread=p.spread/p.mass-p.x*p.x-p.y*p.y;
+            return p;
+        };
+        for (int i=0;i<16;++i) plume.advance(MistField::step);
+        require(plume.updraft.velocity.empty(),"the wind stops before measuring passive transport");
+        const auto calm=profile();
+        for (int i=0;i<40;++i) plume.advance(MistField::step);
+        const auto later=profile();
+        require(std::abs(later.mass-calm.mass)<.1*calm.mass && later.x>calm.x+4 && later.y<h*.45,
+                "the crosswind carries the raised cloud without rebuilding it at its old position");
+        require(later.spread>calm.spread && later.peak<calm.peak,
+                "after the wind stops the density spreads and its peak falls");
+        auto& jet=wind.updraft;
+        jet.push(.5f,.3f,.035f,0);
+        jet.push(.5f,0,.035f,.06f);
+        require(jet.velocity.empty(),"stationary and blank rows produce no wind");
+        jet.push(.5f,.3f,.035f,.06f);
+        const auto initial=jet.velocity;
+        wind.advance(.1f,0);
+        require(initial==jet.velocity && wind.current==still.current,"zero speed freezes the wind");
+        wind.advance(1.f/60);
+        require(wind.current[k-w]>0 && wind.current[k+w]==0 && wind.next==wind.current,
+                "lift acts upwards on both interpolation endpoints");
+        auto moment=[](const auto& v) {
+            float total=0,cy=0,spread=0;
+            for (int i=0;i<int(v.size());++i) {
+                const int x=i%cols-cols/2;
+                total+=v[i];
+                cy+=v[i]*(i/cols);
+                spread+=v[i]*x*x;
+            }
+            return std::array{total,cy/total,spread/total};
+        };
+        const auto before=moment(initial);
+        wind.advance(.25f);
+        const auto after=moment(jet.velocity);
+        require(after[0]<before[0] && after[1]<before[1] && after[2]>before[2],
+                "the pulse rises, diffuses laterally and loses energy");
+        for (int i=0;i<40;++i) jet.push(.5f,.9f,.035f,.2f);
+        require(*std::max_element(jet.velocity.begin(),jet.velocity.end())<=MistField::Updraft::maxLift,
+                "rapid scroll caps wind speed");
+        MistField control=still;
+        control.advance(.25f);
+        control.advance(1.f/60);
+        for (int n=0;n<80;++n) {
+            wind.advance(MistField::step);
+            control.advance(MistField::step);
+            require(std::all_of(wind.current.begin(),wind.current.end(),[](float c){return c>=0 && c<=1;}),
+                    "strong gusts keep the cloud density within the colour ramp");
+            for (int y=0;y<h;++y)
+                require(wind.current[y*w]==control.current[y*w],"fresh clouds preserve the original inflow");
+        }
+        require(jet.velocity.empty(),"wind solver stops after the gust dissipates");
+    }
+
+    void lyricSidebar() {
+        checkMistDiffusion();
+        checkOpenMistEdges();
+        checkMistInterpolation();
+        checkLyricWind();
+        using enum Control;
+        auto& ui=app.ui_;
+        auto& s=app.lib_.session;
+        const auto saved=s;
+        const auto position=app.playback_.seconds;
+        auto original=std::move(app.lyrics_);
+        app.lyrics_=lyrics::parse(
+            L"[00:00]沿海公路\n[00:05]清早出发\n[00:10]经过第一座桥\n[00:15]车站旁的书店\n"
+            L"[00:20]一封明信片\n[00:25]山间小路\n[00:30]抵达车站\n[00:35]小镇的午后\n"
+            L"[00:40]旧码头的钟楼\n[00:45]在长椅上停一会儿\n[00:50]<00:50>我们走到<00:53>了海边\n"
+            L"[00:55]沿着防波堤向前走，直到看见远处那座白色的灯塔\n[01:00]下午的渡轮\n"
+            L"[01:05]海面上升起薄雾\n[01:10]暮色里的渔港\n[01:15]日落之后\n[01:20]启程回家");
+        app.lyricPage_={};
+        auto hit=[&](Control c){return app.hit({ui[c].cx(),ui[c].cy()});};
+        render(L"sidebar-list.png",856,640);
+        const auto art=ui.art;
+        require(!ui.sideLyrics && ui.hasList() && hit(lyricsTab)==Hit{lyricsTab},"playlist is the initial tab");
+        app.syncMist(true);
+        require(!app.mist_.period,"playlist does not animate mist");
+        app.click(hit(lyricsTab));
+        app.mouseMove({-1,-1});
+        auto frame=render(L"sidebar-lyrics.png",856,640,Panel::none,Session::defaultTheme);
+        require(ui.sideLyrics && !ui.hasList() && ui[lyric].left>ui.split && ui.art.height()>art.height() &&
+                !app.sideMenuVisible() && hit(lyricMenu)!=Hit{lyricMenu} && hit(lyric)==Hit{lyric} && !ui[add].width() &&
+                app.lyricPage_.rows.size()>5 && app.lyricPage_.center==10 && !app.playingMarkBounds().width(),
+                "one lyrics view, adaptive lines, no hidden playlist controls");
+        const auto& page=app.lyricPage_;
+        const auto capacity=page.capacity;
+        const auto initialFocus=page.focusY;
+        const auto deadline=app.lyricHeaderDeadline_;
+        require(deadline && app.lyricHeaderOpacity()==1 && hit(close)==Hit{close},"lyric view starts with controls");
+        auto headerPixels=[&] {
+            const auto r=ui.lyricHeader();
+            const WICRect crop{int(r.left)+2,0,int(r.width())-2,int(r.height())};
+            std::vector<DWORD> data(crop.Width*crop.Height);
+            check_hresult(frame->CopyPixels(&crop,4*crop.Width,UINT(4*data.size()),reinterpret_cast<BYTE*>(data.data())));
+            return data;
+        };
+        auto repaintHeader=[&] {
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            g.clip(ui.lyricHeader());
+            app.drawLyricBackground();
+            app.drawTopControls();
+            g.unclip();
+            check_hresult(g.target_->EndDraw());
+            return headerPixels();
+        };
+        const auto visibleHeader=headerPixels();
+        app.fadeLyricHeader(deadline+100);
+        require(app.lyricHeaderOpacity()>0 && app.lyricHeaderOpacity()<1,"lyric controls fade before hiding");
+        const auto fadingHeader=repaintHeader();
+        app.fadeLyricHeader(deadline+220);
+        const auto hiddenHeader=repaintHeader();
+        require(visibleHeader!=fadingHeader && fadingHeader!=hiddenHeader,"the rendered toolbar fades into the mist");
+        app.mouseMove({ui[lyric].cx(),ui[lyric].cy()});
+        require(!app.lyricHeaderOpacity() && !app.lyricHeaderDeadline_ && hit(lyric)==Hit{lyric},
+                "ordinary lyric interaction keeps header hidden");
+        for (auto button:{playlist,pin,mini,minimize,maximize,close,listTab,lyricsTab,lyricMenu})
+            require(hit(button).control==none,"a hidden header must never accept a click");
+        app.mouseMove({-1,-1});
+        render(L"sidebar-lyrics-idle-forest.png",856,640,Panel::none,9);
+        render(L"sidebar-lyrics-idle-light.png",856,640);
+        frame=render(L"sidebar-lyrics-idle.png",856,640,Panel::none,Session::defaultTheme);
+        require(headerPixels()==hiddenHeader,"the partial fade leaves only the original background");
+        require(page.focusY==initialFocus && page.capacity==capacity && !page.slide.active(),
+                "hiding controls leaves the playhead in place");
+        auto background=app.g_.mist_;
+        checkMistMotion(frame);
+        checkClockRepaint(frame);
+        require(background && app.g_.mist_.Get()==background.Get(),"karaoke repaints reuse the mist texture");
+        const auto still=app.mist_;
+        app.mist_.field.seed=5029;
+        for (int i=0;i<144;++i) app.mist_.field.advance(MistField::step);
+        checkClockRepaint(render(L"sidebar-mist-flow.png",856,640,Panel::none,Session::defaultTheme));
+        s.mistDensity=Session::maxMistDensity;
+        for (int theme:{Session::defaultTheme,1}) {
+            render(theme==1?L"sidebar-mist-max-light.png":L"sidebar-mist-max-dark.png",856,640,Panel::none,theme);
+            // Sample the same sky, wisp and cloud tops in both theme ramps.
+            const auto* ramp=app.g_.mistTints_.data()+(MistField::viewHeight/2)*256;
+            auto brightness=[&](int i) {
+                const auto c=ramp[i];
+                return int(((c>>16)&255)+2*((c>>8)&255)+(c&255))/4;
+            };
+            require(brightness(102)-brightness(0)>14 && brightness(216)>brightness(178),
+                    "at full density, wisps stand out and bright cloud tops retain detail");
+        }
+        s.mistDensity=Session::defaultMistDensity;
+        app.mist_=still;
+        const auto middle=app.playback_.seconds;
+        app.playback_.seconds=0;
+        checkMistMotion(render(L"sidebar-lyrics-first.png",856,640,Panel::none,9));
+        app.playback_.seconds=middle;
+        app.focus_={listTab};
+        app.changeFocus(1);
+        require(app.focus_==Hit{lyricsTab} && app.lyricHeaderOpacity()==1 && app.sideMenuVisible(),
+                "keyboard focus reveals the hidden tabs");
+        app.focus_={};
+        app.mouseMove({ui.width-150,48});
+        require(app.lyricHeaderOpacity()==1 && hit(listTab)==Hit{listTab} && hit(close)==Hit{close},
+                "the empty area between buttons reveals the full toolbar");
+        frame=render(L"sidebar-lyrics.png",856,640,Panel::none,Session::defaultTheme);
+        // Change the theme on the same surface, with a partially sung word.
+        const WICRect active{int(ui[lyric].left),int(page.focusY-page.step*.5f),int(ui[lyric].width()),int(page.step)};
+        std::vector<DWORD> pixels(active.Width*active.Height);
+        for (int index=0;index<int(std::size(themes));++index) {
+            app.lib_.theme=index;
+            app.g_.target_->BeginDraw();
+            app.drawSideLyrics();
+            check_hresult(app.g_.target_->EndDraw());
+            check_hresult(frame->CopyPixels(&active,4*active.Width,UINT(4*pixels.size()),reinterpret_cast<BYTE*>(pixels.data())));
+            for (Color expected:{themes[index].ink,themes[index].accent})
+                require(std::any_of(pixels.begin(),pixels.end(),[&](DWORD pixel){return (pixel&0xffffff)==expected;}),
+                        "sidebar uses each theme's text and highlight colors");
+        }
+        app.lib_.theme=Session::defaultTheme;
+        checkClockRepaint(frame);
+        auto showMenu=[&] {
+            app.mouseMove({ui[lyricsTab].cx(),ui[lyricsTab].cy()});
+            require(app.sideMenuVisible() && ui[lyricsTab].right==ui[lyricMenu].left &&
+                    hit(lyricMenu)==Hit{lyricMenu},"hover reveals the adjacent lyrics menu");
+            app.mouseMove({ui[lyricMenu].cx(),ui[lyricMenu].cy()});
+            require(app.hover_==Hit{lyricMenu} && app.sideMenuVisible(),"menu stays visible over the dots");
+        };
+        showMenu();
+        render(L"sidebar-lyrics-hover.png",856,640);
+        app.mouseMove({ui[lyric].cx(),ui[lyric].cy()});
+        require(!app.sideMenuVisible() && hit(lyricMenu)!=Hit{lyricMenu},"idle menu leaves no invisible button");
+        app.mouseMove({-1,-1});
+        app.playback_.seconds=49.94;
+        render(L"sidebar-lyrics-before.png",856,640,Panel::none,Session::defaultTheme);
+        require(!page.slide.active(),"a seek repositions lyrics immediately");
+        app.syncMist(true);
+        const auto& wind=app.mist_.field.updraft.velocity;
+        require(wind.empty(),"seeking does not stir clouds");
+        app.playback_.seconds=50.04;
+        render(L"sidebar-lyrics-start.png",856,640,Panel::none,Session::defaultTheme);
+        const auto started=page.slide.start;
+        require(page.slide.active() && page.slide.fromTop>page.slide.toTop && page.center==10,
+                "normal line change keeps outgoing rows");
+        app.advanceLyricSlide(started+std::chrono::milliseconds(130));
+        require(page.slide.windSpan>.1f && page.slide.windSpan<.7f && !wind.empty(),
+                "an upward lyric transition pushes air across the visible phrase");
+        const auto pulse=wind;
+        app.advanceLyricSlide(started+std::chrono::milliseconds(130));
+        require(wind==pulse,"repainting the same position does not add wind");
+        render(L"sidebar-lyrics-transition.png",856,640,Panel::none,Session::defaultTheme);
+        const int visible=app.lyricRowAt({ui[lyric].cx(),page.focusY+.45f*page.step});
+        require(page.displayedTop()<page.slide.fromTop && page.displayedTop()>page.slide.toTop &&
+                visible>=0 && page.visibleRows()[visible].line==10,"hit testing follows moving lyrics");
+        const auto revision=app.mist_.field.revision;
+        const auto frozen=app.g_.mist_;
+        s.mistSpeed=0;
+        app.syncMist(true);
+        app.handle(WM_TIMER,App::mistTimer,0);
+        app.advanceLyricSlide(started+std::chrono::milliseconds(200));
+        require(!app.mist_.period && wind.empty() && !page.slide.windSpan && page.slide.progress>.5f &&
+                app.mist_.field.revision==revision && app.g_.mist_.Get()==frozen.Get(),
+                "zero speed stops an active gust and ignores late ticks while lyrics keep scrolling");
+        s.mistSpeed=Session::defaultMistSpeed;
+        app.syncMist(true);
+        app.advanceLyricSlide(started+std::chrono::milliseconds(300));
+        require(!page.slide.active() && page.displayedTop()==page.top && wind.empty(),
+                "transition settles without replaying the interrupted gust");
+        auto repaint=[&] {
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            app.drawSideLyrics();
+            check_hresult(g.target_->EndDraw());
+        };
+        app.scrollLyrics(1);
+        repaint();
+        require(page.slide.active(),"scroll moves one visual line");
+        app.advanceLyricSlide(page.slide.start+std::chrono::milliseconds(90));
+        const float rowY=page.focusY;
+        const auto rowBefore=page.visibleRows().at(page.rowAt(rowY));
+        app.scrollLyrics(-1);
+        repaint();
+        const auto rowAfter=page.visibleRows().at(page.rowAt(rowY));
+        require(page.slide.active() && rowBefore.line==rowAfter.line && rowBefore.part==rowAfter.part &&
+                page.visibleRows().size()<=size_t(capacity+2),"interrupted slide retains visible rows");
+        const auto beforeReverse=wind;
+        app.advanceLyricSlide(page.slide.start+std::chrono::milliseconds(100));
+        require(page.slide.toTop>page.slide.fromTop && wind==beforeReverse,"downward scrolling adds no updraft");
+        app.handle(WM_TIMER,App::lyricTimer,0);
+        app.syncMist(true);
+        require(app.mist_.period==15 || app.mist_.period==30,"smooth timer for visible lyric mist");
+        app.handle(WM_SIZE,SIZE_MINIMIZED,0);
+        app.handle(WM_TIMER,App::mistTimer,0);
+        require(!app.mist_.period && wind.empty(),
+                "minimize stops the mist timer and releases the active gust");
+        app.handle(WM_TIMER,App::lyricSlideTimer,0);
+        require(!page.slide.active() && page.rows.empty(),"minimize stops motion including queued frames");
+        app.syncPlaybackTimers(false);
+        app.playback_.seconds=position;
+        app.toggleMini();
+        require(!ui.hasSidebar() && ui[lyric].width()>0 && s.lyricsPane,"mini uses its own lyrics and remembers the tab");
+        app.syncMist(true);
+        require(!app.mist_.period,"hidden sidebar does not animate");
+        app.toggleMini();
+        require(ui.sideLyrics && ui[lyric].left>ui.split,"leaving mini returns to the lyrics tab");
+        app.togglePlaylist();
+        require(!ui.hasSidebar() && ui[lyric].right<ui.split && ui[lyric].width()>0,"collapsed sidebar uses cover lyrics");
+        app.togglePlaylist();
+        require(ui.sideLyrics && ui[lyric].left>ui.split,"expand restores the selected tab");
+        render(L"sidebar-lyrics-tall.png",920,930);
+        require(app.lyricPage_.capacity>capacity,"taller lyrics pane fits more lines");
+        showMenu();
+        app.click(hit(lyricMenu));
+        require(app.panel_==Panel::commands && app.sideMenuVisible(),"sidebar menu opens and stays visible");
+        app.fadeLyricHeader(app.lyricHeaderDeadline_+220);
+        require(app.lyricHeaderOpacity()==1 && app.sideMenuVisible(),"keep the header while adjusting lyrics");
+        require(app.popup_.options.size()==8 && app.popup_.options[3].action==Action::lyricTiming &&
+                app.popup_.options[4].action==Action::lyricSize && app.popup_.options[5].action==Action::lyricSpacing &&
+                app.popup_.options[6].action==Action::mistDensity && app.popup_.options[7].action==Action::mistSpeed,
+                "sidebar offset precedes typography and cloud controls");
+        auto settingHit=[&](Control control,int delta) {
+            auto r=ui.panel;
+            const int row=control==lyricSize?4:control==lyricSpacing?5:control==mistDensity?6:7;
+            const auto point=Point{r.right-68+38.f*delta,r.top+24+36.f*row};
+            require(app.hit(point)==Hit{control,delta},"sidebar setting in menu");
+            app.click(app.hit(point));
+        };
+        settingHit(lyricSize,1);
+        settingHit(lyricSpacing,1);
+        require(s.sideLyricSize==Session::defaultSideSize+1 && s.sideLyricSpacing==Session::defaultSideSpacing+1 &&
+                s.lyricSize==saved.lyricSize && s.lyricSpacing==saved.lyricSpacing,"separate sidebar typography");
+        settingHit(lyricSpacing,0);
+        require(s.sideLyricSpacing==Session::defaultSideSpacing,"reset side spacing in menu");
+        wheel(box(ui.panel.right-68,ui.panel.cy()+54,20,20),WHEEL_DELTA);
+        require(s.sideLyricSpacing==Session::defaultSideSpacing+1,"wheel on menu side spacing");
+        settingHit(mistDensity,1);
+        settingHit(mistSpeed,-1);
+        require(s.mistDensity==55 && s.mistSpeed==9 && app.canDrawPartial(false,true),
+                "mist menu supports live animation previews");
+        wheel(box(ui.panel.right-68,ui.panel.cy()+126,20,20),WHEEL_DELTA);
+        wheel(box(ui.panel.right-68,ui.panel.cy()+90,20,20),-WHEEL_DELTA);
+        require(!s.customMist(),"wheel controls density and speed independently");
+        app.adjustLyricSetting(mistSpeed,-100);
+        app.syncMist(true);
+        require(!s.mistSpeed && !app.mist_.period,"zero speed disables the timer");
+        app.adjustLyricSetting(mistDensity,100);
+        require(s.mistDensity==100,"maximum mist density");
+        auto contrast=[](ComPtr<IWICBitmap> image) {
+            // Sample a single row between the window buttons and tab labels.
+            const WICRect row{410,48,420,1};
+            std::array<BYTE,420*4> pixels{};
+            check_hresult(image->CopyPixels(&row,420*4,420*4,pixels.data()));
+            int lo=255,hi=0;
+            for (int i=2;i<420*4;i+=4) {
+                lo=std::min(lo,int(pixels[i]));
+                hi=std::max(hi,int(pixels[i]));
+            }
+            return hi-lo;
+        };
+        const auto heavy=contrast(render(L"sidebar-mist-strong.png",856,640,Panel::commands,Session::defaultTheme));
+        const auto cached=app.g_.mistPixels_;
+        app.adjustLyricSetting(mistSpeed,100);
+        app.syncMist(true);
+        require(app.mist_.period,"positive speed activates mist again");
+        app.adjustLyricSetting(mistDensity,-100);
+        app.syncMist(true);
+        app.handle(WM_TIMER,App::mistTimer,0);
+        require(!s.mistDensity && s.mistSpeed==30 && !app.mist_.period && app.mist_.field.revision==revision,
+                "zero density also disables the timer and ignores pending ticks");
+        const auto clear=contrast(render(L"sidebar-mist-clear.png",856,640,Panel::commands,Session::defaultTheme));
+        require(!app.g_.mist_ && app.g_.mistPixels_==cached && app.g_.mistPalette_.density==100,
+                "zero density draws the theme without regenerating colours, pixels or a cloud bitmap");
+        settingHit(mistDensity,0);
+        app.popup_.highlight=7;
+        app.key(VK_LEFT,false);
+        require(s.mistSpeed==29,"keyboard speed adjustment");
+        app.key(VK_RETURN,false);
+        require(!s.customMist() && app.panel_==Panel::commands,"click and keyboard restore the defaults");
+        app.syncMist(true);
+        require(app.mist_.period,"restoring density and speed restarts the animation");
+        const auto period=app.mist_.period;
+        app.adjustLyricSetting(mistSpeed,-8);
+        app.syncMist(true);
+        require(app.mist_.period>=period && app.mist_.period==30,"slow diffusion limits idle wakeups");
+        settingHit(mistSpeed,0);
+        auto menu=render(L"sidebar-mist-menu.png",856,640,Panel::commands,Session::defaultTheme);
+        const auto medium=contrast(menu);
+        require(clear==0 && medium>clear && heavy>medium,"density changes the actual cloud contrast");
+        checkMistMotion(menu);
+        const auto timing=box(ui.panel.right-68,ui.panel.cy()-18,44,26);
+        require(app.hit({timing.cx(),timing.cy()})==Hit{lyricTiming,0},"sidebar timing readout");
+        wheel(timing,WHEEL_DELTA);
+        require(app.lyricDelay_==-100 && app.panel_==Panel::commands,"wheel up advances the lyrics");
+        wheel(timing,-WHEEL_DELTA);
+        require(app.lyricDelay_==0,"wheel down delays the lyrics");
+        app.openPanel(Panel::none);
+        wheel(ui[lyric],WHEEL_DELTA,MK_SHIFT);
+        require(s.sideLyricSize==Session::defaultSideSize+2,"resize side lyrics with shift wheel");
+        app.playback_.seconds=56;
+        auto narrow=render(L"sidebar-lyrics-narrow.png",Layout::minWidth,Layout::minHeight,Panel::none,4);
+        checkMistMotion(narrow);
+        showMenu();
+        require(page.capacity<capacity && page.centerBreaks.size()>1 &&
+                ui[lyricMenu].right<ui.width && hit(lyricMenu)==Hit{lyricMenu},
+                "long lines wrap on narrow sidebar and menu stays accessible");
+        app.mouseMove({-1,-1});
+        checkClockRepaint(narrow);
+        render(L"sidebar-lyrics-wrap.png",Layout::minWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
+        const int phrase=page.center;
+        const auto& line=app.lyrics_.lines[phrase];
+        const auto start=line.ms/1000.;
+        const auto boundary=start+(60.-start)*page.centerBreaks.front()/line.text.size();
+        app.playback_.seconds=boundary-.02;
+        repaint();
+        app.playback_.seconds=boundary+.02;
+        repaint();
+        require(page.center==phrase && page.part==1 && page.slide.active(),"wrapped phrase scrolls at its word boundary");
+        app.advanceLyricSlide(page.slide.start+std::chrono::milliseconds(130));
+        app.cursor_={ui[lyric].cx(),page.focusY+.4f*page.step};
+        app.opening_=true;
+        app.click({lyric});
+        require(!page.slide.active() && app.pendingSeek_==start,"click mid-slide seeks to the original timestamp immediately");
+        app.opening_=false;
+        app.pendingSeek_=0;
+        app.playback_.seconds=56;
+        const auto volumeBefore=app.lib_.volume;
+        wheel(ui[lyric],-WHEEL_DELTA);
+        require(app.lyricBrowse_>=0 && app.lib_.volume==volumeBefore,"scroll lyrics without changing volume");
+        app.handle(WM_TIMER,App::lyricTimer,0);
+        app.click({lyricMenu});
+        require(app.panel_==Panel::commands && ui.panel.right<=ui.split,"settings open away from the lyrics");
+        app.adjustLyricSetting(lyricTiming,700);
+        render(L"sidebar-lyrics-menu.png",Layout::minWidth,Layout::minHeight,Panel::commands);
+        require(app.lyricDelay_==lyrics::maxDelay && app.hit({ui.panel.right-30,ui.panel.cy()-18})==Hit{panelBody},
+                "maximum delay disables later in the narrow sidebar menu");
+        app.adjustLyricSetting(lyricTiming,-1400);
+        checkMistMotion(render(L"sidebar-lyrics-early.png",Layout::minWidth,Layout::minHeight,Panel::commands,Session::defaultTheme));
+        require(app.lyricDelay_==-lyrics::maxDelay && app.hit({ui.panel.right-106,ui.panel.cy()-18})==Hit{panelBody},
+                "maximum advance disables earlier");
+        app.adjustLyricSetting(lyricTiming,0);
+        app.adjustLyricSetting(lyricSize,100);
+        app.adjustLyricSetting(lyricSpacing,100);
+        require(s.sideLyricSize==64 && s.sideLyricSpacing==48,"wider size and spacing ranges");
+        app.openPanel(Panel::none);
+        checkMistMotion(render(L"sidebar-lyrics-largest.png",Layout::minWidth,Layout::minHeight));
+        require(!page.rows.empty() && page.rows.size()<=2,"largest text still has a visible row");
+        auto sidebarLines=std::move(app.lyrics_);
+        app.lyrics_={};
+        checkMistMotion(render(L"sidebar-lyrics-empty.png",856,Layout::minHeight));
+        app.lyrics_=std::move(sidebarLines);
+        app.mouseMove({ui[listTab].cx(),ui[listTab].cy()});
+        app.click(hit(listTab));
+        require(!ui.sideLyrics && ui.hasList() && ui[lyric].right<ui.split && app.playback_.seconds==56 &&
+                !app.lyricHeaderDeadline_ && app.lyricHeaderOpacity()==1 && hit(close)==Hit{close},
+                "playlist restores the left lyric layout without affecting playback");
+        s=saved;
+        app.lyrics_=std::move(original);
+        app.lyricPage_={};
+        app.playback_.seconds=position;
+        app.mouseMove({-1,-1});
+    }
+
     void lyricControls(const std::filesystem::path& file) {
         using enum Control;
         auto& ui=app.ui_;
@@ -1530,6 +2268,7 @@ class ViewTest {
         checkClockRepaint(tiny);
         coverResize();
         responsivePlayer();
+        lyricSidebar();
         auto frame=render(L"lyrics.png",856,640);
         auto hit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         require(app.g_.fallback_ && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
@@ -1565,6 +2304,13 @@ class ViewTest {
                 app.playing() && app.playback_.seconds==52,"hidden lyrics release their space without affecting playback");
         app.loadLyrics();
         require(!app.lyricLoading_ && app.lyrics_.lines.empty(),"skip automatic loading while hidden");
+        app.click({lyricsTab});
+        waitForLyrics();
+        require(!settings.showLyrics && ui.sideLyrics && app.lyrics_.source==sample,
+                "lyrics tab works even if cover lyrics are off");
+        app.click({listTab});
+        require(!ui.sideLyrics && !settings.showLyrics && app.lyrics_.lines.empty() && !ui[lyric].width(),
+                "leaving the lyrics tab respects hidden cover lyrics");
         app.key('L',false);
         waitForLyrics();
         require(settings.showLyrics && app.lyrics_.source==sample && app.lyricCenter(app.lyricTime())==1,
@@ -1581,14 +2327,15 @@ class ViewTest {
         require(app.lyricCenter(app.lyricTime())==1,"return to timed position");
         app.layout();
         app.click({lyricMenu});
-        require(app.panel_==Panel::commands && app.popup_.options.size()==8 &&
-                app.popup_.options[3].action==Action::lyricSize && app.popup_.options[4].action==Action::lyricSpacing,
-                "lyric options include font size and spacing");
+        require(app.panel_==Panel::commands && app.popup_.options.size()==6 &&
+                app.popup_.options[3].action==Action::lyricTiming && app.popup_.options[4].action==Action::lyricSize &&
+                app.popup_.options[5].action==Action::lyricSpacing && ui.panel.height()==12+6*36,
+                "timing is immediately above lyric size and spacing");
         const auto menu=ui.panel;
         const auto normal=ui;
-        const float sizeY=menu.cy()-18,spacingY=menu.cy()+18;
+        const float timingY=menu.cy()+18,sizeY=menu.cy()+54,spacingY=menu.cy()+90;
         auto sizeTap=[&](int change,Control setting=lyricSize) {
-            const Point p{menu.right-64+34.f*change,setting==lyricSize?sizeY:spacingY};
+            const Point p{menu.right-68+38.f*change,setting==lyricSize?sizeY:spacingY};
             require(app.hit(p)==Hit{setting,change},"lyric controls remain under pointer");
             const auto pos=MAKELPARAM(std::lround(p.x*app.scale_),std::lround(p.y*app.scale_));
             app.handle(WM_LBUTTONDOWN,0,pos);
@@ -1606,15 +2353,15 @@ class ViewTest {
         require(app.playing() && app.playback_.seconds==52,"live resize does not affect playback");
         sizeTap(-1);
         require(settings.lyricSize==17,"reduce font size");
-        POINT wheel{std::lround((menu.right-64)*app.scale_),std::lround(sizeY*app.scale_)};
+        POINT wheel{std::lround((menu.right-68)*app.scale_),std::lround(sizeY*app.scale_)};
         ClientToScreen(app.window_,&wheel);
         app.handle(WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),MAKELPARAM(wheel.x,wheel.y));
         require(settings.lyricSize==18,"wheel adjusts font size");
         sizeTap(0);
         require(settings.lyricSize==Session::defaultLyricSize,"click value to reset font");
-        for (int i=0;i<4;++i) app.key(VK_DOWN,false);
+        for (int i=0;i<5;++i) app.key(VK_DOWN,false);
         app.key(VK_LEFT,false);
-        require(settings.lyricSize==15 && app.popup_.highlight==3,"keyboard lyric size step");
+        require(settings.lyricSize==15 && app.popup_.highlight==4,"keyboard lyric size step");
         app.key(VK_RETURN,false);
         require(settings.lyricSize==16 && app.panel_==Panel::commands,"keyboard reset");
         sizeTap(1,lyricSpacing);
@@ -1622,7 +2369,7 @@ class ViewTest {
         require(settings.lyricSpacing==Session::defaultLyricSpacing+2 && settings.lyricSize==16 &&
                 ui[lyric].height()==normal[lyric].height()+6 && ui[lyric].cy()==normal[lyric].cy() &&
                 ui.panel.top==menu.top && ui.panel.left==menu.left,"line spacing around a fixed current lyric");
-        this->wheel(box(menu.right-64,spacingY,4,4),-WHEEL_DELTA);
+        this->wheel(box(menu.right-68,spacingY,4,4),-WHEEL_DELTA);
         require(settings.lyricSpacing==Session::defaultLyricSpacing+1,"wheel adjusts line spacing");
         sizeTap(0,lyricSpacing);
         require(settings.lyricSpacing==Session::defaultLyricSpacing,"reset line spacing by clicking the number");
@@ -1631,11 +2378,36 @@ class ViewTest {
         require(settings.lyricSpacing==Session::defaultLyricSpacing+1,"keyboard adjusts line spacing");
         app.key(VK_RETURN,false);
         require(settings.lyricSpacing==Session::defaultLyricSpacing,"keyboard resets line spacing");
+        app.key(VK_UP,false);
+        app.key(VK_UP,false);
+        app.key(VK_LEFT,false);
+        require(app.lyricDelay_==-100 && app.panel_==Panel::commands,"keyboard advances lyrics");
+        app.key(VK_RETURN,false);
+        require(!app.lyricDelay_ && app.panel_==Panel::commands,"keyboard resets timing");
         app.popup_.highlight=-1;
         app.mouseMove({-1,-1});
+        auto timingTap=[&](int change,bool twice=false) {
+            const Point p{menu.right-68+38.f*change,timingY};
+            require(app.hit(p)==Hit{lyricTiming,change},"timing action hit test");
+            const auto pos=MAKELPARAM(std::lround(p.x*app.scale_),std::lround(p.y*app.scale_));
+            app.handle(twice?WM_LBUTTONDBLCLK:WM_LBUTTONDOWN,0,pos);
+            app.handle(WM_LBUTTONUP,0,pos);
+        };
+        timingTap(-1);
+        timingTap(-1,true);
+        require(app.lyricDelay_==-200 && app.panel_==Panel::commands && ui.panel.top==menu.top,
+                "repeat timing changes without closing or shifting the menu");
+        timingTap(0);
+        require(app.lyricDelay_==-200,"one click on the offset keeps its value");
+        timingTap(0,true);
+        require(!app.lyricDelay_ && app.lib_.current()->lyricSettings->file==sample &&
+                app.panel_==Panel::commands,"double-click resets only the offset and leaves the menu open");
+        timingTap(1);
+        require(app.lyricDelay_==100 && app.lib_.current()->lyricSettings->delay==100 && app.panel_==Panel::commands,
+                "per-track timing");
+        app.mouseMove({-1,-1});
         render(L"lyrics-menu.png",856,640,Panel::commands,4);
-        app.runOption(6);
-        require(app.lyricDelay_==100 && app.lib_.current()->lyricSettings->delay==100,"per-track timing");
+        app.cancelPopup();
         app.opening_=true;
         app.pendingSeek_=52;
         app.cursor_={ui[lyric].cx(),ui[lyric].bottom-4};
@@ -2736,6 +3508,34 @@ public:
         require(lib.theme==11,"switch to previous dark theme");
         checkWindowIcons();
         render(L"themes-dark.png",728,510,Panel::colors,11);
+        app.openFonts();
+        render(L"fonts-dark.png",856,640,Panel::fonts,11);
+        render(L"fonts-light.png",856,640,Panel::fonts,0);
+        UiFonts fonts;
+        fonts.names={L"MyMusic Test Missing Family",L"Georgia"};
+        app.g_.setFonts(fonts);
+        require(app.g_.uiFonts().names[0].empty() && app.g_.uiFonts().names[1]==L"Georgia",
+                "a missing family falls back for just one script");
+        app.applyFonts(fonts);
+        render(L"fonts-custom.png",856,640,Panel::none,11);
+        auto& g=app.g_;
+        g.target_->BeginDraw();
+        g.trackTags({0,40,400,80},L"中文 Artist",L"Album 专辑",14,0xffffff);
+        g.lyricText(L"第一句 Music",{0,90,400,130},24,0xffffff,0xccaa00,{0,3,.5f});
+        check_hresult(g.target_->EndDraw());
+        auto checkFace=[&](IDWriteTextLayout* layout,int chinese,int english) {
+            wchar_t c[256]{},e[256]{};
+            check_hresult(layout->GetFontFamilyName(chinese,c,256));
+            check_hresult(layout->GetFontFamilyName(english,e,256));
+            require(std::wstring_view(c)==UiFonts::defaults[0] && std::wstring_view(e)==L"Georgia",
+                    "mixed lyric and track labels use the current UI fonts");
+        };
+        checkFace(g.artistLabel_.layout.Get(),0,3);
+        checkFace(g.albumLabel_.layout.Get(),6,0);
+        checkFace(g.lyricLayout_.Get(),0,4);
+        app.applyFonts({});
+        require(!g.lyricLayout_ && !g.artistLabel_.layout && !g.albumLabel_.layout,
+                "a font change discards cached lyric and tag widths");
         render(L"volume.png",856,584,Panel::volume,0);
         auto toggle=app.ui_[Control::matchVolume];
         require(app.hit({toggle.cx(),toggle.cy()}).control==Control::matchVolume,"normalization switch");
@@ -2879,6 +3679,25 @@ public:
         app.mouseMove({r.cx(),r.cy()});
         require(lib.volume==.5,"mini volume");
         app.pressed_={};
+        app.hover_={};
+        app.showTip_=false;
+        app.hotkeyRegistered_.fill(true); // Render the active state without taking desktop shortcuts.
+        render(L"hotkeys.png",500,400,Panel::hotkeys,Session::defaultTheme);
+        for (int i=0;i<hotkeys::count;++i) {
+            const auto& shortcut=app.ui_.shortcuts[i];
+            auto shortcutHit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
+            require(shortcutHit(shortcut.field)==Hit{Control::hotkeyField,i} &&
+                    shortcutHit(shortcut.toggle)==Hit{Control::hotkeySwitch,i} &&
+                    shortcutHit(shortcut.reset)==Hit{Control::hotkeyReset,i},
+                    "each shortcut has separate edit, toggle and reset targets");
+        }
+        app.playbackHotkeys_[hotkeys::previous].enabled=false;
+        app.recordingKey_=hotkeys::volumeUp;
+        app.recordHotkey(VK_RIGHT,MOD_CONTROL|MOD_ALT);
+        require(app.hotkeyIssue_==hotkeys::volumeUp,"duplicate shortcut highlights the edited row");
+        render(L"hotkeys-conflict.png",500,400,Panel::hotkeys,0);
+        app.hotkeyRegistered_.fill(false);
+        app.recordingKey_=-1;
     }
 };
 

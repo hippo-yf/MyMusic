@@ -781,6 +781,9 @@ bool Library::hasSavedPitch() const {
 }
 
 Library::PlaylistEncoding Library::playlistEncoding() const {
+    if (session.uiFonts.custom()) return PlaylistEncoding::fonts;
+    if (session.customMist()) return PlaylistEncoding::mist;
+    if (session.customSidebar()) return PlaylistEncoding::sidebar;
     if (session.customLayout() || session.lyricSize>24) return PlaylistEncoding::playerLayout;
     if (keepPitch || hasSavedPitch()) return PlaylistEncoding::pitch;
     auto encoding=session.flatSpectrum?PlaylistEncoding::flatSpectrum:PlaylistEncoding::original;

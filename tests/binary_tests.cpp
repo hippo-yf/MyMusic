@@ -55,6 +55,7 @@ void upgrade(const fs::path& dir) {
             !fs::exists(backup+L".2"),"keep original backups and upgrade once");
     Library check;
     require(check.load(file) && check.session.showLyrics && check.session.lyricSize==Session::defaultLyricSize &&
+            !check.session.customSidebar() && !check.session.uiFonts.custom() && check.keepPitch &&
             check.session.spectrumWidth==100 && check.session.miniSpectrumWidth==100 &&
             check.current() && check.current()->path.filename()==L"第20章.m4b" &&
             check.current()->level==AudioLevel{.125,.5,true} && check.match.reference==.12 &&
@@ -75,7 +76,9 @@ void migrateBinary(const fs::path& dir) {
     require(original.starts_with(playlist_file::magic),"original binary fixture");
     store(file,original);
     Library lib;
-    require(lib.load(file) && !lib.session.flatSpectrum && lib.groups.size()==3 && lib.defaultId==lib.groups[1].id &&
+    require(lib.load(file) && !lib.session.flatSpectrum && !lib.session.customLayout() &&
+            !lib.session.customSidebar() && !lib.session.uiFonts.custom() &&
+            lib.groups.size()==3 && lib.defaultId==lib.groups[1].id &&
             lib.targetId==lib.groups[2].id && lib.activeId==lib.defaultId &&
             lib.active()->manualOrder && lib.active()->name==L"默认专辑" &&
             lib.active()->size()==2 && lib.active()->current==1 && lib.current()->path==L"C:\\test\\曲目二.wav",
@@ -298,6 +301,93 @@ void playerLayout(const fs::path& dir) {
             contents(file.native()+L".bak")==before,"cover split, large font, spacing and upgrade backup");
     restored.session=original.session;
     require(restored.save(file) && contents(file)==before,"resetting player layout restores the previous format");
+    Library sidebar,again;
+    require(sidebar.load(file) && !sidebar.session.lyricsPane,"older playlists open on the list tab");
+    sidebar.session.lyricsPane=true;
+    sidebar.session.sideLyricSize=Session::maxSideSize;
+    sidebar.session.sideLyricSpacing=Session::maxSideSpacing;
+    require(sidebar.save(file) && again.load(file) && again.session.lyricsPane &&
+            again.session.sideLyricSize==Session::maxSideSize && again.session.sideLyricSpacing==Session::maxSideSpacing &&
+            again.session.lyricSize==Session::defaultLyricSize && contents(file.native()+L".bak.1")==before,
+            "right-side lyrics have independent settings and keep an upgrade backup");
+    const auto previous=contents(file);
+    require(!again.session.customMist(),"older sidebar playlists use the original mist defaults");
+    again.session.lyricsPane=false;
+    again.session.mistDensity=Session::maxMistDensity;
+    again.session.mistSpeed=0;
+    Library mist;
+    require(again.save(file) && contents(file.native()+L".bak.2")==previous && mist.load(file) &&
+            !mist.session.lyricsPane && mist.session.mistDensity==Session::maxMistDensity &&
+            !mist.session.mistSpeed && mist.session.sideLyricSize==Session::maxSideSize,
+            "mist preferences survive a switch to the playlist and keep the older sidebar backup");
+    mist.session=original.session;
+    mist.session.mistDensity=0;
+    mist.session.mistSpeed=Session::maxMistSpeed;
+    require(mist.save(file) && again.load(file) && !again.session.mistDensity &&
+            again.session.mistSpeed==Session::maxMistSpeed,"hidden mist with custom speed");
+    require(!again.session.uiFonts.custom(),"older sessions use the default UI fonts");
+    const auto beforeFonts=contents(file);
+    again.session.uiFonts.names={L"思源宋体",L"Georgia"};
+    require(again.save(file) && mist.load(file) && mist.session.uiFonts==again.session.uiFonts &&
+            !mist.session.mistDensity && mist.session.mistSpeed==Session::maxMistSpeed &&
+            contents(file.native()+L".bak.3")==beforeFonts,
+            "font settings preserve the mist configuration and back up the previous format");
+    mist.session=original.session;
+    mist.session.uiFonts.names[UiFonts::english]=L"Arial";
+    require(mist.save(file) && again.load(file) && again.session.uiFonts==mist.session.uiFonts &&
+            !again.session.customSidebar(),"one custom UI font with default sidebar settings");
+    again.session=original.session;
+    require(again.save(file) && contents(file)==before,"default sidebar uses the compatible layout");
+    Library fontOnly;
+    require(fontOnly.load(file),"reload the 1.4.1-compatible playlist");
+    fontOnly.session.uiFonts.names[UiFonts::english]=L"Georgia";
+    require(fontOnly.save(file) && contents(file.native()+L".bak.4")==before &&
+            fontOnly.save(file) && !fs::exists(file.native()+L".bak.5"),
+            "a font-only upgrade backs up the old playlist exactly once");
+}
+
+void previousRelease(const fs::path& dir) {
+    // A synthetic playlist written by the actual 1.4.1 tag, not our current writer.
+    const auto original=contents(fs::path(__FILE__).parent_path()/L"playlist_1_4_1.bin");
+    const auto path=dir/L"1.4.1.playlist";
+    const auto backup=path.native()+L".bak";
+    store(path,original);
+    Library lib;
+    auto& s=lib.session;
+    auto customize=[&] {
+        s.lyricsPane=true;
+        s.sideLyricSize=38;
+        s.sideLyricSpacing=0;
+        s.mistDensity=0;
+        s.mistSpeed=0;
+        s.uiFonts.names[UiFonts::english]=L"Georgia";
+    };
+    customize();
+    require(original.starts_with(playlist_file::magic) && lib.load(path),"read the 1.4.1 fixture");
+    require(!s.lyricsPane && s.sideLyricSize==Session::defaultSideSize &&
+            s.sideLyricSpacing==Session::defaultSideSpacing && s.mistDensity==Session::defaultMistDensity &&
+            s.mistSpeed==Session::defaultMistSpeed && !s.uiFonts.custom(),
+            "absent fields use installation defaults, not preferences from an earlier load");
+    require(!s.showLyrics && !s.showSpectrum && s.spectrumBands==12 && s.lyricSize==28 &&
+            s.lyricSpacing==7 && s.coverSplit==.375f && lib.theme==4 && !lib.recursive &&
+            lib.volume==0 && lib.mode==Mode::reverse && lib.rate==1.25 && !lib.keepPitch,
+            "preserve recorded values including mute, disabled switches and left lyric settings");
+    require(lib.groups.size()==2 && lib.active()==&lib.groups.back() && lib.targetId==lib.defaultId &&
+            lib.active()->name==L"旧版专辑" && lib.active()->manualOrder && lib.active()->current==1 &&
+            lib.current() && lib.current()->title==L"回声" && lib.current()->lyricSettings &&
+            lib.current()->lyricSettings->delay==-300 && s.position==48.5 &&
+            lib.groups.front().resumeSeconds==12.5 &&
+            lib.groups.front().savedPlayback==PlaybackSettings{.75,Bands{2,0,-1},-1,true},
+            "keep albums, track order, bookmarks, lyric offset and separate album sound");
+    require(lib.save(path) && contents(path)==original && !fs::exists(backup),
+            "opening an old list with default settings does not migrate or rewrite it");
+    const auto previous=s;
+    customize();
+    require(lib.save(path) && contents(backup)==original && lib.load(path) && s.lyricsPane &&
+            s.sideLyricSize==38 && !s.sideLyricSpacing && !s.mistSpeed && !s.mistDensity &&
+            s.uiFonts.names[UiFonts::english]==L"Georgia","explicit new settings survive an upgrade");
+    s=previous;
+    require(lib.save(path) && contents(path)==original,"resetting new settings restores the exact 1.4.1 file");
 }
 
 void albumBookmarks(const fs::path& dir) {
@@ -417,7 +507,7 @@ int main() {
     auto dir=fs::temp_directory_path()/(L"MyMusic-storage-"+std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(dir)) return 2;
     int result=0;
-    try { upgrade(dir); migrateBinary(dir); large(dir); customFrequencies(dir); spectrumShape(dir); playerLayout(dir); albumBookmarks(dir); damage(dir); }
+    try { upgrade(dir); migrateBinary(dir); previousRelease(dir); large(dir); customFrequencies(dir); spectrumShape(dir); playerLayout(dir); albumBookmarks(dir); damage(dir); }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; result=1; }
     fs::remove_all(dir);
     winrt::uninit_apartment();
