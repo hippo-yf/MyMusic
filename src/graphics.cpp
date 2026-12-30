@@ -68,6 +68,9 @@ void Graphics::end() {
         mist_.Reset();
         cover_.Reset();
         fallback_.Reset();
+        lyricLayout_.Reset();
+        lyricStyle_={};
+        for (auto& run:textRuns_) if (!run.style.runs.empty()) run={};
         brush_.Reset();
         target_.Reset();
         windowTarget_.Reset();
@@ -281,12 +284,121 @@ Graphics::Ptr<IDWriteTextLayout> Graphics::makeLayout(std::wstring_view value,ID
     return layout;
 }
 
+namespace {
+DWRITE_TEXT_RANGE localRange(const lyrics::StyleRun& run,size_t offset,size_t length) {
+    const auto first=std::max(run.begin,offset);
+    return {UINT32(first-offset),UINT32(std::min(run.end,offset+length)-first)};
+}
+void decorate(IDWriteTextLayout* layout,lyrics::Format format,size_t length) {
+    for (const auto& run:format.runs) {
+        auto range=localRange(run,format.offset,length);
+        if (run.style.bold) check_hresult(layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD,range));
+        if (run.style.italic) check_hresult(layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC,range));
+        if (run.style.strike) check_hresult(layout->SetStrikethrough(TRUE,range));
+    }
+}
+}
+
+bool Graphics::StyledText::matches(lyrics::Format style,ID2D1SolidColorBrush* current) const {
+    if (style.runs.empty()) return runs.empty();
+    return owner.Get()==current && offset==style.offset && karaoke==style.karaoke &&
+           std::equal(runs.begin(),runs.end(),style.runs.begin(),style.runs.end());
+}
+
+void Graphics::StyledText::set(Graphics& g,IDWriteTextLayout* layout,lyrics::Format style,std::wstring_view value) {
+    if (style.runs.empty() && runs.empty()) return;
+    *this={};
+    if (style.runs.empty()) return;
+    runs.assign(style.runs.begin(),style.runs.end());
+    offset=style.offset;
+    karaoke=style.karaoke;
+    owner=g.brush_;
+    std::vector<DWRITE_HIT_TEST_METRICS> hits;
+    // The layout and its effects stay shaped between frames. Only the brush
+    // colours change when rendering the two halves of the karaoke sweep.
+    for (const auto& run:runs) {
+        const auto& s=run.style;
+        const auto range=localRange(run,offset,value.size());
+        const Color normal=karaoke?s.secondary:s.primary;
+        const Color sung=karaoke && s.primary!=normal?s.primary:lyrics::Style::inherit;
+        size_t inkIndex=0;
+        if (normal!=lyrics::Style::inherit || sung!=lyrics::Style::inherit) {
+            if (inks.empty() || inks.back().normal!=normal || inks.back().sung!=sung) {
+                auto& ink=inks.emplace_back(Ink{normal,sung,{}});
+                check_hresult(g.target_->CreateSolidColorBrush(ColorF(0),&ink.brush));
+            }
+            check_hresult(layout->SetDrawingEffect(inks.back().brush.Get(),range));
+            inkIndex=inks.size();
+        }
+        if (!s.underline) continue;
+        // Underline the entire styled span, including spaces. DirectWrite may
+        // split it at font or direction changes, so join touching rectangles.
+        if (hits.empty()) hits.resize(1);
+        UINT32 count{};
+        auto measure=[&] {
+            return layout->HitTestTextRange(range.startPosition,range.length,0,0,
+                                            hits.data(),UINT32(hits.size()),&count);
+        };
+        auto hr=measure();
+        if (count>hits.size()) {
+            hits.resize(count);
+            hr=measure();
+        }
+        check_hresult(hr);
+        for (UINT32 i=0;i<count;++i) {
+            const auto& hit=hits[i];
+            if (hit.isTrimmed || !hit.isText || hit.width<=0) continue;
+            const float left=hit.left,right=left+hit.width;
+            if (!underlines.empty() && underlines.back().ink==inkIndex) {
+                auto& last=underlines.back();
+                if (left<=last.right+.01f && right>=last.left-.01f) {
+                    last.left=std::min(last.left,left);
+                    last.right=std::max(last.right,right);
+                    continue;
+                }
+            }
+            underlines.push_back({left,right,inkIndex});
+        }
+    }
+    if (underlines.empty()) return;
+    DWRITE_OVERHANG_METRICS bounds{};
+    check_hresult(layout->GetOverhangMetrics(&bounds));
+    float size{};
+    check_hresult(layout->GetFontSize(0,&size));
+    thickness=.8f*std::max(1.f,std::round(size*.055f));
+    const float height=layout->GetMaxHeight();
+    const float gap=std::max(1.f,size*.1f-1.f);
+    const float top=std::ceil(height+bounds.bottom+gap);
+    lineY=std::min(top,std::floor(height-thickness));
+    // In a tight row, borrow only the spare space above the glyphs.
+    lift=std::min(top-lineY,std::max(0.f,-bounds.top));
+}
+
+void Graphics::StyledText::draw(Graphics& g,IDWriteTextLayout* layout,Point origin,Color fallback,
+                               float opacity,D2D1_DRAW_TEXT_OPTIONS options,bool sung) const {
+    for (const auto& ink:inks) {
+        auto color=sung?ink.sung:ink.normal;
+        // Video subtitles often rely on an outline for white-on-white or
+        // black-on-black text. Use the theme ink in these two extremes.
+        const auto r=color>>16,green=(color>>8)&255,b=color&255;
+        if (color==lyrics::Style::inherit ||
+            (g.darkLyrics_?std::max({r,green,b})<64:std::min({r,green,b})>192)) color=fallback;
+        ink.brush->SetColor(ColorF(color,opacity));
+    }
+    auto* paint=g.brush(fallback,opacity);
+    g.target_->DrawTextLayout({origin.x,origin.y-lift},layout,paint,options);
+    const float y=origin.y+lineY;
+    for (const auto& u:underlines)
+        g.target_->FillRectangle(D2D1::RectF(origin.x+u.left,y,origin.x+u.right,y+thickness),
+                                 u.ink?inks[u.ink-1].brush.Get():paint);
+}
+
 void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align,
-                    bool smooth,float opacity) {
+                    bool smooth,float opacity,lyrics::Format style) {
     if (value.empty() || r.width()<1 || r.height()<=0) return;
     const auto options=smooth?D2D1_DRAW_TEXT_OPTIONS_CLIP|D2D1_DRAW_TEXT_OPTIONS_NO_SNAP:D2D1_DRAW_TEXT_OPTIONS_CLIP;
     auto format=textFormat(value,size,weight,align);
-    if (value.size()>128) {
+    if (value.size()>128 && style.runs.empty()) {
         auto layout=makeLayout(value,format,r.width(),r.height());
         target_->DrawTextLayout({r.left,r.top},layout.Get(),brush(color,opacity),options);
         return;
@@ -296,7 +408,7 @@ void Graphics::text(std::wstring_view value, Rect r, float size, Color color, in
     const bool fit=uiFonts_.custom() && !smooth && value.size()<=20 && r.width()<size*(value.size()+1);
     auto run=std::find_if(textRuns_.begin(),textRuns_.end(),[&](const TextRun& label) {
         return label.format==format && label.width==r.width() && label.height==r.height() &&
-               label.fit==fit && label.text==value;
+               label.fit==fit && label.text==value && label.style.matches(style,brush_.Get());
     });
     if (run==textRuns_.end()) {
         run=textRuns_.begin()+nextRun_;
@@ -305,6 +417,7 @@ void Graphics::text(std::wstring_view value, Rect r, float size, Color color, in
         // duration. Fit modest overflows once per layout, keeping long titles
         // readable with the usual ellipsis and lyric measurements unchanged.
         run->layout=makeLayout(value,format,fit?4096.f:r.width(),r.height());
+        decorate(run->layout.Get(),style,value.size());
         if (fit) {
             DWRITE_TEXT_METRICS metrics{};
             check_hresult(run->layout->GetMetrics(&metrics));
@@ -313,13 +426,14 @@ void Graphics::text(std::wstring_view value, Rect r, float size, Color color, in
                                                        {0,static_cast<UINT32>(value.size())}));
             check_hresult(run->layout->SetMaxWidth(r.width()));
         }
+        run->style.set(*this,run->layout.Get(),style,value);
         run->fit=fit;
         run->format=format;
         run->width=r.width();
         run->height=r.height();
         run->text=value;
     }
-    target_->DrawTextLayout({r.left,r.top},run->layout.Get(),brush(color,opacity),options);
+    run->style.draw(*this,run->layout.Get(),{r.left,r.top},color,opacity,options);
 }
 
 Graphics::Ptr<IDWriteTextLayout> Graphics::infoLayout(std::wstring_view value,float width,float size,bool heading) {
@@ -376,17 +490,20 @@ void Graphics::trackTags(Rect bounds,std::wstring_view artist,std::wstring_view 
     draw(albumLabel_,Icon::album,right);
 }
 
-float Graphics::lyricWidth(std::wstring_view text,float size) {
+float Graphics::lyricWidth(std::wstring_view text,float size,lyrics::Format style) {
     if (text.empty()) return 0;
     DWRITE_TEXT_METRICS metrics{};
-    check_hresult(infoLayout(text,100000.f,size,true)->GetMetrics(&metrics));
+    auto layout=infoLayout(text,100000.f,size,true);
+    decorate(layout.Get(),style,text.size());
+    check_hresult(layout->GetMetrics(&metrics));
     return metrics.width;
 }
 
-std::vector<UINT> Graphics::lyricBreaks(std::wstring_view text,float width,float size) {
+std::vector<UINT> Graphics::lyricBreaks(std::wstring_view text,float width,float size,lyrics::Format style) {
     // DirectWrite wraps at word and glyph-cluster boundaries. Keep UTF-16
     // offsets into the original phrase so its timestamps remain unchanged.
     auto layout=infoLayout(text,std::max(1.f,width-2),size,true);
+    decorate(layout.Get(),style,text.size());
     DWRITE_TEXT_METRICS metrics{};
     check_hresult(layout->GetMetrics(&metrics));
     if (metrics.lineCount<=1) return {static_cast<UINT>(text.size())};
@@ -411,11 +528,14 @@ std::vector<UINT> Graphics::lyricBreaks(std::wstring_view text,float width,float
 }
 
 bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                         const lyrics::Highlight& progress,float pan,float opacity) {
+                         const lyrics::Highlight& progress,float pan,float opacity,lyrics::Format style) {
     if (value.empty() || r.width()<1) return false;
     // Keep the shaped glyphs intact as the playback position moves through a word.
-    if (!lyricLayout_ || value!=lyricValue_ || size!=lyricSize_ || r.height()!=lyricHeight_) {
+    if (!lyricLayout_ || value!=lyricValue_ || size!=lyricSize_ || r.height()!=lyricHeight_ ||
+        !lyricStyle_.matches(style,brush_.Get())) {
         lyricLayout_=makeLayout(value,textFormat(value,size,600,Align::left),100000.f,r.height());
+        decorate(lyricLayout_.Get(),style,value.size());
+        lyricStyle_.set(*this,lyricLayout_.Get(),style,value);
         lyricValue_=value;
         lyricSize_=size;
         lyricHeight_=r.height();
@@ -436,14 +556,14 @@ bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Co
     const float offset=pan>=0?pan*overflow:std::clamp(fill-r.width()*.6f,0.f,overflow);
     const float x=overflow>0?r.left-offset:r.cx()-width*.5f;
     const float cut=fill<=0?r.left:fill>=width?r.right:std::clamp(x+fill,r.left,r.right);
-    auto part=[&](float left,float right,Color color) {
+    auto part=[&](float left,float right,Color color,bool sung) {
         if (right<=left) return;
         clip({left,r.top,right,r.bottom});
-        target_->DrawTextLayout({x,r.top},lyricLayout_.Get(),brush(color,opacity),D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        lyricStyle_.draw(*this,lyricLayout_.Get(),{x,r.top},color,opacity,D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,sung);
         unclip();
     };
-    part(r.left,cut,accent);
-    part(cut,r.right,base);
+    part(r.left,cut,accent,true);
+    part(cut,r.right,base,false);
     return overflow>0;
 }
 
@@ -743,7 +863,7 @@ void mistTints(const MistPalette& p,std::vector<Color>& tints) {
     const auto dusk=mix(rgb(p.dusk),rgb(p.accent),.5f);
     const auto glow=mix(rgb(p.horizon),rgb(0xF8F8FF),.68f);
     const float strength=p.density*.01f;
-    // Keep the lower half of the control unchanged, including the 50% default.
+    // Boost contrast only above 50% density.
     const float upper=std::max(0.f,2*strength-1);
     const float boost=upper*upper;
     const float skyWeight=strength*(dark?.08f:.24f+.14f*boost);

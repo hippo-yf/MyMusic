@@ -224,6 +224,7 @@ void App::drawLyrics() {
         return;
     }
     const auto time=lyricTime();
+    g_.setLyricBackground(t.dark());
     lyricPaintTime_=time;
     const auto center=lyricCenter(time);
     const auto count=int(lyrics_.lines.size());
@@ -235,7 +236,8 @@ void App::drawLyrics() {
         const auto bounds=box(area.cx(),area.cy()+(i-center)*step,area.width(),step);
         const bool hover=hover_.control==lyric && bounds.contains(cursor);
         if (i!=center) {
-            g_.text(line.text,bounds,ui_.lyricContextFont,hover?t.accent:t.secondary,400,Align::center);
+            g_.text(line.text,bounds,ui_.lyricContextFont,hover?t.accent:t.secondary,400,Align::center,
+                    false,1,line.format());
             continue;
         }
         const bool active=!lyrics_.timed || (time>=line.ms && time<line.until &&
@@ -244,7 +246,7 @@ void App::drawLyrics() {
         const auto base=!lyrics_.timed?t.accent:active||hover||lyricBrowse_>=0?t.ink:t.secondary;
         const float pan=!lyrics_.timed && hover?
             std::clamp((cursor.x-bounds.left-8)/std::max(1.f,bounds.width()-16),0.f,1.f):-1.f;
-        lyricOverflow_=g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress,pan);
+        lyricOverflow_=g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress,pan,1,line.format());
     }
 }
 
@@ -304,7 +306,10 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
     const float spacing=static_cast<float>(lib_.session.sideLyricSpacing);
     const float step=std::ceil(1.4f*font)+spacing;
     const int capacity=std::max(1,int((area.height()+spacing)/step));
-    auto wrap=[&](int i){return g_.lyricBreaks(lyrics_.lines[i].text,area.width(),font);};
+    auto wrap=[&](int i){
+        const auto& line=lyrics_.lines[i];
+        return g_.lyricBreaks(line.text,area.width(),font,line.format());
+    };
     const bool changed=page.center!=center || page.width!=area.width() || page.font!=font;
     if (changed) page.centerBreaks=wrap(center);
     const auto& ends=page.centerBreaks;
@@ -380,7 +385,8 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
             else if (slide.fromTop>slide.toTop && mist_.period) {
                 // Measure the highlighted visual row once, including wrapped lyrics.
                 const auto text=std::wstring_view(lyrics_.lines[center].text).substr(focus->begin,focus->end-focus->begin);
-                slide.windSpan=std::min(g_.lyricWidth(text,font),area.width())/(ui_.width-ui_.split);
+                const auto style=lyrics_.lines[center].format(focus->begin,focus->end);
+                slide.windSpan=std::min(g_.lyricWidth(text,font,style),area.width())/(ui_.width-ui_.split);
             }
         }
     }
@@ -456,6 +462,7 @@ void App::drawSideLyrics(LyricPaint paint) {
         return;
     }
     const bool mist=paint==LyricPaint::mist;
+    g_.setLyricBackground(t.dark());
     const auto time=mist?lyricPaintTime_:lyricTime();
     const int center=mist?lyricPage_.center:lyricCenter(time);
     const auto& active=lyrics_.lines[center];
@@ -496,7 +503,9 @@ void App::drawSideLyrics(LyricPaint paint) {
         y=rect.bottom;
         if (rect.bottom<=dirty.top || rect.top>=dirty.bottom) continue;
         const bool current=row.line==center && row.part==page.part;
-        const auto text=std::wstring_view(lyrics_.lines[row.line].text).substr(row.begin,row.end-row.begin);
+        const auto& line=lyrics_.lines[row.line];
+        const auto text=std::wstring_view(line.text).substr(row.begin,row.end-row.begin);
+        const auto style=line.format(row.begin,row.end);
         const bool over=hover_.control==Control::lyric && rect.contains(cursor_);
         const float delta=std::abs(rect.cy()-focus);
         const float emphasis=std::max(0.f,1-delta/page.step);
@@ -508,17 +517,19 @@ void App::drawSideLyrics(LyricPaint paint) {
         Graphics::ScaleScope zoom(g_,scale,{rect.cx(),rect.cy()});
         if (emphasis<1)
             g_.text(text,rect,ui_.lyricFont,over?t.accent:t.ink,400,Align::center,
-                    true,alpha*std::min(1.f,2*(1-emphasis)));
+                    true,alpha*std::min(1.f,2*(1-emphasis)),style);
         if (emphasis<=0) continue;
         if (current && timed && highlight.end>highlight.begin && position>row.begin && position<row.end) {
             const auto first=std::max<size_t>(highlight.begin,row.begin);
             const auto last=std::min<size_t>(highlight.end,row.end);
             const float fraction=(position-float(first))/float(last-first);
-            g_.lyricText(text,rect,ui_.lyricFont,t.ink,t.accent,{first-row.begin,last-row.begin,fraction},-1,emphasis);
+            g_.lyricText(text,rect,ui_.lyricFont,t.ink,t.accent,{first-row.begin,last-row.begin,fraction},-1,emphasis,style);
         } else {
             const bool sung=lyricBrowse_<0 && (row.line<center || (row.line==center && timed && position>=row.end));
-            g_.text(text,rect,ui_.lyricFont,!lyrics_.timed || sung?t.accent:t.ink,600,Align::center,
-                    true,emphasis);
+            if (sung && !style.runs.empty())
+                g_.lyricText(text,rect,ui_.lyricFont,t.ink,t.accent,{0,text.size(),1},-1,emphasis,style);
+            else g_.text(text,rect,ui_.lyricFont,!lyrics_.timed || sung?t.accent:t.ink,600,Align::center,
+                         true,emphasis,style);
         }
     }
     g_.unclip();
@@ -530,7 +541,10 @@ void App::scrollLyrics(int steps) {
     if (ui_.sideLyrics) {
         int part=lyricBrowse_>=0?lyricBrowsePart_:line==lyricPage_.center?lyricPage_.part:0;
         const auto area=ui_[Control::lyric];
-        auto length=[&] {return int(g_.lyricBreaks(lyrics_.lines[line].text,area.width(),ui_.lyricFont).size());};
+        auto length=[&] {
+            const auto& item=lyrics_.lines[line];
+            return int(g_.lyricBreaks(item.text,area.width(),ui_.lyricFont,item.format()).size());
+        };
         part+=steps;
         while (part<0 && line>0) {--line;part+=length();}
         int n=length();

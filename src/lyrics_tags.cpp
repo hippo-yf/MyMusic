@@ -89,8 +89,8 @@ struct Reader {
     size_t budget=4*maxBytes;
     int reads=8192;
     Sheet result;
-    bool wordTimed{};
-    bool done() const {return wordTimed || reads<=0 || !budget || stop.stop_requested();}
+    Quality quality{Quality::empty};
+    bool done() const {return quality==Quality::styledWords || reads<=0 || !budget || stop.stop_requested();}
     std::string read(Offset at,size_t size) {
         if (done() || !size || size>budget || size>maxBytes) return {};
         budget-=size;
@@ -101,11 +101,10 @@ struct Reader {
         return s;
     }
     void offer(Sheet s) {
-        if (s.lines.empty()) return;
-        const bool words=s.hasWordTiming();
-        if (result.lines.empty() || (s.timed && !result.timed) || (words && !wordTimed)) {
+        const auto rank=s.quality();
+        if (rank>quality) {
             result=std::move(s);
-            wordTimed=words;
+            quality=rank;
         }
     }
     void id3(Offset pos,Offset end) {

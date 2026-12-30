@@ -1639,6 +1639,10 @@ class ViewTest {
         for (int i=0;i<96;++i) slow.advance(1.f/64);
         require(pulse.current==slow.current && pulse.next==slow.next && pulse.blend==slow.blend,
                 "the same time gives the same motion regardless of presentation rate");
+        pulse.advance(MistField::step,Session::maxMistSpeed*.1f);
+        for (int i=0;i<5;++i) slow.advance(MistField::step);
+        require(pulse.current==slow.current && pulse.next==slow.next && pulse.blend==slow.blend,
+                "maximum diffusion speed advances the cloud field at 5x");
         MistField other;
         other.seed=944271;
         other.advance(.03125f);
@@ -2115,7 +2119,7 @@ class ViewTest {
         require(s.sideLyricSpacing==Session::defaultSideSpacing+1,"wheel on menu side spacing");
         settingHit(mistDensity,1);
         settingHit(mistSpeed,-1);
-        require(s.mistDensity==55 && s.mistSpeed==9 && app.canDrawPartial(false,true),
+        require(s.mistDensity==75 && s.mistSpeed==29 && app.canDrawPartial(false,true),
                 "mist menu supports live animation previews");
         wheel(box(ui.panel.right-68,ui.panel.cy()+126,20,20),WHEEL_DELTA);
         wheel(box(ui.panel.right-68,ui.panel.cy()+90,20,20),-WHEEL_DELTA);
@@ -2145,7 +2149,7 @@ class ViewTest {
         app.adjustLyricSetting(mistDensity,-100);
         app.syncMist(true);
         app.handle(WM_TIMER,App::mistTimer,0);
-        require(!s.mistDensity && s.mistSpeed==30 && !app.mist_.period && app.mist_.field.revision==revision,
+        require(!s.mistDensity && s.mistSpeed==50 && !app.mist_.period && app.mist_.field.revision==revision,
                 "zero density also disables the timer and ignores pending ticks");
         const auto clear=contrast(render(L"sidebar-mist-clear.png",856,640,Panel::commands,Session::defaultTheme));
         require(!app.g_.mist_ && app.g_.mistPixels_==cached && app.g_.mistPalette_.density==100,
@@ -2153,13 +2157,14 @@ class ViewTest {
         settingHit(mistDensity,0);
         app.popup_.highlight=7;
         app.key(VK_LEFT,false);
-        require(s.mistSpeed==29,"keyboard speed adjustment");
+        require(s.mistSpeed==49,"keyboard speed adjustment");
         app.key(VK_RETURN,false);
-        require(!s.customMist() && app.panel_==Panel::commands,"click and keyboard restore the defaults");
+        require(s.mistDensity==70 && s.mistSpeed==30 && app.panel_==Panel::commands,
+                "click and keyboard restore 70% density and 3x diffusion");
         app.syncMist(true);
         require(app.mist_.period,"restoring density and speed restarts the animation");
         const auto period=app.mist_.period;
-        app.adjustLyricSetting(mistSpeed,-8);
+        app.adjustLyricSetting(mistSpeed,2-s.mistSpeed);
         app.syncMist(true);
         require(app.mist_.period>=period && app.mist_.period==30,"slow diffusion limits idle wakeups");
         settingHit(mistSpeed,0);
@@ -2257,6 +2262,81 @@ class ViewTest {
             require(!app.lyricLoading_,"lyric load completed");
         };
         app.click({lyricToggle});
+        const auto ass=std::filesystem::path(file.native()+L".ASS");
+        require(!std::filesystem::exists(ass),"isolated ASS sidecar");
+        std::ofstream(ass,std::ios::binary)<<R"([Script Info]
+ScriptType: v4.00+
+[V4+ Styles]
+Format: Name, PrimaryColour, SecondaryColour, Bold
+Style: Test,&H0055BBFF,&H00FFDD44,-1
+[Events]
+Dialogue: 0,0:00:45.00,0:00:50.00,Default,,0,0,0,,{\i1}上一行
+Dialogue: 0,0:00:50.00,0:00:54.00,Test,,0,0,0,,{\kf200}高亮测试{\u1\k200}逐字歌词
+Dialogue: 0,0:00:54.00,0:00:56.00,Default,,0,0,0,,下一行)";
+        app.loadLyrics(ass);
+        waitForLyrics();
+        require(settings.showLyrics && app.lyrics_.source==ass && app.lib_.current()->lyricSettings->file==ass,
+                "manual ASS selection enables lyrics");
+        const auto oldTime=app.playback_.seconds;
+        app.playback_.seconds=52;
+        auto colors=[&](ComPtr<IWICBitmap> bitmap) {
+            const auto r=ui[lyric];
+            WICRect rect{int(r.left),int(r.top),int(r.width()),int(r.height())};
+            std::vector<DWORD> pixels(rect.Width*rect.Height);
+            check_hresult(bitmap->CopyPixels(&rect,4*rect.Width,UINT(4*pixels.size()),reinterpret_cast<BYTE*>(pixels.data())));
+            auto has=[&](DWORD color) {
+                return std::any_of(pixels.begin(),pixels.end(),[&](DWORD p){return (p&0xffffff)==color;});
+            };
+            require(has(0xffbb55) && has(0x44ddff),"ASS primary and secondary ink in the actual lyric area");
+            auto& layout=app.g_.lyricLayout_;
+            DWRITE_FONT_WEIGHT weight{};
+            const auto& marks=app.g_.lyricStyle_.underlines;
+            require(layout && SUCCEEDED(layout->GetFontWeight(0,&weight)) && weight==DWRITE_FONT_WEIGHT_BOLD &&
+                    marks.size()==1 && marks.front().right-marks.front().left>3*ui.lyricFont,
+                    "ASS font weight and one underline across all four glyphs");
+            // Only the last four characters use the cyan secondary colour.
+            // Check rendered pixels, including partial coverage at fractional positions.
+            auto segments=[&](int y) {
+                int count=0;
+                bool previous=false;
+                for (int x=0;x<rect.Width;++x) {
+                    const auto p=pixels[y*rect.Width+x];
+                    const bool cyan=(p&255)>((p>>16)&255)+45 && ((p>>8)&255)>((p>>16)&255)+40;
+                    if (cyan && !previous) ++count;
+                    previous=cyan;
+                }
+                return count;
+            };
+            int y=rect.Height-1;
+            while (y>=0 && !segments(y)) --y;
+            require(y>=0 && segments(y)==1,"the lyric underline is continuous");
+            while (y>=0 && segments(y)) --y;
+            require(y>0 && std::any_of(pixels.begin(),pixels.begin()+y*rect.Width,
+                    [](DWORD p){return (p&0xffffff)==0x44ddff;}),"clear row between lyric text and underlines");
+        };
+        colors(render(L"lyrics-ass.png",856,640,Panel::none,Session::defaultTheme));
+        settings.lyricsPane=true;
+        colors(render(L"lyrics-ass-side.png",856,640,Panel::none,Session::defaultTheme));
+        settings.sideLyricSpacing=0;
+        settings.sideLyricSize=40;
+        colors(render(L"lyrics-ass-large.png",856,640,Panel::none,Session::defaultTheme));
+        settings.sideLyricSpacing=before.sideLyricSpacing;
+        settings.sideLyricSize=before.sideLyricSize;
+        settings.lyricsPane=false;
+        colors(render(L"lyrics-ass-mini.png",Layout::miniWidth,Layout::miniHeight,Panel::none,Session::defaultTheme));
+        app.lyrics_=lyrics::parse(LR"([Events]
+Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf200}高亮测试{\k200}逐字歌词)");
+        auto light=render(L"lyrics-ass-light.png",856,640);
+        const auto lightArea=ui[lyric];
+        WICRect lightRect{int(lightArea.left),int(lightArea.top),int(lightArea.width()),int(lightArea.height())};
+        std::vector<DWORD> lightPixels(lightRect.Width*lightRect.Height);
+        check_hresult(light->CopyPixels(&lightRect,4*lightRect.Width,UINT(4*lightPixels.size()),reinterpret_cast<BYTE*>(lightPixels.data())));
+        for (auto ink:{app.palette().ink,app.palette().accent})
+            require(std::any_of(lightPixels.begin(),lightPixels.end(),[&](DWORD p){return (p&0xffffff)==ink;}),
+                    "white ASS text and fill stay readable against a light theme");
+        app.mini_=false;
+        app.playback_.seconds=oldTime;
+        std::filesystem::remove(ass);
         app.loadLyrics(sample);
         waitForLyrics();
         require(settings.showLyrics && app.lyrics_.lines.size()==3 && app.lyrics_.timed &&
@@ -2417,10 +2497,12 @@ class ViewTest {
         app.pendingSeek_=0;
         app.cursor_={-1,-1};
         app.picker_.lyricsOnly=true;
-        app.picker_.entries={{L"folder",L"字幕",true},{sample,L"测试.lrc",false},{L"test.srt",L"第一章.srt",false}};
+        app.picker_.entries={{L"folder",L"字幕",true},{sample,L"测试.lrc",false},{L"test.srt",L"第一章.srt",false},
+                             {ass,L"逐字样式.ass",false}};
+        app.popup_.title=L"选择歌词文件";
+        render(L"lyrics-picker-formats.png",856,640,Panel::picker,3);
         app.pickerSelect(1,false,false);
         app.pickerSelect(2,true,true);
-        app.popup_.title=L"选择歌词文件";
         render(L"lyrics-picker.png",856,640,Panel::picker,3);
         require(!ui.checkBox.width() && !ui.currentBtn.width() && app.picker_.selected==std::set<int>{2},
                 "single file lyric picker");

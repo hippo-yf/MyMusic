@@ -311,7 +311,8 @@ void playerLayout(const fs::path& dir) {
             again.session.lyricSize==Session::defaultLyricSize && contents(file.native()+L".bak.1")==before,
             "right-side lyrics have independent settings and keep an upgrade backup");
     const auto previous=contents(file);
-    require(!again.session.customMist(),"older sidebar playlists use the original mist defaults");
+    require(again.session.mistDensity==70 && again.session.mistSpeed==30,
+            "older sidebar playlists without mist settings use 70% density and 3x speed");
     again.session.lyricsPane=false;
     again.session.mistDensity=Session::maxMistDensity;
     again.session.mistSpeed=0;
@@ -322,14 +323,14 @@ void playerLayout(const fs::path& dir) {
             "mist preferences survive a switch to the playlist and keep the older sidebar backup");
     mist.session=original.session;
     mist.session.mistDensity=0;
-    mist.session.mistSpeed=Session::maxMistSpeed;
+    mist.session.mistSpeed=30; // Highest speed accepted by 1.5.0.
     require(mist.save(file) && again.load(file) && !again.session.mistDensity &&
-            again.session.mistSpeed==Session::maxMistSpeed,"hidden mist with custom speed");
+            again.session.mistSpeed==30,"hidden mist at the 1.5.0 speed limit");
     require(!again.session.uiFonts.custom(),"older sessions use the default UI fonts");
     const auto beforeFonts=contents(file);
     again.session.uiFonts.names={L"思源宋体",L"Georgia"};
     require(again.save(file) && mist.load(file) && mist.session.uiFonts==again.session.uiFonts &&
-            !mist.session.mistDensity && mist.session.mistSpeed==Session::maxMistSpeed &&
+            !mist.session.mistDensity && mist.session.mistSpeed==30 &&
             contents(file.native()+L".bak.3")==beforeFonts,
             "font settings preserve the mist configuration and back up the previous format");
     mist.session=original.session;
@@ -344,6 +345,14 @@ void playerLayout(const fs::path& dir) {
     require(fontOnly.save(file) && contents(file.native()+L".bak.4")==before &&
             fontOnly.save(file) && !fs::exists(file.native()+L".bak.5"),
             "a font-only upgrade backs up the old playlist exactly once");
+    const auto compatible=contents(file);
+    require(again.load(file),"reload a playlist compatible with 1.5.0");
+    again.session.mistSpeed=31;
+    require(again.save(file) && contents(file.native()+L".bak.5")==compatible &&
+            mist.load(file) && mist.session.mistSpeed==31,"speed above 3x preserves the 1.5.0 playlist");
+    mist.session.mistSpeed=50;
+    require(mist.save(file) && again.load(file) && again.session.mistSpeed==50 &&
+            !fs::exists(file.native()+L".bak.6"),"5x speed persists without another upgrade backup");
 }
 
 void previousRelease(const fs::path& dir) {

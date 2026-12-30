@@ -1,6 +1,7 @@
 #include "library.h"
 #include <windows.h>
 #include "cover_cache.h"
+#include "lyrics.h"
 #include "playlist_binary.h"
 #include <cmath>
 #include <winrt/base.h>
@@ -781,6 +782,12 @@ bool Library::hasSavedPitch() const {
 }
 
 Library::PlaylistEncoding Library::playlistEncoding() const {
+    // 1.5.0 rejects speeds above 3x and manually selected ASS files.
+    // Auto-matched sidecars store no path and need no upgrade backup.
+    if (session.mistSpeed>30) return PlaylistEncoding::assOrFastMist;
+    for (const auto& group:groups)
+        for (const auto& item:group.items)
+            if (item.lyricSettings && lyrics::isAss(item.lyricSettings->file)) return PlaylistEncoding::assOrFastMist;
     if (session.uiFonts.custom()) return PlaylistEncoding::fonts;
     if (session.customMist()) return PlaylistEncoding::mist;
     if (session.customSidebar()) return PlaylistEncoding::sidebar;

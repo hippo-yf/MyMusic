@@ -252,8 +252,8 @@ struct Session {
     bool lyricsPane{};
     static constexpr int defaultSideSize=22,maxSideSize=64,defaultSideSpacing=12,maxSideSpacing=48;
     int sideLyricSize{defaultSideSize},sideLyricSpacing{defaultSideSpacing};
-    static constexpr int defaultMistDensity=50,maxMistDensity=100,mistDensityStep=5;
-    static constexpr int defaultMistSpeed=10,maxMistSpeed=30; // tenths of normal speed
+    static constexpr int defaultMistDensity=70,maxMistDensity=100,mistDensityStep=5;
+    static constexpr int defaultMistSpeed=30,maxMistSpeed=50; // tenths of normal speed
     int mistDensity{defaultMistDensity},mistSpeed{defaultMistSpeed};
     bool customMist() const {return mistDensity!=defaultMistDensity || mistSpeed!=defaultMistSpeed;}
     int& lyricSetting(bool side,bool spacing) {
@@ -316,7 +316,7 @@ public:
 private:
     Playlist& insertDefault(Playlist list,size_t preceding);
     bool loadText(std::istream& in,const std::filesystem::path& file);
-    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts };
+    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist };
     PlaylistEncoding playlistEncoding() const;
     int nextId_ = 1;
     std::optional<Bands> initialEqSource_;

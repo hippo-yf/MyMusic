@@ -2,11 +2,13 @@
 #include "media_file.h"
 #include <algorithm>
 #include <cwctype>
+#include <map>
 
 namespace lyrics {
 namespace fs=std::filesystem;
 using Text=std::wstring_view;
 using namespace detail;
+static constexpr Text extensions[]{L".ass",L".lrc",L".elrc",L".yrc",L".srt",L".txt"};
 
 Highlight Line::highlight(int64_t time,int64_t next) const {
     if (time<ms || time>=until || text.empty()) return {};
@@ -45,16 +47,38 @@ bool Sheet::hasWordTiming() const {
     return std::any_of(lines.begin(),lines.end(),[](const Line& line){return !line.words.empty();});
 }
 
+Quality Sheet::quality() const {
+    if (lines.empty()) return Quality::empty;
+    const bool styled=std::any_of(lines.begin(),lines.end(),[](const Line& l){return !l.styles.empty();});
+    if (hasWordTiming()) return styled?Quality::styledWords:Quality::words;
+    if (styled) return Quality::styled;
+    return timed?Quality::timed:Quality::plain;
+}
+
+Format Line::format(size_t begin,size_t end) const {
+    if (styles.empty()) return {};
+    auto first=std::lower_bound(styles.begin(),styles.end(),begin,
+                                [](const StyleRun& r,size_t pos){return r.end<=pos;});
+    auto last=std::lower_bound(first,styles.end(),end,
+                               [](const StyleRun& r,size_t pos){return r.begin<pos;});
+    if (first==last) return {};
+    return {std::span<const StyleRun>(first,last),begin,!words.empty()};
+}
+
 int Sheet::current(int64_t time) const {
     if (!timed) return -1;
     auto it=std::upper_bound(lines.begin(),lines.end(),time,[](auto t,const Line& line){return t<line.ms;});
     return int(it-lines.begin())-1;
 }
 
+bool isAss(const fs::path& file) {
+    return !_wcsicmp(file.extension().c_str(),L".ass");
+}
+
 bool supported(const fs::path& file) {
-    auto ext=file.extension().wstring();
-    for (auto suffix:{L".lrc",L".elrc",L".yrc",L".srt",L".txt"})
-        if (!_wcsicmp(ext.c_str(),suffix)) return true;
+    const auto ext=file.extension();
+    for (auto suffix:extensions)
+        if (!_wcsicmp(ext.c_str(),suffix.data())) return true;
     return false;
 }
 
@@ -111,6 +135,17 @@ bool take(Text& s,wchar_t c) {
     if (!s.starts_with(c)) return false;
     s.remove_prefix(1);
     return true;
+}
+Text nextRow(Text& text) {
+    const auto eol=text.find_first_of(L"\r\n");
+    const auto row=trim(text.substr(0,eol));
+    if (eol==Text::npos) text={};
+    else {
+        const bool cr=text[eol]==L'\r';
+        text.remove_prefix(eol+1);
+        if (cr) take(text,L'\n');
+    }
+    return row;
 }
 // Accept mm:ss, mm:ss.xx and hh:mm:ss,mmm. The last form is used by SRT.
 int64_t timestamp(Text s) {
@@ -214,6 +249,290 @@ bool subtitle(Text s,int64_t& start,int64_t& end) {
     end=timestamp(tail.substr(0,tail.find_first_of(L" \t")));
     return start>=0 && end>start;
 }
+
+bool starts(Text value,Text key) {
+    return value.size()>=key.size() && !_wcsnicmp(value.data(),key.data(),key.size());
+}
+bool same(Text value,Text key) {
+    return value.size()==key.size() && starts(value,key);
+}
+void addStyle(Line& line,size_t begin,const Style& style) {
+    if (begin==line.text.size() || style==Style{}) return;
+    auto& runs=line.styles;
+    if (!runs.empty() && runs.back().end==begin && runs.back().style==style)
+        runs.back().end=line.text.size();
+    else runs.push_back({begin,line.text.size(),style});
+}
+
+uint32_t hexColor(Text digits) {
+    if (digits.empty() || digits.size()>8) return Style::inherit;
+    uint32_t value=0;
+    for (auto c:digits) {
+        value<<=4;
+        if (c>=L'0' && c<=L'9') value+=c-L'0';
+        else if (c>=L'A' && c<=L'F') value+=c-L'A'+10;
+        else if (c>=L'a' && c<=L'f') value+=c-L'a'+10;
+        else return Style::inherit;
+    }
+    return value&0xffffff;
+}
+
+// The same emphasis can appear in SRT and enhanced LRC. Strip only the
+// supported tags and remap word ends as the visible text gets shorter.
+void inlineStyles(Line& line) {
+    if (line.text.find(L'<')==Text::npos) return;
+    const auto source=std::move(line.text);
+    line.text.clear();
+    Text raw=source;
+    size_t begin=0,read=0,kept=0;
+    Style style;
+    while (!raw.empty()) {
+        const auto end=raw.front()==L'<'?raw.substr(0,96).find(L'>'):Text::npos;
+        bool recognized=false;
+        if (end!=Text::npos) {
+            auto tag=trim(raw.substr(1,end-1));
+            const bool on=!take(tag,L'/');
+            Style next=style;
+            recognized=true;
+            if (same(tag,L"b")) next.bold=on;
+            else if (same(tag,L"i")) next.italic=on;
+            else if (same(tag,L"u")) next.underline=on;
+            else if (same(tag,L"s")) next.strike=on;
+            else if (!on && same(tag,L"font")) next.primary=Style::inherit;
+            else if (on && starts(tag,L"font color=")) {
+                auto color=trim(tag.substr(11));
+                if (color.size()>=2 && (color.front()==L'"' || color.front()==L'\'') &&
+                    color.back()==color.front()) color=color.substr(1,color.size()-2);
+                take(color,L'#');
+                next.primary=hexColor(color);
+                recognized=color.size()==6 && next.primary!=Style::inherit;
+            } else recognized=false;
+            if (recognized) {
+                addStyle(line,begin,style);
+                begin=line.text.size();
+                style=next;
+                raw.remove_prefix(end+1);
+            }
+        }
+        if (!recognized) {line.text+=raw.front();raw.remove_prefix(1);}
+        while (read<line.words.size() && line.words[read].end<=source.size()-raw.size()) {
+            Word word=line.words[read++];
+            word.end=line.text.size();
+            if (word.end && (!kept || word.end>line.words[kept-1].end)) line.words[kept++]=word;
+        }
+    }
+    line.words.resize(kept);
+    addStyle(line,begin,style);
+}
+
+uint32_t assColor(Text value) {
+    // ASS uses &HAABBGGRR in style tables and &HBBGGRR& in overrides.
+    if (starts(value,L"&H")) value.remove_prefix(2);
+    if (value.ends_with(L'&')) value.remove_suffix(1);
+    auto c=hexColor(value);
+    if (c==Style::inherit) return c;
+    return (c&255)<<16 | (c&0xff00) | (c>>16);
+}
+
+Text field(Text& row) {
+    const auto comma=row.find(L',');
+    auto value=trim(row.substr(0,comma));
+    row=comma==Text::npos?Text{}:row.substr(comma+1);
+    return value;
+}
+
+struct AssStyles {
+    Text format=L"Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut";
+    // Both names and input columns refer to the file only during parsing.
+    std::map<Text,Style> names;
+    void add(Text row) {
+        Text name,columns=format;
+        Style style;
+        while (!columns.empty() && !row.empty()) {
+            const auto key=field(columns),v=field(row);
+            const bool enabled=v==L"-1" || v==L"1";
+            if (same(key,L"Name")) name=v;
+            else if (same(key,L"PrimaryColour")) style.primary=assColor(v);
+            else if (same(key,L"SecondaryColour")) style.secondary=assColor(v);
+            else if (same(key,L"Bold")) style.bold=enabled;
+            else if (same(key,L"Italic")) style.italic=enabled;
+            else if (same(key,L"Underline")) style.underline=enabled;
+            else if (same(key,L"StrikeOut")) style.strike=enabled;
+        }
+        if (!name.empty() && names.size()<maxLines) names[name]=style;
+    }
+    Style get(Text name) const {
+        const auto it=names.find(name.empty()?L"Default":name);
+        return it!=names.end()?it->second:Style{};
+    }
+    void apply(Style& style,const Style& base,Text tag) const {
+        if (take(tag,L'r')) {style=tag.empty()?base:get(trim(tag));return;}
+        const bool second=tag.starts_with(L"2c");
+        if (second || tag.starts_with(L"1c")) tag.remove_prefix(1);
+        if (take(tag,L'c')) {
+            tag=trim(tag);
+            if (tag.empty()) (second?style.secondary:style.primary)=second?base.secondary:base.primary;
+            else if (auto c=assColor(tag);c!=Style::inherit) (second?style.secondary:style.primary)=c;
+            return;
+        }
+        if (tag.size()<2) return;
+        auto arg=trim(tag.substr(1));
+        const int n=number(arg);
+        if (!arg.empty() || n<0) return;
+        switch (tag.front()) {
+        case L'b': style.bold=n==1 || n>=600; break;
+        case L'i': style.italic=n!=0; break;
+        case L'u': style.underline=n!=0; break;
+        case L's': style.strike=n!=0; break;
+        }
+    }
+};
+
+// ASS normally has nine fields before Text. Some exporters reorder columns
+// or omit unused ones. Only split up to Text, which may itself contain commas.
+struct AssFields {
+    int start=1,end=2,style=3,text=9;
+    void format(Text row) {
+        start=end=style=text=-1;
+        for (int i=0;i<64;++i) {
+            const auto comma=row.find(L',');
+            const auto name=trim(row.substr(0,comma));
+            if (same(name,L"Start")) start=i;
+            if (same(name,L"End")) end=i;
+            if (same(name,L"Style")) style=i;
+            if (comma==Text::npos) {
+                if (same(name,L"Text")) text=i;
+                break;
+            }
+            row.remove_prefix(comma+1);
+        }
+    }
+    bool dialogue(Text& row,Line& line,Text& name) const {
+        if (start<0 || end<0 || text<0) return false;
+        for (int i=0;i<text;++i) {
+            const auto comma=row.find(L',');
+            if (comma==Text::npos) return false;
+            const auto value=field(row);
+            if (i==style) name=value;
+            if (i==start || i==end) {
+                if (value.find(L':')==value.rfind(L':')) return false;
+                (i==start?line.ms:line.until)=timestamp(value);
+            }
+        }
+        row=trim(row);
+        return line.ms>=0 && line.until>line.ms && !row.empty();
+    }
+};
+
+// Convert karaoke centiseconds to the player's UTF-16 timed ranges. An
+// empty syllable still consumes time, while a style change consumes none.
+bool assText(Text raw,Line& line,const AssStyles& styles,const Style& base) {
+    Style style=base;
+    size_t styleBegin=0;
+    bool drawing=false,timed=false;
+    int64_t start=line.ms,stop=INT64_MAX;
+    size_t first=0;
+    auto finish=[&] {
+        if (timed && line.text.size()>first && start<line.until) {
+            line.words.push_back({start,line.text.size(),std::min(stop,line.until)});
+            first=line.text.size();
+        }
+    };
+    while (!raw.empty()) {
+        if (take(raw,L'{')) {
+            addStyle(line,styleBegin,style);
+            styleBegin=line.text.size();
+            const auto end=raw.find(L'}');
+            if (end==Text::npos) return false;
+            auto block=raw.substr(0,end);
+            raw.remove_prefix(end+1);
+            for (auto pos=block.find(L'\\');pos!=Text::npos;pos=block.find(L'\\')) {
+                block.remove_prefix(pos+1);
+                auto tag=trim(block.substr(0,block.find(L'\\')));
+                if (take(tag,L'p')) {
+                    const int mode=number(tag);
+                    if (mode>=0) drawing=mode!=0;
+                    continue;
+                }
+                if (tag.starts_with(L'r')) drawing=false;
+                if (!take(tag,L'k') && !take(tag,L'K')) {
+                    styles.apply(style,base,tag);
+                    continue;
+                }
+                const bool absolute=take(tag,L't');
+                if (!absolute && !take(tag,L'f')) take(tag,L'o');
+                tag=trim(tag);
+                const int value=number(tag);
+                if (value<0 || !tag.empty()) continue;
+                finish();
+                const int64_t ms=value*10LL;
+                // \kt sets the next onset relative to the event, including
+                // when it precedes a duration tag in the same override block.
+                if (absolute) {
+                    start=std::max(start,line.ms+ms);
+                    stop=INT64_MAX;
+                } else {
+                    if (stop!=INT64_MAX) start=stop;
+                    stop=start+ms;
+                }
+                timed=true;
+            }
+            continue;
+        }
+        auto ch=raw.front();
+        raw.remove_prefix(1);
+        if (drawing) continue;
+        if (ch==L'\\') {
+            if (take(raw,L'N')) {
+                // Keep a second, untimed language out of the final syllable.
+                finish();
+                timed=false;
+                line.text+=L"  ";
+                if (line.text.size()>maxLine) return false;
+                continue;
+            }
+            if (take(raw,L'n')) ch=L' ';
+            else if (take(raw,L'h')) ch=L'\u00a0';
+        }
+        line.text+=ch;
+        if (line.text.size()>maxLine) return false;
+    }
+    finish();
+    addStyle(line,styleBegin,style);
+    return line.text.size()<=maxLine && !trim(line.text).empty();
+}
+
+Sheet parseAss(Text text) {
+    Sheet sheet;
+    AssFields fields;
+    AssStyles styles;
+    bool inStyles=false;
+    bool events=true; // Also accept a standalone Dialogue export.
+    while (!text.empty()) {
+        auto row=nextRow(text);
+        if (row.starts_with(L'[')) {
+            inStyles=same(row,L"[V4+ Styles]") || same(row,L"[V4 Styles]");
+            events=same(row,L"[Events]");
+            if (events) fields={};
+        } else if (inStyles && starts(row,L"Format:")) {
+            if (row.size()<=maxLine) styles.format=row.substr(7);
+        } else if (inStyles && starts(row,L"Style:")) {
+            styles.add(row.substr(6));
+        } else if (events && starts(row,L"Format:")) {
+            fields.format(row.substr(7));
+        } else if (events && starts(row,L"Dialogue:")) {
+            row.remove_prefix(9);
+            Line line;
+            Text name;
+            if (!fields.dialogue(row,line,name) || !assText(row,line,styles,styles.get(name))) continue;
+            if (sheet.lines.size()>=maxLines) return {};
+            sheet.lines.push_back(std::move(line));
+        }
+    }
+    normalize(sheet);
+    return sheet;
+}
+
 Sheet readFile(const fs::path& file) {
     media_file::File in(file);
     if (!in.size || in.size>maxBytes) return {};
@@ -221,7 +540,9 @@ Sheet readFile(const fs::path& file) {
     DWORD got{};
     if (!media_file::readAt(in.handle.get(),0,bytes.data(),DWORD(in.size),got) || got!=in.size) return {};
     in.handle.close();
-    auto sheet=parse(decode(bytes));
+    const auto text=decode(bytes);
+    // A malformed ASS file must not win automatic matching as plain text.
+    auto sheet=isAss(file)?parseAss(text):parse(text);
     if (!sheet.lines.empty()) sheet.source=file;
     return sheet;
 }
@@ -237,8 +558,11 @@ void detail::normalize(Sheet& sheet) {
         if (out && lines[out-1].ms==line.ms) {
             auto& last=lines[out-1];
             if (last.text.empty() || (last.words.empty() && !line.words.empty())) std::swap(last,line);
+            if (last.text==line.text && last.styles.empty()) last.styles=std::move(line.styles);
             if (!line.text.empty() && last.text!=line.text && last.text.size()+line.text.size()+5<=maxLine) {
                 if (!last.originalLength) last.originalLength=last.text.size();
+                const auto offset=last.text.size()+5;
+                for (auto& run:line.styles) last.styles.push_back({offset+run.begin,offset+run.end,run.style});
                 last.text+=L"  /  "+line.text;
             }
         } else {
@@ -253,19 +577,17 @@ void detail::normalize(Sheet& sheet) {
 
 Sheet parse(Text text) {
     if (text.size()>maxBytes) return {};
+    take(text,L'\ufeff');
+    text=trim(text);
+    if (starts(text,L"[Script Info]") || starts(text,L"[Events]") ||
+        starts(text,L"[V4+ Styles]") || starts(text,L"Dialogue:"))
+        return parseAss(text);
     Sheet plain,timed;
     int offset=0;
     size_t budget=maxBytes;
     bool inSubtitle=false;
     while (!text.empty()) {
-        auto eol=text.find_first_of(L"\r\n");
-        auto row=trim(text.substr(0,eol));
-        if (eol==Text::npos) text={};
-        else {
-            const bool cr=text[eol]==L'\r';
-            text.remove_prefix(eol+1);
-            if (cr) take(text,L'\n');
-        }
+        auto row=nextRow(text);
         if (row.empty()) {inSubtitle=false;continue;}
         if (row.size()>maxLine || timed.lines.size()>=maxLines || plain.lines.size()>=maxLines) return {};
         int64_t begin,end;
@@ -320,7 +642,11 @@ Sheet parse(Text text) {
         enhanced(line,row);
         for (auto ms:stamps) timed.lines.emplace_back(line).shift(ms-line.ms);
     }
-    if (timed.lines.empty()) return plain;
+    if (timed.lines.empty()) {
+        for (auto& line:plain.lines) inlineStyles(line);
+        return plain;
+    }
+    for (auto& line:timed.lines) inlineStyles(line);
     if (offset) for (auto& line:timed.lines) line.shift(-offset);
     normalize(timed);
     return timed;
@@ -332,20 +658,24 @@ Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop) {
         auto sheet=readFile(manual);
         if (!sheet.lines.empty()) return sheet;
     }
-    Sheet plain,timed;
-    for (Text ext:{L".lrc",L".elrc",L".yrc",L".srt",L".txt"}) {
-        if (!timed.lines.empty() && ext==L".srt") break;
+    Sheet best;
+    Quality quality=Quality::empty;
+    for (Text ext:extensions) {
         if (stop.stop_requested()) return {};
-        auto sheet=readFile(fs::path(audio).replace_extension(ext));
-        if (sheet.hasWordTiming()) return sheet;
-        if (sheet.timed) {
-            if (timed.lines.empty()) timed=std::move(sheet);
-        } else if (plain.lines.empty()) plain=std::move(sheet);
+        const auto path=fs::path(audio).replace_extension(ext);
+        if (path==manual) continue;
+        auto sheet=readFile(path);
+        const auto rank=sheet.quality();
+        // Keep the earlier extension (ASS first) on equal-quality matches.
+        if (rank==Quality::styledWords) return sheet;
+        if (rank>quality) {
+            quality=rank;
+            best=std::move(sheet);
+        }
     }
-    if (timed.timed) return timed;
     if (stop.stop_requested()) return {};
     auto tagged=embedded(audio,stop);
-    if (tagged.timed || plain.lines.empty()) return tagged;
-    return plain;
+    if (tagged.quality()>quality) return tagged;
+    return best;
 }
 }

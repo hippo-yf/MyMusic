@@ -184,7 +184,7 @@ void App::drawPicker() {
     }
     std::wstring summary;
     if (!p.warning.empty()) summary=p.warning;
-    else if (p.lyricsOnly) summary=p.selected.empty()?L"LRC · ELRC · YRC · SRT · TXT":p.entries[*p.selected.begin()].name;
+    else if (p.lyricsOnly) summary=p.selected.empty()?L"ASS · LRC · ELRC · YRC · SRT · TXT":p.entries[*p.selected.begin()].name;
     else if (p.selected.empty()) summary=p.destination>0?L"所选单曲和文件夹都会加入这张专辑。":
         L"单曲加入"+defaultAlbumLabel()+(b.width()<280?L"，文件夹新建专辑。":L"，每个文件夹新建一张专辑。");
     else {

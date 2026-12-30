@@ -38,8 +38,89 @@ std::string asfTag(const std::wstring& name,const std::string& value,bool binary
 void write(const fs::path& path,const std::string& bytes) {
     check(bool(std::ofstream(path,std::ios::binary)<<bytes),"write test file");
 }
+void assLyrics(const fs::path& dir) {
+    using namespace lyrics;
+    const auto input=LR"([Script Info]
+Title: ignored
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, Bold, Italic, Underline, StrikeOut
+Style: Main,Arial,36,&H00332211,&H00FF9900,-1,0,0,0
+Style: Other,Arial,36,&H0000BBCC,&H00000000,0,-1,0,0
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.50,Main,,0,0,0,,skip
+Dialogue: 0,1:02:03.04,1:02:05.00,Other,,0,0,0,,A,B\NC\nD\hE
+Dialogue: 0,0:00:01.00,0:00:05.00,Other,,0,0,0,,translation
+Dialogue: 0,0:00:01.00,0:00:05.00,Main,,0,0,0,,{\an8\pos(45,40)\k20}{\kf40}甲{\i1\K30}乙{\1c&H0000FF&\ko50\u1}丙{\rOther\kt200\k40}丁
+Dialogue: 0,0:00:00.00,0:00:04.00,Main,,0,0,0,,{\p1}m 0 0 l 1 1{\p0}
+Dialogue: 0,0:00:15.00,0:00:10.00,Main,,0,0,0,,bad
+[Fonts]
+Dialogue: 0,0:00:00.00,0:00:01.00,Main,,0,0,0,,ignored)";
+    auto sheet=parse(input);
+    check(sheet.quality()==Quality::styledWords && sheet.lines.size()==2,"ASS dialogue filtering and sorting");
+    auto& first=sheet.lines[0];
+    check(first.text==L"甲乙丙丁  /  translation" && first.originalLength==4 && first.words.size()==4 &&
+          first.highlight(1199)==Highlight{} && first.highlight(1400)==Highlight{0,1,.5f} &&
+          first.highlight(1750)==Highlight{1,2,.5f} && first.highlight(2150)==Highlight{2,3,.5f} &&
+          first.highlight(2800)==Highlight{2,3,1.f} && first.highlight(3200)==Highlight{3,4,.5f} &&
+          first.highlight(5000)==Highlight{},"ASS karaoke durations, pauses, explicit onsets and end");
+    check(first.styles.size()==5 && first.styles[0].style.primary==0x112233 &&
+          first.styles[0].style.secondary==0x0099ff && first.styles[0].style.bold &&
+          first.styles[1].style.italic && first.styles[2].style.underline && first.styles[2].style.primary==0xff0000 &&
+          !first.styles[3].style.bold && first.styles[3].style.italic && first.styles[4].begin==9 &&
+          first.format(1,3).runs.size()==2 && first.format(4,9).runs.empty(),"ASS named, inline and translated styles");
+    const auto& hour=sheet.lines[1];
+    check(hour.ms==3723040 && hour.until==3725000 && hour.text==L"A,B  C D\u00a0E","ASS timestamps and escapes");
+    auto custom=parse(L"[events]\nFormat: End, Start, Text\ndialogue: 0:00:03.50,0:00:02.00,{\\s1}A{\\s0}B,C");
+    check(custom.quality()==Quality::styled && custom.lines[0].ms==2000 && custom.lines[0].text==L"AB,C" &&
+          custom.lines[0].styles[0].style.strike && custom.lines[0].styles[0].end==1,"custom ASS columns");
+    check(parse(L"[Events]\nFormat: Start,Text\nDialogue: 0:00:00.00,broken").lines.empty() &&
+          parse(L"[Events]\nDialogue: 0,broken,0:00:05.00,Default,,0,0,0,,no").lines.empty(),
+          "malformed ASS never displays metadata as text");
+    const auto audio=dir/L"pair.mp3",ass=dir/L"pair.ass",lrc=dir/L"pair.lrc",enhanced=dir/L"pair.elrc";
+    const auto srt=dir/L"pair.srt";
+    write(audio,id3("USLT",std::string("\3eng\0",5)+"plain"));
+    const std::string row="\xef\xbb\xbf[Events]\r\nDialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,";
+    check(supported(dir/L"FILE.AsS") && !supported(dir/L"file.ass.bak"),"ASS file filter");
+    write(lrc,"[00:01]plain timed");
+    write(ass,row+"plain ASS");
+    check(load(audio).source==ass,"ASS wins equal line timing");
+    write(srt,"1\n00:00:01,000 --> 00:00:03,000\n<i>styled</i>");
+    check(load(audio).source==srt,"visible styling beats unstyled ASS");
+    write(ass,row+"{\\b1}styled ASS");
+    check(load(audio).source==ass,"ASS wins equal styling");
+    write(enhanced,"[00:01]<00:01>A<00:02>B");
+    check(load(audio).source==enhanced,"word timing beats styled ASS without words");
+    write(ass,row+"{\\k50}A{\\kf50}B");
+    check(load(audio).source==ass && load(audio).quality()==Quality::words,"karaoke alone is not a style");
+    write(enhanced,"[00:01]<00:01><b>A</b><00:02><font color=\"#0077DD\">B</font>");
+    auto winner=load(audio);
+    check(winner.source==enhanced && winner.quality()==Quality::styledWords &&
+          winner.lines[0].text==L"AB" && winner.lines[0].styles[1].style.primary==0x0077dd &&
+          winner.lines[0].highlight(1500)==Highlight{0,1,.5f},"styling and timing beat timing alone");
+    write(ass,"\xff\xfe"+wide(input));
+    check(load(audio).source==ass && load(audio,lrc).source==lrc &&
+          load(audio,dir/L"missing.lrc").source==ass,"styled UTF-16 karaoke ASS wins ties, respect manual selections");
+    write(ass,"[Script Info]\n[Events]\nComment: 0,no lyrics");
+    check(load(audio).source==enhanced && load(audio,ass).source==enhanced,"invalid ASS fallback");
+    write(ass,std::string(detail::maxBytes+1,'X'));
+    check(load(audio).source==enhanced,"oversized ASS fallback");
+    write(ass,row+"{\\c&H00FF00&}styled");
+    write(enhanced,"[00:01]line");
+    write(audio,id3("USLT",std::string("\3eng\0",5)+"[00:01]<00:01>A<00:02>B"));
+    check(load(audio).source.empty() && load(audio).quality()==Quality::words,"embedded timing beats styled sidecar");
+    const auto playlist=dir/L"manual-ass.playlist";
+    Library lib;
+    lib.defaultAlbum().append({audio});
+    check(lib.save(playlist) && lib.load(playlist),"read playlist before assigning ASS");
+    lib.defaultAlbum().items.at(0).lyricSettings=std::make_shared<LyricSettings>(ass,200);
+    check(lib.save(playlist) && lib.load(playlist) && fs::exists(playlist.native()+L".bak") &&
+          lib.defaultAlbum().items.at(0).lyricSettings->file==ass &&
+          lib.defaultAlbum().items.at(0).lyricSettings->delay==200,"manual ASS selection persists with upgrade backup");
+}
 void run(const fs::path& dir) {
     using namespace lyrics;
+    assLyrics(dir);
     auto l=parse(L"[ar:demo]\r\n[00:01.20][0:03.2]<00:01.20>甲<00:01.50>乙\n[00:02]丙\n[offset:+100]");
     check(l.timed && l.lines.size()==3 && l.current(1099)==-1 && l.current(1100)==0 &&
           l.current(1900)==1 && l.current(3100)==2,"LRC order, repeated lines, offset");
@@ -107,7 +188,9 @@ void run(const fs::path& dir) {
     check(l.lines.at(0).text==L"AB" && l.lines[0].highlight(1250)==Highlight{0,1,.5f},
           "later embedded SYLT wins over line-synced USLT");
     write(sidecar,"\xef\xbb\xbf[00:01.3]line");
-    check(load(file).source==sidecar,"timed external first");
+    check(load(file).source.empty() && load(file).hasWordTiming(),"embedded SYLT beats line timing");
+    write(file,uslt);
+    check(load(file).source==sidecar,"timed sidecar beats plain embedded text");
     write(manual,std::string("\xfe\xff\0A\0\n\0B",8));
     l=load(file,manual);
     check(l.lines.at(1).text==L"B" && l.source==manual && !l.timed,"manual override, UTF-16 BE");

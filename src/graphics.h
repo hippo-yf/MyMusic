@@ -1,5 +1,6 @@
 #pragma once
 #include "ui_fonts.h"
+#include "lyrics.h"
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -76,8 +77,6 @@ enum class Icon {
     letter, number, fileSize, calendar, artist, album, clock, ascending, descending
 };
 
-namespace lyrics { struct Highlight; }
-
 class Graphics {
 public:
     Graphics();
@@ -129,16 +128,17 @@ public:
     void fontPreview(FontChoice& choice,int script,Rect rect,Color color);
     void text(std::wstring_view value, Rect r, float size, Color color,
               int weight = 400, Align align = Align::left,
-              bool smooth = false, float opacity = 1);
+              bool smooth = false, float opacity = 1,lyrics::Format style={});
     Microsoft::WRL::ComPtr<IDWriteTextLayout> infoLayout(std::wstring_view value,float width,
                                                          float size,bool heading);
     void drawInfoLine(IDWriteTextLayout* layout,Rect r,Color color,Color highlight,
                       UINT32 start,UINT32 count);
     void trackTags(Rect bounds,std::wstring_view artist,std::wstring_view album,float size,Color color);
+    void setLyricBackground(bool dark) { darkLyrics_=dark; }
     bool lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
-                   const lyrics::Highlight& progress,float pan=-1,float opacity=1);
-    std::vector<UINT> lyricBreaks(std::wstring_view text,float width,float size);
-    float lyricWidth(std::wstring_view text,float size);
+                   const lyrics::Highlight& progress,float pan=-1,float opacity=1,lyrics::Format style={});
+    std::vector<UINT> lyricBreaks(std::wstring_view text,float width,float size,lyrics::Format style={});
+    float lyricWidth(std::wstring_view text,float size,lyrics::Format style={});
     void icon(Icon icon, float x, float y, float size, Color color);
     void logo(Rect bounds,Color background,Color ink);
     HICON windowIcon(int size,Color background,Color ink) const;
@@ -171,6 +171,28 @@ private:
         float fontSize{},width{};
     };
     Label artistLabel_,albumLabel_;
+    struct StyledText {
+        std::vector<lyrics::StyleRun> runs;
+        size_t offset{};
+        struct Ink {
+            Color normal,sung;
+            Ptr<ID2D1SolidColorBrush> brush;
+        };
+        std::vector<Ink> inks;
+        struct Underline {
+            float left,right;
+            size_t ink; // 0 uses the text brush, otherwise a 1-based index into inks.
+        };
+        std::vector<Underline> underlines;
+        float lineY{},thickness{},lift{};
+        Ptr<ID2D1SolidColorBrush> owner;
+        bool karaoke{};
+        bool matches(lyrics::Format style,ID2D1SolidColorBrush* current) const;
+        void set(Graphics& g,IDWriteTextLayout* layout,lyrics::Format style,std::wstring_view value);
+        void draw(Graphics& g,IDWriteTextLayout* layout,Point origin,Color fallback,float opacity,
+                  D2D1_DRAW_TEXT_OPTIONS options,bool sung=false) const;
+    } lyricStyle_;
+    bool darkLyrics_{};
     Ptr<IDWriteTextLayout> lyricLayout_;
     std::wstring lyricValue_;
     float lyricSize_{},lyricHeight_{};
@@ -203,6 +225,7 @@ private:
         float width{},height{};
         bool fit{};
         std::wstring text;
+        StyledText style;
     };
     // Bounded by visible controls, independent of library length.
     std::array<TextRun,80> textRuns_{};
