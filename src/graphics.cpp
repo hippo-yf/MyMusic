@@ -68,8 +68,7 @@ void Graphics::end() {
         mist_.Reset();
         cover_.Reset();
         fallback_.Reset();
-        lyricLayout_.Reset();
-        lyricStyle_={};
+        lyricRuns_={};
         for (auto& run:textRuns_) if (!run.style.runs.empty()) run={};
         brush_.Reset();
         target_.Reset();
@@ -530,25 +529,35 @@ std::vector<UINT> Graphics::lyricBreaks(std::wstring_view text,float width,float
 bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
                          const lyrics::Highlight& progress,float pan,float opacity,lyrics::Format style) {
     if (value.empty() || r.width()<1) return false;
-    // Keep the shaped glyphs intact as the playback position moves through a word.
-    if (!lyricLayout_ || value!=lyricValue_ || size!=lyricSize_ || r.height()!=lyricHeight_ ||
-        !lyricStyle_.matches(style,brush_.Get())) {
-        lyricLayout_=makeLayout(value,textFormat(value,size,600,Align::left),100000.f,r.height());
-        decorate(lyricLayout_.Get(),style,value.size());
-        lyricStyle_.set(*this,lyricLayout_.Get(),style,value);
-        lyricValue_=value;
-        lyricSize_=size;
-        lyricHeight_=r.height();
+    // Both the outgoing and incoming line can be highlighted while scrolling.
+    // Moving a row can change its computed height by a fraction of a pixel.
+    auto matches=[&](const LyricRun& run) {
+        return run.layout && run.size==size && std::abs(run.height-r.height())<.001f &&
+               run.value==value && run.style.matches(style,brush_.Get());
+    };
+    if (!matches(currentLyric())) {
+        lyricIndex_^=1;
+        auto& run=currentLyric();
+        if (!matches(run)) {
+            run.layout=makeLayout(value,textFormat(value,size,600,Align::left),100000.f,r.height());
+            decorate(run.layout.Get(),style,value.size());
+            run.style.set(*this,run.layout.Get(),style,value);
+            DWRITE_TEXT_METRICS metrics{};
+            check_hresult(run.layout->GetMetrics(&metrics));
+            run.width=metrics.widthIncludingTrailingWhitespace;
+            run.value=value;
+            run.size=size;
+            run.height=r.height();
+        }
     }
-    DWRITE_TEXT_METRICS metrics{};
-    check_hresult(lyricLayout_->GetMetrics(&metrics));
-    const auto width=metrics.widthIncludingTrailingWhitespace;
+    auto& run=currentLyric();
+    const auto width=run.width;
     auto position=[&](size_t offset) {
         if (!offset) return 0.f;
         if (offset>=value.size()) return width;
         float x{},y{};
         DWRITE_HIT_TEST_METRICS hit{};
-        check_hresult(lyricLayout_->HitTestTextPosition(static_cast<UINT32>(offset),FALSE,&x,&y,&hit));
+        check_hresult(run.layout->HitTestTextPosition(static_cast<UINT32>(offset),FALSE,&x,&y,&hit));
         return x;
     };
     const auto fill=std::lerp(position(progress.begin),position(progress.end),progress.fraction);
@@ -559,7 +568,7 @@ bool Graphics::lyricText(std::wstring_view value,Rect r,float size,Color base,Co
     auto part=[&](float left,float right,Color color,bool sung) {
         if (right<=left) return;
         clip({left,r.top,right,r.bottom});
-        lyricStyle_.draw(*this,lyricLayout_.Get(),{x,r.top},color,opacity,D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,sung);
+        run.style.draw(*this,run.layout.Get(),{x,r.top},color,opacity,D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,sung);
         unclip();
     };
     part(r.left,cut,accent,true);

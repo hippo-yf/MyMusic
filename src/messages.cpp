@@ -247,7 +247,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
                 openPanel(Panel::none);
         }
         pressed_=targetAt();
-        if (pressed_.control==Control::seek && ui_.sideLyrics) resetLyricPage();
+        if (pressed_.control==Control::seek) resetLyricPage();
         if (pressed_.control==Control::coverGrip) coverGrab_=point().y-ui_.art.bottom;
         if (pressed_.control==Control::infoLine) info_.anchor=info_.caret=info_.position(point());
         drag_.origin=point();

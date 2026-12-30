@@ -131,7 +131,7 @@ void Graphics::setFonts(UiFonts fonts,bool refreshInstalled) {
     formats_.clear();
     artistLabel_={};
     albumLabel_={};
-    lyricLayout_.Reset();
+    lyricRuns_={};
 }
 
 FontLists Graphics::fontChoices() {

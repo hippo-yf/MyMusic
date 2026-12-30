@@ -192,11 +192,17 @@ private:
         void set(Graphics& g,IDWriteTextLayout* layout,lyrics::Format style,std::wstring_view value);
         void draw(Graphics& g,IDWriteTextLayout* layout,Point origin,Color fallback,float opacity,
                   D2D1_DRAW_TEXT_OPTIONS options,bool sung=false) const;
-    } lyricStyle_;
+    };
     bool darkLyrics_{};
-    Ptr<IDWriteTextLayout> lyricLayout_;
-    std::wstring lyricValue_;
-    float lyricSize_{},lyricHeight_{};
+    struct LyricRun {
+        Ptr<IDWriteTextLayout> layout;
+        std::wstring value;
+        float size{},height{},width{};
+        StyledText style;
+    };
+    std::array<LyricRun,2> lyricRuns_{};
+    unsigned lyricIndex_{};
+    LyricRun& currentLyric() { return lyricRuns_[lyricIndex_]; }
     Ptr<ID2D1HwndRenderTarget> windowTarget_;
     Ptr<ID2D1DCRenderTarget> panelTarget_;
     HDC panelDC_{};

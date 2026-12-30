@@ -191,8 +191,10 @@ void App::mouseMove(Point p,bool onFloating) {
     if (!onFloating && moveDrag(p)) return;
     auto h=hit(p,onFloating);
     if (h==hover_ && h.control==Control::lyric && !lyrics_.lines.empty()) {
-        if (lyricRowAt(previous)!=lyricRowAt(p) ||
-            (!ui_.sideLyrics && !lyrics_.timed && lyricOverflow_ && previous.x!=p.x && (ui_.singleLyric || lyricRowAt(p)==1)))
+        const int row=lyricRowAt(p);
+        if (lyricRowAt(previous)!=row ||
+            (!ui_.sideLyrics && !lyrics_.timed && lyricOverflow_ && previous.x!=p.x && row>=0 &&
+             lyricPage_.visibleRows()[row].line==lyricPage_.center))
             refreshSurface(false);
     }
     if (h!=hover_ || panelTitle(p,h)!=panelTitle(previous,hover_)) {

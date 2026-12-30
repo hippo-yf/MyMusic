@@ -884,7 +884,7 @@ void App::drawOverlay(bool onFloating) {
     }
 }
 
-void App::drawTick(bool progress,bool visualizer) {
+void App::drawTick(bool progress,bool visualizer,bool lyricFrame) {
     const auto& t=palette();
     auto repaint=[&](Rect area,auto drawContent) {
         g_.clip(area);
@@ -904,11 +904,11 @@ void App::drawTick(bool progress,bool visualizer) {
             g_.unclip();
         }
     }
-    if (!progress) return;
-    if (lyricsChanged() && ui_[Control::lyric].width()>0) {
-        if (ui_.sideLyrics) drawSideLyrics(LyricPaint::word);
+    if ((lyricFrame || (progress && lyricsChanged())) && ui_[Control::lyric].width()>0) {
+        if (ui_.sideLyrics) drawSideLyrics(lyricFrame?LyricPaint::rows:LyricPaint::word);
         else repaint(ui_[Control::lyric],[&]{drawLyrics();});
     }
+    if (!progress) return;
     // Between second boundaries only the slider moves. Keep the elapsed
     // text, duration and three toolbar buttons on the retained surface.
     if (!opening_ && pressed_.control!=Control::seek && progressSecond_==clockSeconds(playback_.seconds)) {
@@ -952,7 +952,7 @@ void App::draw(const RECT& dirty) {
     const auto list=pixelBounds(listBounds());
     const bool listOnly=ui_.hasList() && EqualRect(&dirty,&list);
     const auto lyrics=pixelBounds(ui_[Control::lyric]);
-    const bool lyricsOnly=ui_.sideLyrics && EqualRect(&dirty,&lyrics);
+    const bool lyricsOnly=!IsRectEmpty(&lyrics) && EqualRect(&dirty,&lyrics);
     const auto header=pixelBounds(ui_.lyricHeader());
     const bool headerOnly=ui_.sideLyrics && EqualRect(&dirty,&header);
     const auto pane=mistBounds();
@@ -966,9 +966,7 @@ void App::draw(const RECT& dirty) {
         drawLyricBackground();
         drawTopControls();
         g_.unclip();
-    } else if (partial && lyricsOnly) {
-        drawSideLyrics();
-    } else if (partial && !listOnly) drawTick(tick,spectrum);
+    } else if (partial && !listOnly) drawTick(tick,spectrum,lyricsOnly);
     else compose(partial);
     g_.end();
 }

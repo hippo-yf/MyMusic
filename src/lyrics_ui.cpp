@@ -225,19 +225,43 @@ void App::drawLyrics() {
     }
     const auto time=lyricTime();
     g_.setLyricBackground(t.dark());
-    lyricPaintTime_=time;
     const auto center=lyricCenter(time);
+    arrangeLyricPage(center,0,time);
+    lyricPaintTime_=time;
+    const auto& page=lyricPage_;
     const auto count=int(lyrics_.lines.size());
     const Point cursor{cursor_.x/ui_.playerScale,cursor_.y/ui_.playerScale};
-    const float step=ui_.singleLyric?area.height():area.height()/3;
-    const int radius=ui_.singleLyric?0:1;
-    for (int i=std::max(0,center-radius);i<=std::min(count-1,center+radius);++i) {
+    const float step=area.height()/page.capacity;
+    float y=page.displayedTop()/ui_.playerScale;
+    g_.clip(area);
+    for (const auto& row:page.visibleRows()) {
+        const Rect bounds{area.left,y,area.right,y+step};
+        y=bounds.bottom;
+        if (bounds.bottom<=area.top || bounds.top>=area.bottom) continue;
+        const int i=row.line;
         const auto& line=lyrics_.lines[i];
-        const auto bounds=box(area.cx(),area.cy()+(i-center)*step,area.width(),step);
         const bool hover=hover_.control==lyric && bounds.contains(cursor);
-        if (i!=center) {
+        const float distance=std::abs(bounds.cy()-area.cy())/step;
+        const float emphasis=page.slide.active()?std::max(0.f,1-distance):float(i==center);
+        const float alpha=std::clamp((page.capacity+1)*.5f-distance,0.f,1.f);
+        const Point pivot{bounds.cx(),bounds.cy()};
+        // Scale the two fixed font layouts so a slide never creates a new font per frame.
+        const float size=std::lerp(ui_.lyricContextFont,ui_.lyricFont,emphasis);
+        // A one-line player has no preview rows. Keep both moving phrases
+        // in their karaoke layout, including the end of an overflowing line.
+        const float weight=ui_.singleLyric?1.f:emphasis;
+        if (weight<1) {
+            Graphics::ScaleScope zoom(g_,size/ui_.lyricContextFont,pivot);
             g_.text(line.text,bounds,ui_.lyricContextFont,hover?t.accent:t.secondary,400,Align::center,
-                    false,1,line.format());
+                    true,alpha*std::min(1.f,2*(1-weight)),line.format());
+        }
+        if (weight<=0) continue;
+        Graphics::ScaleScope zoom(g_,size/ui_.lyricFont,pivot);
+        if (i!=center) {
+            const bool sung=lyrics_.timed && lyricBrowse_<0 && i<center;
+            const auto progress=sung?lyrics::Highlight{0,line.text.size(),1}:lyrics::Highlight{};
+            g_.lyricText(line.text,bounds,ui_.lyricFont,lyrics_.timed?t.ink:t.accent,t.accent,
+                         progress,-1,alpha*weight,line.format());
             continue;
         }
         const bool active=!lyrics_.timed || (time>=line.ms && time<line.until &&
@@ -246,8 +270,9 @@ void App::drawLyrics() {
         const auto base=!lyrics_.timed?t.accent:active||hover||lyricBrowse_>=0?t.ink:t.secondary;
         const float pan=!lyrics_.timed && hover?
             std::clamp((cursor.x-bounds.left-8)/std::max(1.f,bounds.width()-16),0.f,1.f):-1.f;
-        lyricOverflow_=g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress,pan,1,line.format());
+        lyricOverflow_=g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress,pan,alpha*weight,line.format());
     }
+    g_.unclip();
 }
 
 float App::LyricPage::displayedTop() const {
@@ -272,7 +297,7 @@ void App::resetLyricPage() {
 void App::advanceLyricSlide(std::chrono::steady_clock::time_point now) {
     auto& slide=lyricPage_.slide;
     if (!slide.active()) return;
-    if (!ui_.sideLyrics || IsIconic(window_) || closing_) {resetLyricPage();return;}
+    if (ui_[Control::lyric].width()<=0 || IsIconic(window_) || closing_) {resetLyricPage();return;}
     const auto elapsed=std::chrono::duration<float,std::milli>(now-slide.start).count();
     const float u=std::clamp(elapsed/slide.duration.count(),0.f,1.f);
     const float previous=slide.progress;
@@ -298,18 +323,24 @@ int App::lyricRowAt(Point point) const {
     const auto area=ui_[Control::lyric];
     if (!area.contains(point)) return -1;
     if (ui_.sideLyrics) return lyricPage_.rowAt(point.y);
-    return ui_.singleLyric?0:std::clamp(int(3*(point.y-area.top)/area.height()),0,2);
+    // Layout can move the cover and its lyrics before the next WM_PAINT.
+    // Map the pointer into the last drawn rows relative to the center slot.
+    const float offset=(point.y-area.cy())*(ui_.singleLyric?1:3)/area.height();
+    return lyricPage_.rowAt(lyricPage_.focusY+offset*lyricPage_.step);
 }
 
-bool App::arrangeLyricPage(int center,float position,bool animate) {
+bool App::arrangeLyricPage(int center,float position,int64_t time) {
     auto& page=lyricPage_;
     const auto area=ui_[Control::lyric];
+    const bool side=ui_.sideLyrics;
     const float font=ui_.lyricFont;
     const float spacing=static_cast<float>(lib_.session.sideLyricSpacing);
-    const float step=std::ceil(1.4f*font)+spacing;
-    const int capacity=std::max(1,int((area.height()+spacing)/step));
+    const float sideStep=std::ceil(1.4f*font)+spacing;
+    const int capacity=side?std::max(1,int((area.height()+spacing)/sideStep)):(ui_.singleLyric?1:3);
+    const float step=side?sideStep:area.height()/capacity;
     auto wrap=[&](int i){
         const auto& line=lyrics_.lines[i];
+        if (!side) return std::vector<UINT>{static_cast<UINT>(line.text.size())};
         return g_.lyricBreaks(line.text,area.width(),font,line.format());
     };
     const bool changed=page.center!=center || page.width!=area.width() || page.font!=font;
@@ -319,13 +350,18 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
         int(std::upper_bound(ends.begin(),ends.end(),position)-ends.begin());
     const int part=std::clamp(cursor,0,int(ends.size())-1);
     const bool sameLayout=page.width==area.width() && page.height==area.height() &&
-                          page.font==font && page.step==step && page.capacity==capacity;
+                          page.font==font && page.step==step && page.capacity==capacity &&
+                          (side || page.focusY==area.cy());
     const bool rebuild=changed || page.part!=part || !sameLayout;
     if (rebuild) {
         auto& slide=page.slide;
         const float oldTop=page.displayedTop(),oldFocus=page.displayedFocus();
         const int oldCenter=page.center;
         std::vector<LyricRow> old;
+        // Explicit seeks reset the page. A quiet gap can leave the last painted
+        // timestamp several seconds behind even during continuous playback.
+        const bool animate=!mini_ && !opening_ && pressed_.control!=Control::seek &&
+                           (lyricBrowse_>=0 || time>=lyricPaintTime_);
         if (animate && sameLayout && std::abs(center-oldCenter)<=3)
             old=std::move(slide.active()?slide.rows:page.rows);
         slide={};
@@ -336,32 +372,34 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
         page.font=font;
         page.step=step;
         page.capacity=capacity;
-        // Only measure phrases near the playhead. Fill unused space from
-        // the other side at the start and end of a song.
+        // The sidebar fills unused space near the ends of a song. Under
+        // the cover the first and last lines stay in the middle slot.
         auto& rows=page.rows;
         rows.clear();
         auto add=[&](int i,const std::vector<UINT>& breaks,int j) {
             rows.push_back({i,j,j?breaks[j-1]:0,breaks[j]});
         };
-        for (int j=part-1;j>=0 && int(rows.size())<capacity-1;--j) add(center,ends,j);
-        for (int i=center-1;i>=0 && int(rows.size())<capacity-1;--i) {
+        const int prior=side?capacity-1:capacity/2;
+        for (int j=part-1;j>=0 && int(rows.size())<prior;--j) add(center,ends,j);
+        for (int i=center-1;i>=0 && int(rows.size())<prior;--i) {
             const auto breaks=wrap(i);
-            for (int j=int(breaks.size())-1;j>=0 && int(rows.size())<capacity-1;--j) add(i,breaks,j);
+            for (int j=int(breaks.size())-1;j>=0 && int(rows.size())<prior;--j) add(i,breaks,j);
         }
         std::reverse(rows.begin(),rows.end());
         const int start=std::max(0,int(rows.size())-(capacity-1)/2);
-        const int limit=start+capacity;
+        const int limit=side?start+capacity:int(rows.size())+1+capacity/2;
         for (int j=part;j<int(ends.size()) && int(rows.size())<limit;++j) add(center,ends,j);
         for (int i=center+1;i<int(lyrics_.lines.size()) && int(rows.size())<limit;++i) {
             const auto breaks=wrap(i);
             for (int j=0;j<int(breaks.size()) && int(rows.size())<limit;++j) add(i,breaks,j);
         }
         if (int(rows.size())>capacity) rows.erase(rows.begin(),rows.end()-capacity);
-        page.top=area.cy()-step*static_cast<float>(rows.size())/2;
         const auto focus=std::find_if(rows.begin(),rows.end(),[&](const LyricRow& row) {
             return row.line==center && row.part==part;
         });
-        page.focusY=page.top+(float(focus-rows.begin())+.5f)*step;
+        const float offsetY=(float(focus-rows.begin())+.5f)*step;
+        page.top=area.cy()-(side?step*static_cast<float>(rows.size())/2:offsetY);
+        page.focusY=side?page.top+offsetY:area.cy();
         if (!old.empty()) {
             // Keep outgoing fragments until they are off screen. A second
             // scroll starts at the last painted positions, even mid-slide.
@@ -383,7 +421,7 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
             slide.start=std::chrono::steady_clock::now();
             slide.nextFrame=slide.start+slide.frame;
             if (std::abs(slide.toTop-slide.fromTop)>3*step || std::abs(page.focusY-oldFocus)>3*step) slide={};
-            else if (mist_.period && std::abs(slide.fromTop-slide.toTop)>.01f) {
+            else if (side && mist_.period && std::abs(slide.fromTop-slide.toTop)>.01f) {
                 // Measure the highlighted visual row once, including wrapped lyrics.
                 const auto text=std::wstring_view(lyrics_.lines[center].text).substr(focus->begin,focus->end-focus->begin);
                 const auto style=lyrics_.lines[center].format(focus->begin,focus->end);
@@ -470,11 +508,7 @@ void App::drawSideLyrics(LyricPaint paint) {
     const bool timed=lyrics_.timed && time>=active.ms && time<active.until && lyrics_.current(time)==center;
     const auto highlight=timed?lyricHighlight(center,time):lyrics::Highlight{};
     const float position=std::lerp(float(highlight.begin),float(highlight.end),highlight.fraction);
-    // Explicit seeks reset the page. A quiet gap can leave the last painted
-    // timestamp several seconds behind even during continuous playback.
-    const bool animate=!opening_ && pressed_.control!=Control::seek &&
-                       (lyricBrowse_>=0 || time>=lyricPaintTime_);
-    const bool rebuild=!mist && arrangeLyricPage(center,position,animate);
+    const bool rebuild=!mist && arrangeLyricPage(center,position,time);
     lyricPaintTime_=time;
     const auto& page=lyricPage_;
     const auto& slide=page.slide;
@@ -568,19 +602,11 @@ void App::clickLyrics() {
         else if (ui_.sideLyrics) showLyricsPane(false);
         return;
     }
-    if (ui_.sideLyrics) {
-        const int index=lyricRowAt(cursor_);
-        if (index<0) return;
-        const auto row=lyricPage_.visibleRows()[index];
-        if (lyrics_.timed) seek((lyrics_.lines[row.line].ms+lyricDelay_)/1000.);
-        else {lyricBrowse_=row.line;lyricBrowsePart_=row.part;refresh();}
-        return;
-    }
-    const auto row=ui_.singleLyric?0:lyricRowAt(cursor_)-1;
-    int index=lyricCenter(lyricTime())+row;
-    if (index<0 || index>=int(lyrics_.lines.size())) return;
-    if (lyrics_.timed) seek((lyrics_.lines[index].ms+lyricDelay_)/1000.);
-    else if (row) scrollLyrics(row);
+    const int index=lyricRowAt(cursor_);
+    if (index<0) return;
+    const auto row=lyricPage_.visibleRows()[index];
+    if (lyrics_.timed) seek((lyrics_.lines[row.line].ms+lyricDelay_)/1000.);
+    else {lyricBrowse_=row.line;lyricBrowsePart_=row.part;refresh();}
 }
 
 void App::lyricOptions() {

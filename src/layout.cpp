@@ -572,8 +572,9 @@ void App::layout() {
                 lib_.gains.size(),static_cast<int>(lib_.userPresets.size()),lyricRows(),searchEdit_!=nullptr,
                 currentAlbumRow(),eqCurveMode_,floating_.window!=nullptr);
     if (wasSideLyrics!=ui_.sideLyrics) {
+        resetLyricPage();
         if (ui_.sideLyrics) revealLyricHeader();
-        else {stopLyricHeader();resetLyricPage();}
+        else stopLyricHeader();
     }
     syncMist(IsWindowVisible(window_)!=FALSE);
     if (ui_.hasList()) scroll_=std::clamp(scroll_,0.f,maxScroll());

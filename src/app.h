@@ -338,7 +338,7 @@ private:
     double progressPosition_=-1;
     Rect playingMarkBounds();
     void drawPlayingMark(Rect r);
-    void drawTick(bool progress,bool visualizer);
+    void drawTick(bool progress,bool visualizer,bool lyricFrame=false);
     void drawSpectrum();
     void drawSpectrumPanel();
     bool opening_{}, playOnOpen_{}, error_{};
@@ -548,7 +548,7 @@ private:
     void syncLyricPane(bool wasVisible);
     enum class LyricPaint { rows,word,mist };
     void drawSideLyrics(LyricPaint paint=LyricPaint::rows);
-    bool arrangeLyricPage(int center,float position,bool animate);
+    bool arrangeLyricPage(int center,float position,int64_t time);
     void resetLyricPage();
     void advanceLyricSlide(std::chrono::steady_clock::time_point now);
     int lyricRowAt(Point point) const;

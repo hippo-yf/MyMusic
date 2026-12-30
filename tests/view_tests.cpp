@@ -157,6 +157,8 @@ class ViewTest {
         const auto accent=app.palette().accent;
         const auto before=app.playback_;
         auto count=[&](int ms) {
+            // These samples are independent seeks, not consecutive animation frames.
+            app.resetLyricPage();
             app.playback_.seconds=(ms+app.lyricDelay_)/1000.;
             auto& g=app.g_;
             g.target_->BeginDraw();
@@ -201,7 +203,115 @@ class ViewTest {
         app.hover_=oldHover;
         app.cursor_=oldCursor;
         app.lyrics_=std::move(sample);
+        app.resetLyricPage();
         app.playback_=before;
+    }
+
+    void coverLyricSlide() {
+        using namespace std::chrono_literals;
+        using enum Control;
+        auto& page=app.lyricPage_;
+        const auto before=app.playback_;
+        app.playback_.playing=false;
+        app.playback_.seconds=50.94;
+        app.resetLyricPage();
+        auto frame=render(L"cover-lyrics-before.png",856,640,Panel::none,Session::defaultTheme);
+        const auto area=app.ui_[lyric];
+        const float step=area.height()/3;
+        auto visible=[&](float y) {
+            int index=app.lyricRowAt({area.cx(),y});
+            return index<0?-1:page.visibleRows()[index].line;
+        };
+        require(page.center==0 && !page.slide.active() && visible(area.cy())==0 &&
+                visible(area.cy()-step)==-1,"first lyric starts under the cover in the center slot");
+        auto paint=[&](bool full=false) {
+            auto& g=app.g_;
+            g.target_->BeginDraw();
+            if (full) app.compose();
+            else app.drawTick(false,false,true);
+            check_hresult(g.target_->EndDraw());
+            WICRect crop{int(area.left),int(area.top)-5,int(area.width()),int(area.height())+10};
+            std::vector<DWORD> pixels(crop.Width*crop.Height);
+            check_hresult(frame->CopyPixels(&crop,4*crop.Width,UINT(4*pixels.size()),reinterpret_cast<BYTE*>(pixels.data())));
+            return pixels;
+        };
+        app.playback_.seconds=51.04;
+        app.g_.target_->BeginDraw();
+        app.drawTick(true,false);
+        check_hresult(app.g_.target_->EndDraw());
+        const auto start=page.slide.start;
+        require(page.slide.active() && page.center==1 && visible(area.cy())==0 &&
+                !page.slide.windSpan && !app.mist_.period,"playback starts the left slide without clouds");
+        const auto first=paint();
+        for (int i=1;i<=16;++i) {
+            require(page.slide.nextFrame==start+i*10ms,"cover lyrics share the sidebar frame cadence");
+            app.advanceLyricSlide(page.slide.nextFrame);
+        }
+        const auto middle=paint();
+        const auto outgoing=app.g_.lyricRuns_[0].layout;
+        const auto incoming=app.g_.lyricRuns_[1].layout;
+        require(page.slide.progress==.5f && visible(area.cy()-.25f*step)==0 && visible(area.cy()+.25f*step)==1 &&
+                first!=middle && middle==paint(true),"moving lyrics match the full repaint and hit targets at 160 ms");
+        require(outgoing && incoming && app.g_.lyricRuns_[0].layout==outgoing && app.g_.lyricRuns_[1].layout==incoming,
+                "a slide reuses both karaoke layouts");
+        frame=render(L"cover-lyrics-mid.png",856,640,Panel::none,Session::defaultTheme);
+        for (int i=17;i<=32;++i) {
+            require(page.slide.nextFrame==start+i*10ms,"left slide keeps its frame schedule through completion");
+            app.advanceLyricSlide(page.slide.nextFrame);
+        }
+        require(!page.slide.active() && visible(area.cy())==1 && paint()!=middle,
+                "the cover lyric settles in the center after 320 ms");
+        app.scrollLyrics(1);
+        paint(true);
+        require(page.slide.active() && page.slide.toTop<page.slide.fromTop,"browse forward to the final line");
+        app.advanceLyricSlide(page.slide.start+90ms);
+        const auto top=page.displayedTop();
+        app.scrollLyrics(-1);
+        paint(true);
+        require(page.slide.active() && page.slide.toTop>page.slide.fromTop && std::abs(page.displayedTop()-top)<.01f,
+                "reversing a cover slide preserves the displayed position");
+        app.advanceLyricSlide(page.slide.start+320ms);
+        app.scrollLyrics(1);
+        paint(true);
+        app.advanceLyricSlide(page.slide.start+80ms);
+        app.cursor_={area.cx(),area.cy()};
+        app.opening_=true;
+        app.click({lyric});
+        require(!page.slide.active() && app.pendingSeek_==51 && app.lyricBrowse_<0,
+                "clicking a moving cover lyric seeks to the visible line immediately");
+        app.opening_=false;
+        app.pendingSeek_=0;
+        app.cursor_={-1,-1};
+        app.handle(WM_TIMER,App::lyricTimer,0);
+        const auto settings=app.lib_.session;
+        for (bool compact:{false,true}) {
+            auto& s=app.lib_.session;
+            const int w=compact?Layout::minPlayerWidth:1600,h=compact?Layout::minHeight:960;
+            if (compact) {
+                s.expanded.width=856;
+                s.lyricSize=Session::maxLyricSize;
+                s.spectrumHeight=spectrum::mainHeight.high;
+            }
+            app.playback_.seconds=54.94;
+            render(compact?L"cover-single.png":L"cover-scaled.png",w,h);
+            app.playback_.seconds=55.04;
+            render(compact?L"cover-single-start.png":L"cover-scaled-start.png",w,h);
+            const auto r=app.ui_[lyric];
+            require(page.slide.active() && app.ui_.singleLyric==compact &&
+                    (compact || app.ui_.playerScale>1),"the scaled and single-line players both animate");
+            app.advanceLyricSlide(page.slide.start+160ms);
+            render(compact?L"cover-single-mid.png":L"cover-scaled-mid.png",w,h);
+            for (int direction:{-1,1}) {
+                int index=app.lyricRowAt({r.cx(),r.cy()+direction*page.step*.25f});
+                require(index>=0 && page.visibleRows()[index].line==(direction<0?1:2),
+                        "zoomed and single-line lyrics keep the visible hit targets");
+            }
+            app.handle(WM_SIZE,SIZE_MINIMIZED,0);
+            require(!page.slide.active() && page.rows.empty(),"minimize cancels cover motion");
+        }
+        app.lib_.session=settings;
+        app.playback_=before;
+        app.resetLyricPage();
     }
 
     void checkFilenameFont(const ComPtr<IWICBitmap>& bitmap) {
@@ -2357,9 +2467,9 @@ Dialogue: 0,0:00:54.00,0:00:56.00,Default,,0,0,0,,下一行)";
                 return std::any_of(pixels.begin(),pixels.end(),[&](DWORD p){return (p&0xffffff)==color;});
             };
             require(has(0xffbb55) && has(0x44ddff),"ASS primary and secondary ink in the actual lyric area");
-            auto& layout=app.g_.lyricLayout_;
+            auto& layout=app.g_.currentLyric().layout;
             DWRITE_FONT_WEIGHT weight{};
-            const auto& marks=app.g_.lyricStyle_.underlines;
+            const auto& marks=app.g_.currentLyric().style.underlines;
             require(layout && SUCCEEDED(layout->GetFontWeight(0,&weight)) && weight==DWRITE_FONT_WEIGHT_BOLD &&
                     marks.size()==1 && marks.front().right-marks.front().left>3*ui.lyricFont,
                     "ASS font weight and one underline across all four glyphs");
@@ -2418,6 +2528,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         coverResize();
         responsivePlayer();
         lyricSidebar();
+        coverLyricSlide();
         auto frame=render(L"lyrics.png",856,640);
         auto hit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         require(app.g_.fallback_ && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
@@ -2580,13 +2691,13 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         app.notice_.clear();
         app.adjustLyricSetting(lyricSize,-80);
         auto smallFrame=render(L"lyrics-small.png",856,640);
-        require(app.g_.lyricSize_==Session::minLyricSize,"minimum lyric size");
+        require(app.g_.currentLyric().size==Session::minLyricSize,"minimum lyric size");
         checkClockRepaint(smallFrame);
         checkClockRepaint(render(L"lyrics-tall-small.png",856,820,Panel::none,Session::defaultTheme));
         app.adjustLyricSetting(lyricSize,80);
         checkClockRepaint(render(L"lyrics-tall-large.png",856,820,Panel::none,Session::defaultTheme));
         auto large=render(L"lyrics-large.png",856,640);
-        require(app.g_.lyricSize_==Session::maxLyricSize && ui.lyricContextFont>13,"maximum and context lyric size");
+        require(app.g_.currentLyric().size==Session::maxLyricSize && ui.lyricContextFont>13,"maximum and context lyric size");
         checkLyricFill(large);
         checkClockRepaint(large);
         settings.expanded.width=856;
@@ -2617,7 +2728,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         settings.lyricSize=Session::maxLyricSize;
         auto largeMini=render(L"lyrics-mini-large.png",Layout::miniWidth,Layout::miniHeight,Panel::none,3);
         const auto enlarged=ui;
-        require(app.g_.lyricSize_>13 && ui[visualizer].bottom<ui[lyric].top &&
+        require(app.g_.currentLyric().size>13 && ui[visualizer].bottom<ui[lyric].top &&
                 ui[lyric].bottom<ui[seek].top && ui[play].bottom<ui[lyric].top &&
                 ui.spectrumPlot(settings.spectrumBands,true).height()==settings.miniSpectrumHeight,
                 "larger lyrics fit between mini controls");
@@ -3687,9 +3798,9 @@ public:
         };
         checkFace(g.artistLabel_.layout.Get(),0,3);
         checkFace(g.albumLabel_.layout.Get(),6,0);
-        checkFace(g.lyricLayout_.Get(),0,4);
+        checkFace(g.currentLyric().layout.Get(),0,4);
         app.applyFonts({});
-        require(!g.lyricLayout_ && !g.artistLabel_.layout && !g.albumLabel_.layout,
+        require(!g.lyricRuns_[0].layout && !g.lyricRuns_[1].layout && !g.artistLabel_.layout && !g.albumLabel_.layout,
                 "a font change discards cached lyric and tag widths");
         render(L"volume.png",856,584,Panel::volume,0);
         auto toggle=app.ui_[Control::matchVolume];

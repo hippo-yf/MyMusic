@@ -436,7 +436,7 @@ void App::toggle(bool allowPicker) {
 
 void App::seek(double seconds) {
     if (duration() <= 0) return;
-    if (ui_.sideLyrics) resetLyricPage();
+    resetLyricPage();
     if (lyrics_.timed) lyricBrowse_=-1;
     seconds = std::clamp(seconds, 0., duration());
     if (opening_) pendingSeek_ = seconds;
