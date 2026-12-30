@@ -1,4 +1,4 @@
-# From the source root, after a Release x64 build:
+﻿# From the source root, after a Release x64 build:
 # powershell -NoProfile -File .\tools\package_portable.ps1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
@@ -22,7 +22,8 @@ if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $releas
 # Never zip the working bin directory. The user's playlist, caches and backups
 # stay local. An empty marker opts into portable storage on first launch.
 $files = @('MyMusic.exe','LICENSE','README.md','docs/guide.md','docs/performance.md',
-           'artwork/mymusic.png','artwork/screenshot.png','artwork/mini.png','artwork/equalizer.png','artwork/themes.png')
+           'artwork/mymusic.png','artwork/封面2.png','artwork/screenshot.png',
+           'artwork/mini.png','artwork/equalizer.png','artwork/themes.png')
 foreach ($file in $files) {
     if ($file -ne 'MyMusic.exe' -and (Get-FileHash -LiteralPath (Join-Path $root $file)).Hash -ne
         (Get-FileHash -LiteralPath (Join-Path $bin $file)).Hash) { throw "Outdated file in bin: $file" }
