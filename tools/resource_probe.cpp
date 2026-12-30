@@ -1,5 +1,5 @@
 // Optional Windows probe. Each run uses an isolated playlist and muted output.
-// Arguments: "play <audio file> [hidden]", "library", "paint", "dsp", "catalog", or "folders <parent>".
+// Arguments: "play <audio file> [hidden]", "library", "paint", "scroll", "dsp", "catalog", or "folders <parent>".
 #include "app.h"
 #include "fir.h"
 #include <cmath>
@@ -160,6 +160,53 @@ public:
             start.end("folders");
         }
     }
+    void scroll() {
+        // Count distinct positions actually drawn, excluding background-only
+        // repaints. The off-screen window cannot measure monitor scanout.
+        a.lib_.session.lyricsPane=true;
+        for (int i=0;i<32;++i)
+            a.lyrics_.lines.emplace_back().text=L"滚动测试　"+std::to_wstring(i+1)+L"　山间小路";
+        a.lyricBrowse_=16;
+        a.layout();
+        a.stopLyricHeader();
+        a.refresh();
+        a.handle(WM_PAINT,0,0);
+        winrt::handle timer{CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                  TIMER_MODIFY_STATE|SYNCHRONIZE)};
+        constexpr UINT_PTR legacy=101;
+        constexpr int slides=6;
+        for (bool paced:{false,true}) {
+            int frames=0;
+            Sample start;
+            for (int i=0;i<slides;++i) {
+                a.scrollLyrics(i%2?-1:1);
+                a.handle(WM_PAINT,0,0);
+                const auto& slide=a.lyricPage_.slide;
+                if (!slide.active()) throw std::runtime_error("no lyric slide");
+                if (!paced && !SetTimer(w,legacy,16,nullptr)) throw std::runtime_error("legacy timer");
+                float last=0;
+                while (last<1) {
+                    MSG m{};
+                    if (!(paced?a.nextMessage(m,timer.get()):GetMessageW(&m,nullptr,0,0)>0))
+                        throw std::runtime_error("scroll interrupted");
+                    if (Clock::now()-start.wall>std::chrono::seconds(5)) throw std::runtime_error("scroll timeout");
+                    if (m.hwnd!=w) {DispatchMessageW(&m);continue;}
+                    if (m.message==WM_TIMER && m.wParam==legacy) a.advanceLyricSlide(Clock::now());
+                    else if (!paced && m.message==WM_TIMER && m.wParam==a.mistTimer) a.updateMist();
+                    else {
+                        a.handle(m.message,m.wParam,m.lParam);
+                        if (m.message==WM_PAINT) {
+                            const float progress=slide.active()?slide.progress:1.f;
+                            if (progress>last) ++frames;
+                            last=progress;
+                        }
+                    }
+                }
+                if (!paced) KillTimer(w,legacy);
+            }
+            start.end(!paced?"scroll_16ms":timer?"scroll_paced":"scroll_fallback",0,0,frames);
+        }
+    }
     void paint() {
         // Compare the two paths on the same off-screen software target.
         // No desktop compositor, GPU, audio device or user data is involved.
@@ -299,11 +346,12 @@ int wmain(int argc,wchar_t** argv) {
     // a paintable tool window outside the virtual screen with zero opacity.
     // Do not steal focus or expose a taskbar button during measurement.
     const bool playback=argc>=3 && std::wstring_view(argv[1])==L"play";
+    const bool scroll=std::wstring_view(argv[1])==L"scroll";
     const DWORD style=WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT;
-    HWND w=CreateWindowExW(playback?style:0,L"STATIC",L"",WS_POPUP,
+    HWND w=CreateWindowExW(playback||scroll?style:0,L"STATIC",L"",WS_POPUP,
                             GetSystemMetrics(SM_XVIRTUALSCREEN)-1000,0,856,584,nullptr,nullptr,nullptr,nullptr);
     if (!w) return 2;
-    if (playback && (!SetLayeredWindowAttributes(w,0,0,LWA_ALPHA) ||
+    if ((playback || scroll) && (!SetLayeredWindowAttributes(w,0,0,LWA_ALPHA) ||
                      !SetWindowPos(w,HWND_BOTTOM,0,0,0,0,SWP_SHOWWINDOW|SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE))) {
         DestroyWindow(w);
         return 2;
@@ -312,6 +360,7 @@ int wmain(int argc,wchar_t** argv) {
     try{
         ViewTest probe(w);
         if(std::wstring_view(argv[1])==L"library")probe.library();
+        else if(scroll)probe.scroll();
         else if(std::wstring_view(argv[1])==L"paint")probe.paint();
         else if(std::wstring_view(argv[1])==L"dsp")dsp();
         else if(std::wstring_view(argv[1])==L"catalog")probe.catalog();

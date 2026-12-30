@@ -266,7 +266,6 @@ int App::LyricPage::rowAt(float y) const {
 }
 
 void App::resetLyricPage() {
-    if (lyricPage_.slide.active()) KillTimer(window_,lyricSlideTimer);
     lyricPage_={};
 }
 
@@ -275,7 +274,7 @@ void App::advanceLyricSlide(std::chrono::steady_clock::time_point now) {
     if (!slide.active()) return;
     if (!ui_.sideLyrics || IsIconic(window_) || closing_) {resetLyricPage();return;}
     const auto elapsed=std::chrono::duration<float,std::milli>(now-slide.start).count();
-    const float u=std::clamp(elapsed/260.f,0.f,1.f);
+    const float u=std::clamp(elapsed/slide.duration.count(),0.f,1.f);
     const float previous=slide.progress;
     slide.progress=u*u*(3-2*u);
     if (slide.windSpan>0 && mist_.period && slide.progress>previous) {
@@ -285,9 +284,11 @@ void App::advanceLyricSlide(std::chrono::steady_clock::time_point now) {
         mist_.field.lyricWind.push(y/ui_.height,slide.windSpan,lyricPage_.font/ui_.height,
                                    distance*(slide.progress-previous)/ui_.height);
     }
-    if (u>=1) {
-        KillTimer(window_,lyricSlideTimer);
-        slide={};
+    if (u>=1) slide={};
+    else {
+        // Anchor deadlines to the start so a late frame never delays the rest.
+        const auto frames=(now-slide.start)/slide.frame;
+        slide.nextFrame=std::min(slide.start+(frames+1)*slide.frame,slide.start+slide.duration);
     }
     const auto dirty=pixelBounds(ui_[Control::lyric]);
     InvalidateRect(window_,&dirty,FALSE);
@@ -325,7 +326,6 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
         const float oldTop=page.displayedTop(),oldFocus=page.displayedFocus();
         const int oldCenter=page.center;
         std::vector<LyricRow> old;
-        if (slide.active()) KillTimer(window_,lyricSlideTimer);
         if (animate && sameLayout && std::abs(center-oldCenter)<=3)
             old=std::move(slide.active()?slide.rows:page.rows);
         slide={};
@@ -381,8 +381,8 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
             slide.toTop=page.top-offset(rows.front());
             slide.fromFocus=oldFocus;
             slide.start=std::chrono::steady_clock::now();
-            if (std::abs(slide.toTop-slide.fromTop)>3*step || std::abs(page.focusY-oldFocus)>3*step ||
-                !SetTimer(window_,lyricSlideTimer,16,nullptr)) slide={};
+            slide.nextFrame=slide.start+slide.frame;
+            if (std::abs(slide.toTop-slide.fromTop)>3*step || std::abs(page.focusY-oldFocus)>3*step) slide={};
             else if (mist_.period && std::abs(slide.fromTop-slide.toTop)>.01f) {
                 // Measure the highlighted visual row once, including wrapped lyrics.
                 const auto text=std::wstring_view(lyrics_.lines[center].text).substr(focus->begin,focus->end-focus->begin);

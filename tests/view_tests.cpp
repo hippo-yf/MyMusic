@@ -1794,9 +1794,10 @@ class ViewTest {
             auto bank=still;
             for (int y=-4;y<=4;++y) std::fill_n(bank.current.begin()+k+y*w-8,17,1.f);
             bank.next=bank.current;
+            constexpr auto seconds=std::chrono::duration<float>(App::LyricPage::Slide::duration).count();
             float previous=0;
             for (int n=1;n<=fps;++n) {
-                const float u=std::min(1.f,n/(.26f*fps));
+                const float u=std::min(1.f,n/(seconds*fps));
                 const float progress=u*u*(3-2*u);
                 bank.lyricWind.push(.5f,.33f,.035f,direction*.067f*(progress-previous));
                 bank.advance(1.f/fps);
@@ -2043,11 +2044,19 @@ class ViewTest {
         const auto started=page.slide.start;
         require(page.slide.active() && page.slide.fromTop>page.slide.toTop && page.center==10,
                 "normal line change keeps outgoing rows");
-        app.advanceLyricSlide(started+std::chrono::milliseconds(130));
+        using namespace std::chrono_literals;
+        auto advanceFrame=[&](int index) {
+            const auto deadline=started+index*10ms;
+            require(page.slide.active() && page.slide.nextFrame==deadline,
+                    "32 lyric frames are spaced evenly across 320 ms");
+            app.advanceLyricSlide(deadline);
+        };
+        for (int i=1;i<=16;++i) advanceFrame(i);
+        require(page.slide.progress==.5f,"the sixteenth frame reaches the midpoint at 160 ms");
         require(page.slide.windSpan>.1f && page.slide.windSpan<.7f && !wind.empty(),
                 "an upward lyric transition pushes air across the visible phrase");
         const auto pulse=wind;
-        app.advanceLyricSlide(started+std::chrono::milliseconds(130));
+        app.advanceLyricSlide(started+160ms);
         require(wind==pulse,"repainting the same position does not add wind");
         render(L"sidebar-lyrics-transition.png",856,640,Panel::none,Session::defaultTheme);
         const int visible=app.lyricRowAt({ui[lyric].cx(),page.focusY+.45f*page.step});
@@ -2058,13 +2067,13 @@ class ViewTest {
         s.mistSpeed=0;
         app.syncMist(true);
         app.handle(WM_TIMER,App::mistTimer,0);
-        app.advanceLyricSlide(started+std::chrono::milliseconds(200));
+        for (int i=17;i<=21;++i) advanceFrame(i);
         require(!app.mist_.period && wind.empty() && !page.slide.windSpan && page.slide.progress>.5f &&
                 app.mist_.field.revision==revision && app.g_.mist_.Get()==frozen.Get(),
                 "zero speed stops an active gust and ignores late ticks while lyrics keep scrolling");
         s.mistSpeed=Session::defaultMistSpeed;
         app.syncMist(true);
-        app.advanceLyricSlide(started+std::chrono::milliseconds(300));
+        for (int i=22;i<=32;++i) advanceFrame(i);
         require(!page.slide.active() && page.displayedTop()==page.top && wind.empty(),
                 "transition settles without replaying the interrupted gust");
         auto repaint=[&] {
@@ -2098,7 +2107,7 @@ class ViewTest {
         app.handle(WM_TIMER,App::mistTimer,0);
         require(!app.mist_.period && wind.empty(),
                 "minimize stops the mist timer and releases the active gust");
-        app.handle(WM_TIMER,App::lyricSlideTimer,0);
+        app.advanceLyricSlide(std::chrono::steady_clock::now());
         require(!page.slide.active() && page.rows.empty(),"minimize stops motion including queued frames");
         app.syncPlaybackTimers(false);
         app.playback_.seconds=position;
@@ -2221,7 +2230,17 @@ class ViewTest {
         app.playback_.seconds=boundary+.02;
         repaint();
         require(page.center==phrase && page.part==1 && page.slide.active(),"wrapped phrase scrolls at its word boundary");
-        app.advanceLyricSlide(page.slide.start+std::chrono::milliseconds(130));
+        const auto wrapStart=page.slide.start;
+        for (int index=1;index<=15;++index) {
+            const auto next=page.slide.nextFrame;
+            const auto top=page.displayedTop();
+            app.advanceLyricSlide(next);
+            require(page.displayedTop()<top && page.slide.nextFrame>next,
+                    "wrapped lyrics advance smoothly on each frame deadline");
+        }
+        app.advanceLyricSlide(wrapStart+159ms);
+        require(page.slide.nextFrame==wrapStart+160ms,"a late frame leaves the original cadence intact");
+        app.advanceLyricSlide(wrapStart+160ms);
         app.cursor_={ui[lyric].cx(),page.focusY+.4f*page.step};
         app.opening_=true;
         app.click({lyric});

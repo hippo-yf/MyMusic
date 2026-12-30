@@ -55,8 +55,10 @@ static int run(HINSTANCE instance, int show, Paths files) {
     app.enablePlaybackHotkeys();
     ShowWindow(window, app.initialShow(show));
     UpdateWindow(window);
+    winrt::handle frameTimer{CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                  TIMER_MODIFY_STATE|SYNCHRONIZE)};
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (app.nextMessage(msg,frameTimer.get())) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

@@ -251,6 +251,7 @@ public:
     int initialShow(int show) const;
     void start(Paths files);
     void enablePlaybackHotkeys();
+    bool nextMessage(MSG& msg,HANDLE frameTimer);
     static constexpr ULONG_PTR launchTag=0x4D4D4F50; // MMOP
     bool isMini() const { return mini_; }
     bool playlistHidden() const { return lib_.session.playlistHidden(); }
@@ -392,7 +393,7 @@ private:
     void closeFloating();
     void positionEditor(bool moveOnly=false);
     static constexpr UINT_PTR clockTimer = 1, tipTimer = 2, noticeTimer = 3, cacheTimer=4, dragTimer=5, spectrumTimer=6,
-                              lyricTimer=7,sortTimer=8,volumeTimer=9,lyricSlideTimer=10,lyricHeaderTimer=11,mistTimer=12;
+                              lyricTimer=7,sortTimer=8,volumeTimer=9,lyricHeaderTimer=11,mistTimer=12;
 
     void refresh() {
         InvalidateRect(window_,nullptr,FALSE);
@@ -506,8 +507,11 @@ private:
     };
     struct LyricPage {
         struct Slide {
+            static constexpr std::chrono::milliseconds duration{320};
+            static constexpr int frameCount=32;
+            static constexpr auto frame=std::chrono::microseconds{duration}/frameCount;
             std::vector<LyricRow> rows;
-            std::chrono::steady_clock::time_point start;
+            std::chrono::steady_clock::time_point start,nextFrame;
             float fromTop{},toTop{},fromFocus{},progress{},windSpan{};
             bool active() const {return !rows.empty();}
         } slide;

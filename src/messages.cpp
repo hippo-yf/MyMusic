@@ -5,6 +5,35 @@
 #include <cmath>
 #include <winrt/base.h>
 
+bool App::nextMessage(MSG& msg,HANDLE frameTimer) {
+    using namespace std::chrono;
+    using TimerTick=std::chrono::duration<LONGLONG,std::ratio<1,10'000'000>>;
+    const auto& slide=lyricPage_.slide;
+    while (slide.active()) {
+        const auto now=steady_clock::now();
+        if (now>=slide.nextFrame) {
+            // Share a paint with the clouds while keeping their slower cadence.
+            if (mist_.period && now-mist_.last>=milliseconds(mist_.period)) updateMist();
+            advanceLyricSlide(now);
+        }
+        // Deliver input and coalesce paints even when a frame ran long.
+        if (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) return msg.message!=WM_QUIT;
+        if (!slide.active()) break;
+
+        // Wait for either input or the next frame without changing the
+        // system timer resolution. Older systems can use a timed wait.
+        const auto left=slide.nextFrame-steady_clock::now();
+        if (left<=0ns) continue;
+        LARGE_INTEGER due{};
+        due.QuadPart=-std::chrono::ceil<TimerTick>(left).count();
+        const bool armed=frameTimer && SetWaitableTimer(frameTimer,&due,0,nullptr,nullptr,FALSE);
+        const auto result=MsgWaitForMultipleObjectsEx(armed?1:0,armed?&frameTimer:nullptr,
+            armed?INFINITE:DWORD(std::chrono::ceil<milliseconds>(left).count()),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if (result==WAIT_FAILED) advanceLyricSlide(slide.start+slide.duration);
+    }
+    return GetMessageW(&msg,nullptr,0,0)>0;
+}
+
 LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     if (!source) source=window_;
     const bool onFloating=source!=window_;
@@ -84,7 +113,10 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (mini_ && (wParam & 0xfff0) == SC_MAXIMIZE) { toggleMini(); return 0; }
         break;
     case WM_SHOWWINDOW:
-        if (!onFloating) syncMist(wParam && !IsIconic(window_));
+        if (!onFloating) {
+            syncMist(wParam && !IsIconic(window_));
+            if (!wParam) resetLyricPage();
+        }
         break;
     case WM_SIZE:
         syncPlaybackTimers(wParam==SIZE_MINIMIZED);
@@ -614,13 +646,12 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (player_.accepts(wParam)) failure(static_cast<HRESULT>(lParam));
         return 0;
     case WM_TIMER:
-        if (wParam==mistTimer) {updateMist();return 0;}
-        if (wParam==lyricHeaderTimer) {
-            fadeLyricHeader(GetTickCount64());
+        if (wParam==mistTimer) {
+            if (!lyricPage_.slide.active()) updateMist();
             return 0;
         }
-        if (wParam==lyricSlideTimer) {
-            advanceLyricSlide(std::chrono::steady_clock::now());
+        if (wParam==lyricHeaderTimer) {
+            fadeLyricHeader(GetTickCount64());
             return 0;
         }
         if (wParam==volumeTimer) {
