@@ -721,15 +721,15 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
 }
 
 LRESULT CALLBACK playerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_NCCALCSIZE) {
-        if (wParam && IsZoomed(hwnd)) {
-            auto& r = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0];
-            MONITORINFO info{sizeof(info)};
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info);
-            r = info.rcWork;
-        }
+    if (message==WM_CREATE) {
+        // Windows adds WS_CAPTION to overlapped windows at creation. Remove
+        // it before the initial SWP_FRAMECHANGED so a taskbar restore cannot
+        // expose a second set of caption buttons above the player controls.
+        const auto style=GetWindowLongPtrW(hwnd,GWL_STYLE);
+        if (style&WS_CAPTION) SetWindowLongPtrW(hwnd,GWL_STYLE,style&~LONG_PTR(WS_CAPTION));
         return 0;
     }
+    if (message==WM_NCCALCSIZE) return 0;
     auto app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (message == WM_GETMINMAXINFO) {
         auto& sizing = *reinterpret_cast<MINMAXINFO*>(lParam);
@@ -738,6 +738,14 @@ LRESULT CALLBACK playerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
             sizing.ptMinTrackSize = {MulDiv(Layout::miniWidth,dpi,96),MulDiv(Layout::miniHeight,dpi,96)};
             sizing.ptMaxTrackSize = sizing.ptMinTrackSize;
         } else {
+            // A captionless frame can maximize across the taskbar. Constrain
+            // the outer window itself so client and window origins stay equal.
+            MONITORINFO monitor{sizeof(monitor)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor)) {
+                const auto& work=monitor.rcWork;
+                sizing.ptMaxPosition={work.left-monitor.rcMonitor.left,work.top-monitor.rcMonitor.top};
+                sizing.ptMaxSize={work.right-work.left,work.bottom-work.top};
+            }
             int width=app && app->playlistHidden()?Layout::minPlayerWidth:Layout::minWidth;
             sizing.ptMinTrackSize = {MulDiv(width,dpi,96), MulDiv(Layout::minHeight,dpi,96)};
         }

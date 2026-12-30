@@ -240,8 +240,10 @@ struct Session {
     static constexpr float defaultSplit=.45f;
     float split{defaultSplit},scroll{};
     std::filesystem::path directory;
-    static constexpr int defaultTheme=11; // 石墨黑, using the saved palette index
-    int lightTheme{}, darkTheme{defaultTheme};
+    static constexpr int defaultLightTheme=1; // 湖水蓝
+    static constexpr int defaultDarkTheme=11; // 石墨黑
+    static constexpr int defaultTheme=defaultLightTheme;
+    int lightTheme{defaultLightTheme}, darkTheme{defaultDarkTheme};
     UiFonts uiFonts;
     int spectrumBands{spectrum::initial};
     spectrum::Style spectrumStyle{spectrum::Style::mirror};

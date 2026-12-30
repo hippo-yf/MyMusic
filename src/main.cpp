@@ -3,6 +3,7 @@
 #include "app.h"
 #include <algorithm>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <dwmapi.h>
 #include <winrt/base.h>
 
@@ -95,6 +96,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                 return 0;
         }
         winrt::init_apartment(winrt::apartment_type::single_threaded);
+        // Avoid Explorer matching a portable copy to a shortcut's static icon.
+        // Keep the same taskbar identity across upgrades and theme changes.
+        SetCurrentProcessExplicitAppUserModelID(L"HippoYf.MyMusic");
         int result = run(instance,show,std::move(files));
         winrt::uninit_apartment();
         ReleaseMutex(lock.get());

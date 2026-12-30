@@ -91,8 +91,8 @@ void App::start(Paths files) {
     if (lib_.hasInlineCovers()) SetTimer(window_,cacheTimer,1800,nullptr);
     auto& s=lib_.session;
     auto valid=[](int i){ return i>=0 && i<static_cast<int>(std::size(themes)); };
-    if (!valid(s.lightTheme) || themes[s.lightTheme].dark()) s.lightTheme=0;
-    if (!valid(s.darkTheme) || !themes[s.darkTheme].dark()) s.darkTheme=Session::defaultTheme;
+    if (!valid(s.lightTheme) || themes[s.lightTheme].dark()) s.lightTheme=Session::defaultLightTheme;
+    if (!valid(s.darkTheme) || !themes[s.darkTheme].dark()) s.darkTheme=Session::defaultDarkTheme;
     selectTheme(valid(lib_.theme)?lib_.theme:Session::defaultTheme);
     g_.setFonts(s.uiFonts);
     restoreSession();

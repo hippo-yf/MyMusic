@@ -158,7 +158,9 @@ bool App::saveSession(bool endingSession) {
         if (!mini_ && !IsZoomed(window_) && !IsIconic(window_)) GetWindowRect(window_,&r);
         s.x=r.left; s.y=r.top; s.width=r.right-r.left; s.height=r.bottom-r.top;
         s.dpi=static_cast<int>(GetDpiForWindow(window_));
-        s.maximized=normal.showCmd==SW_SHOWMAXIMIZED || (normal.flags&WPF_RESTORETOMAXIMIZED)!=0;
+        // Windows can retain the restore flag after returning to normal size.
+        s.maximized=normal.showCmd==SW_SHOWMAXIMIZED ||
+                    (normal.showCmd==SW_SHOWMINIMIZED && (normal.flags&WPF_RESTORETOMAXIMIZED)!=0);
         s.mini=mini_;
         if (mini_) {
             RECT pos=place.rcNormalPosition;

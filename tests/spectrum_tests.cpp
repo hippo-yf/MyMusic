@@ -211,8 +211,8 @@ void checkHann() {
 void settings(const fs::path& file) {
     Library saved;
     std::ofstream(file,std::ios::binary).close();
-    require(saved.load(file) && saved.theme==Session::defaultTheme && saved.session.darkTheme==saved.theme,
-            "empty portable playlist uses the default dark theme");
+    require(saved.load(file) && saved.theme==Session::defaultTheme && saved.session.lightTheme==saved.theme &&
+            saved.session.darkTheme==Session::defaultDarkTheme,"empty portable playlist uses the default light theme");
     require(saved.session.spectrumBands==16 && saved.session.spectrumStyle==spectrum::Style::mirror && !saved.session.flatSpectrum &&
             saved.session.showSpectrum && saved.session.spectrumHeight==50 &&
             saved.session.miniSpectrumHeight==24,"default spectrum");

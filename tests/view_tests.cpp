@@ -438,9 +438,37 @@ class ViewTest {
         app.handle(WM_PAINT,0,0);
         require(ui.width==width && ui.height==height && !app.g_.windowTarget_,
                 "background updates skip minimized layout and painting");
+        auto checkRestore=[&] {
+            require(!IsIconic(hwnd) && IsZoomed(hwnd)==zoomed && ui.width==width && ui.height==height &&
+                    app.spectrumRunning_,"restore player size and spectrum from the taskbar");
+            RECT window{},client{};
+            GetWindowRect(hwnd,&window);
+            GetClientRect(hwnd,&client);
+            MapWindowPoints(hwnd,nullptr,reinterpret_cast<POINT*>(&client),2);
+            require(!(GetWindowLongPtrW(hwnd,GWL_STYLE)&WS_CAPTION) && EqualRect(&client,&window),
+                    "restoring leaves only the player caption and no client offset");
+            if (zoomed) {
+                MONITORINFO monitor{sizeof(monitor)};
+                require(GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor) &&
+                        EqualRect(&client,&monitor.rcWork),"maximized player fills the work area after restore");
+            }
+            for (auto id:{Control::minimize,Control::maximize,Control::close}) {
+                const auto b=ui[id];
+                if (id==Control::maximize && app.mini_) continue;
+                POINT p{client.left+std::lround(b.cx()*app.scale_),client.top+std::lround(b.cy()*app.scale_)};
+                require(SendMessageW(hwnd,WM_NCHITTEST,0,MAKELPARAM(p.x,p.y))==HTCLIENT &&
+                        app.hit({b.cx(),b.cy()}).control==id,"restored caption buttons receive player clicks");
+            }
+        };
         SendMessageW(hwnd,WM_SYSCOMMAND,SC_RESTORE,0);
-        require(!IsIconic(hwnd) && IsZoomed(hwnd)==zoomed && ui.width==width && ui.height==height &&
-                app.spectrumRunning_,"restore player size and spectrum from the taskbar");
+        checkRestore();
+        if (zoomed) {
+            SendMessageW(hwnd,WM_SYSCOMMAND,SC_MINIMIZE,0);
+            require(IsIconic(hwnd),"minimize maximized player a second time");
+            require(app.saveSession() && app.lib_.session.maximized,"remember maximized state while minimized");
+            ShowWindow(hwnd,SW_RESTORE);
+            checkRestore();
+        }
         app.playback_.playing=playing;
         app.syncPlaybackTimers(false);
     }
@@ -1021,6 +1049,7 @@ class ViewTest {
         app.click({maximize});
         auto normal=bounds();
         require(EqualRect(&normal,&restored),"preserve normal bounds through maximized playlist toggle");
+        require(app.saveSession() && !s.maximized,"saving after restore remembers the normal window");
         const auto pixels=[&](int units){return MulDiv(units,GetDpiForWindow(hwnd),96);};
         auto checkMinimum=[&](int width) {
             MINMAXINFO limits{};
@@ -1980,8 +2009,8 @@ class ViewTest {
         for (int i=0;i<144;++i) app.mist_.field.advance(MistField::step);
         checkClockRepaint(render(L"sidebar-mist-flow.png",856,640,Panel::none,Session::defaultTheme));
         s.mistDensity=Session::maxMistDensity;
-        for (int theme:{Session::defaultTheme,1}) {
-            render(theme==1?L"sidebar-mist-max-light.png":L"sidebar-mist-max-dark.png",856,640,Panel::none,theme);
+        for (int theme:{Session::defaultDarkTheme,Session::defaultLightTheme}) {
+            render(themes[theme].dark()?L"sidebar-mist-max-dark.png":L"sidebar-mist-max-light.png",856,640,Panel::none,theme);
             // Sample the same sky, wisp and cloud tops in both theme ramps.
             const auto* ramp=app.g_.mistTints_.data()+(MistField::viewHeight/2)*256;
             auto brightness=[&](int i) {
@@ -2354,19 +2383,19 @@ Dialogue: 0,0:00:54.00,0:00:56.00,Default,,0,0,0,,下一行)";
             require(y>0 && std::any_of(pixels.begin(),pixels.begin()+y*rect.Width,
                     [](DWORD p){return (p&0xffffff)==0x44ddff;}),"clear row between lyric text and underlines");
         };
-        colors(render(L"lyrics-ass.png",856,640,Panel::none,Session::defaultTheme));
+        colors(render(L"lyrics-ass.png",856,640,Panel::none,Session::defaultDarkTheme));
         settings.lyricsPane=true;
-        colors(render(L"lyrics-ass-side.png",856,640,Panel::none,Session::defaultTheme));
+        colors(render(L"lyrics-ass-side.png",856,640,Panel::none,Session::defaultDarkTheme));
         settings.sideLyricSpacing=0;
         settings.sideLyricSize=40;
-        colors(render(L"lyrics-ass-large.png",856,640,Panel::none,Session::defaultTheme));
+        colors(render(L"lyrics-ass-large.png",856,640,Panel::none,Session::defaultDarkTheme));
         settings.sideLyricSpacing=before.sideLyricSpacing;
         settings.sideLyricSize=before.sideLyricSize;
         settings.lyricsPane=false;
-        colors(render(L"lyrics-ass-mini.png",Layout::miniWidth,Layout::miniHeight,Panel::none,Session::defaultTheme));
+        colors(render(L"lyrics-ass-mini.png",Layout::miniWidth,Layout::miniHeight,Panel::none,Session::defaultDarkTheme));
         app.lyrics_=lyrics::parse(LR"([Events]
 Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf200}高亮测试{\k200}逐字歌词)");
-        auto light=render(L"lyrics-ass-light.png",856,640);
+        auto light=render(L"lyrics-ass-light.png",856,640,Panel::none,Session::defaultLightTheme);
         const auto lightArea=ui[lyric];
         WICRect lightRect{int(lightArea.left),int(lightArea.top),int(lightArea.width()),int(lightArea.height())};
         std::vector<DWORD> lightPixels(lightRect.Width*lightRect.Height);
@@ -3305,8 +3334,8 @@ public:
         check_hresult(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)));
     }
     void run(const std::filesystem::path& file) {
-        require(app.palette().dark() && std::wstring_view(app.palette().name)==L"石墨黑" &&
-                app.lib_.session.spectrumStyle==spectrum::Style::mirror,"graphite and mirrored spectrum on first use");
+        require(!app.palette().dark() && std::wstring_view(app.palette().name)==L"湖水蓝" &&
+                app.lib_.session.spectrumStyle==spectrum::Style::mirror,"lake blue and mirrored spectrum on first use");
         // Use an invisible top-level test window so sizing and pinning go through
         // the same non-client handling as the real application.
         app.statePath_.clear();
@@ -3323,6 +3352,10 @@ public:
         RECT bounds{};
         GetWindowRect(hwnd,&bounds);
         require(normal.second==bounds.bottom-bounds.top,"no duplicate system caption");
+        app.click({Control::appearance});
+        require(app.palette().dark() && std::wstring_view(app.palette().name)==L"石墨黑","first dark theme is graphite");
+        app.click({Control::appearance});
+        require(app.lib_.theme==Session::defaultTheme,"return to lake blue after switching back to light mode");
         minimizeWindow();
         spectrumWindowControls();
         floatingPanels();
@@ -3494,7 +3527,7 @@ public:
             }
         };
         checkListButtons();
-        render(L"playlist-actions-dark.png",856,584,Panel::none,Session::defaultTheme);
+        render(L"playlist-actions-dark.png",856,584,Panel::none,Session::defaultDarkTheme);
         checkListButtons();
         render(L"playlist-actions-light.png",728,510,Panel::none,0);
         checkListButtons();
