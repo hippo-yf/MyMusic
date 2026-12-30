@@ -1649,7 +1649,7 @@ class ViewTest {
         require(first.next!=other.next,"different random seeds vary the wind");
         for (int i=0;i<480;++i) {
             // Simulate a line change every three seconds for the last 12 s.
-            if (i>=384 && i%24==0) other.updraft.push(.47f,.55f,.035f,.067f);
+            if (i>=384 && i%24==0) other.lyricWind.push(.47f,.55f,.035f,.067f);
             other.advance(MistField::step);
         }
         const auto [lo,hi]=std::minmax_element(other.current.begin(),other.current.end());
@@ -1717,7 +1717,7 @@ class ViewTest {
             cloud.current.assign(w*h,0.f);
             for (int j=y-1;j<=y+1;++j) std::fill_n(cloud.current.begin()+j*w+x-1,3,1.f);
             cloud.next=cloud.current;
-            cloud.updraft.push(line,.9f,.035f,.067f);
+            cloud.lyricWind.push(line,.9f,.035f,.067f);
             for (int n=0;n<6;++n) cloud.advance(1.f/60);
             float beyond=0,opposite=0;
             for (int j=0;j<h;++j) for (int i=0;i<w;++i) {
@@ -1740,15 +1740,15 @@ class ViewTest {
         for (int y=pad+2;y<pad+6;++y)
             std::fill_n(lifted.current.begin()+y*w+w/2-4,9,1.f);
         lifted.next=lifted.current;
-        lifted.updraft.push(.47f,.33f,.035f,.067f);
-        lifted.updraft.advance(2.f,lifted);
+        lifted.lyricWind.push(.47f,.33f,.035f,.067f);
+        lifted.lyricWind.advance(2.f,lifted);
         const auto top=lifted.current.begin()+pad*w;
         const auto n=std::count_if(lifted.current.begin(),top,[](float c){return c>.25f;});
         require(n>=9,"a normal line change carries cloud beyond the top of the pane");
     }
 
     static void checkMistInterpolation() {
-        constexpr int w=MistField::width,h=MistField::height,cols=MistField::Updraft::cols;
+        constexpr int w=MistField::width,h=MistField::height,cols=MistField::LyricWind::cols;
         // A quadratic and a bilinear surface have known values even between
         // cells. This exercises both animation endpoints across a flow reversal.
         auto layers=[](float x,float dy) {
@@ -1766,7 +1766,7 @@ class ViewTest {
         }
         // A uniform 16 cells/s lift plus a slightly faster row below it
         // produces a quarter-cell rise and horizontal flow away from centre.
-        auto& wind=field.updraft;
+        auto& wind=field.lyricWind;
         wind.velocity.assign(cols*wind.rows,16.f);
         wind.scratch.resize(wind.velocity.size());
         std::fill_n(wind.velocity.begin()+(wind.rows/2+1)*cols,cols,18.f);
@@ -1782,7 +1782,7 @@ class ViewTest {
 
     static void checkLyricWind() {
         constexpr int w=MistField::width,h=MistField::height,k=(h/2)*w+w/2;
-        constexpr int cols=MistField::Updraft::cols;
+        constexpr int cols=MistField::LyricWind::cols;
         MistField wind;
         wind.seed=5029;
         wind.current.assign(w*h,0);
@@ -1790,7 +1790,7 @@ class ViewTest {
         wind.next=wind.current;
         const auto still=wind;
         // Follow the crest of a small cloud through a typical one-line slide.
-        auto liftAt=[&](int fps) {
+        auto driftAt=[&](int fps,int direction) {
             auto bank=still;
             for (int y=-4;y<=4;++y) std::fill_n(bank.current.begin()+k+y*w-8,17,1.f);
             bank.next=bank.current;
@@ -1798,19 +1798,23 @@ class ViewTest {
             for (int n=1;n<=fps;++n) {
                 const float u=std::min(1.f,n/(.26f*fps));
                 const float progress=u*u*(3-2*u);
-                bank.updraft.push(.5f,.33f,.035f,.067f*(progress-previous));
+                bank.lyricWind.push(.5f,.33f,.035f,direction*.067f*(progress-previous));
                 bank.advance(1.f/fps);
                 previous=progress;
             }
             int crest=0;
-            for (int i=1;i<=h/2;++i)
-                if (bank.current[k-i*w]>bank.current[k-crest*w]) crest=i;
-            require(crest>h/12 && bank.current[k-crest*w]>.6f && bank.current[k]<.35f,
-                    "the whole cloud rises beyond the lyric step and stays distinct after the slide");
+            for (int i=1;i<h/2;++i)
+                if (bank.current[k-direction*i*w]>bank.current[k-direction*crest*w]) crest=i;
+            require(crest>h/12 && bank.current[k-direction*crest*w]>.6f && bank.current[k]<.35f,
+                    "the cloud follows the lyric direction beyond one line and stays distinct");
             return std::pair{crest,std::move(bank)};
         };
-        auto [crest,plume]=liftAt(60);
-        require(std::abs(liftAt(30).first-crest)<=2,"lyric lift stays consistent at both mist timer rates");
+        auto [crest,plume]=driftAt(60,1);
+        auto [drop,falling]=driftAt(60,-1);
+        require(std::abs(driftAt(30,1).first-crest)<=2 && std::abs(driftAt(30,-1).first-drop)<=2 &&
+                std::abs(crest-drop)<=2,"both gust directions have similar travel at both mist timer rates");
+        for (int i=0;i<16;++i) falling.advance(MistField::step);
+        require(falling.lyricWind.velocity.empty(),"the downward gust fades out below the lyrics");
         // Keep the off-screen inlets outside the measured region.
         auto profile=[&] {
             struct Profile { double mass{},x{},y{},spread{},peak{}; } p;
@@ -1830,7 +1834,7 @@ class ViewTest {
             return p;
         };
         for (int i=0;i<16;++i) plume.advance(MistField::step);
-        require(plume.updraft.velocity.empty(),"the wind stops before measuring passive transport");
+        require(plume.lyricWind.velocity.empty(),"the wind stops before measuring passive transport");
         const auto calm=profile();
         for (int i=0;i<40;++i) plume.advance(MistField::step);
         const auto later=profile();
@@ -1838,7 +1842,7 @@ class ViewTest {
                 "the crosswind carries the raised cloud without rebuilding it at its old position");
         require(later.spread>calm.spread && later.peak<calm.peak,
                 "after the wind stops the density spreads and its peak falls");
-        auto& jet=wind.updraft;
+        auto& jet=wind.lyricWind;
         jet.push(.5f,.3f,.035f,0);
         jet.push(.5f,0,.035f,.06f);
         require(jet.velocity.empty(),"stationary and blank rows produce no wind");
@@ -1860,12 +1864,25 @@ class ViewTest {
             return std::array{total,cy/total,spread/total};
         };
         const auto before=moment(initial);
+        auto down=still;
+        down.lyricWind.push(.5f,.3f,.035f,-.06f);
+        down.advance(1.f/60);
+        require(down.current[k+w]>0 && down.current[k-w]==0 && down.next==down.current,
+                "a downward gust moves both interpolation endpoints below the line");
+        down.advance(.25f);
+        const auto descending=moment(down.lyricWind.velocity);
+        require(descending[0]<0 && -descending[0]<before[0] && descending[1]>before[1] && descending[2]>before[2],
+                "negative velocity travels down, spreads and decays");
         wind.advance(.25f);
         const auto after=moment(jet.velocity);
         require(after[0]<before[0] && after[1]<before[1] && after[2]>before[2],
                 "the pulse rises, diffuses laterally and loses energy");
-        for (int i=0;i<40;++i) jet.push(.5f,.9f,.035f,.2f);
-        require(*std::max_element(jet.velocity.begin(),jet.velocity.end())<=MistField::Updraft::maxLift,
+        for (int i=0;i<40;++i) {
+            jet.push(.5f,.9f,.035f,.2f);
+            down.lyricWind.push(.5f,.9f,.035f,-.2f);
+        }
+        require(*std::max_element(jet.velocity.begin(),jet.velocity.end())<=MistField::LyricWind::maxSpeed &&
+                *std::min_element(down.lyricWind.velocity.begin(),down.lyricWind.velocity.end())>=-MistField::LyricWind::maxSpeed,
                 "rapid scroll caps wind speed");
         MistField control=still;
         control.advance(.25f);
@@ -2019,7 +2036,7 @@ class ViewTest {
         render(L"sidebar-lyrics-before.png",856,640,Panel::none,Session::defaultTheme);
         require(!page.slide.active(),"a seek repositions lyrics immediately");
         app.syncMist(true);
-        const auto& wind=app.mist_.field.updraft.velocity;
+        const auto& wind=app.mist_.field.lyricWind.velocity;
         require(wind.empty(),"seeking does not stir clouds");
         app.playback_.seconds=50.04;
         render(L"sidebar-lyrics-start.png",856,640,Panel::none,Session::defaultTheme);
@@ -2056,20 +2073,24 @@ class ViewTest {
             app.drawSideLyrics();
             check_hresult(g.target_->EndDraw());
         };
-        app.scrollLyrics(1);
+        wheel(ui[lyric],-WHEEL_DELTA);
         repaint();
         require(page.slide.active(),"scroll moves one visual line");
         app.advanceLyricSlide(page.slide.start+std::chrono::milliseconds(90));
+        require(!wind.empty() && *std::max_element(wind.begin(),wind.end())>0,"rising lyrics start an upward gust");
         const float rowY=page.focusY;
         const auto rowBefore=page.visibleRows().at(page.rowAt(rowY));
-        app.scrollLyrics(-1);
+        wheel(ui[lyric],WHEEL_DELTA);
         repaint();
         const auto rowAfter=page.visibleRows().at(page.rowAt(rowY));
         require(page.slide.active() && rowBefore.line==rowAfter.line && rowBefore.part==rowAfter.part &&
                 page.visibleRows().size()<=size_t(capacity+2),"interrupted slide retains visible rows");
-        const auto beforeReverse=wind;
         app.advanceLyricSlide(page.slide.start+std::chrono::milliseconds(100));
-        require(page.slide.toTop>page.slide.fromTop && wind==beforeReverse,"downward scrolling adds no updraft");
+        const int windRow=std::lround((MistField::margin+page.displayedFocus()/ui.height*MistField::viewHeight)*.5f);
+        constexpr int cols=MistField::LyricWind::cols;
+        require(page.slide.toTop>page.slide.fromTop && page.slide.windSpan>0 && !wind.empty() &&
+                wind[windRow*cols+cols/2]<0 && *std::max_element(wind.begin(),wind.end())>0,
+                "reversing the wheel blows downward at the lyrics while the previous gust continues farther away");
         app.handle(WM_TIMER,App::lyricTimer,0);
         app.syncMist(true);
         require(app.mist_.period==15 || app.mist_.period==30,"smooth timer for visible lyric mist");

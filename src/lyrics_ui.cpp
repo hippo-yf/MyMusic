@@ -279,10 +279,11 @@ void App::advanceLyricSlide(std::chrono::steady_clock::time_point now) {
     const float previous=slide.progress;
     slide.progress=u*u*(3-2*u);
     if (slide.windSpan>0 && mist_.period && slide.progress>previous) {
-        const float distance=std::min(slide.fromTop-slide.toTop,1.35f*lyricPage_.step);
-        const float y=lyricPage_.displayedFocus()-.42f*lyricPage_.font;
-        mist_.field.updraft.push(y/ui_.height,slide.windSpan,lyricPage_.font/ui_.height,
-                                 distance*(slide.progress-previous)/ui_.height);
+        const float limit=1.35f*lyricPage_.step;
+        const float distance=std::clamp(slide.fromTop-slide.toTop,-limit,limit);
+        const float y=lyricPage_.displayedFocus()-std::copysign(.42f*lyricPage_.font,distance);
+        mist_.field.lyricWind.push(y/ui_.height,slide.windSpan,lyricPage_.font/ui_.height,
+                                   distance*(slide.progress-previous)/ui_.height);
     }
     if (u>=1) {
         KillTimer(window_,lyricSlideTimer);
@@ -382,7 +383,7 @@ bool App::arrangeLyricPage(int center,float position,bool animate) {
             slide.start=std::chrono::steady_clock::now();
             if (std::abs(slide.toTop-slide.fromTop)>3*step || std::abs(page.focusY-oldFocus)>3*step ||
                 !SetTimer(window_,lyricSlideTimer,16,nullptr)) slide={};
-            else if (slide.fromTop>slide.toTop && mist_.period) {
+            else if (mist_.period && std::abs(slide.fromTop-slide.toTop)>.01f) {
                 // Measure the highlighted visual row once, including wrapped lyrics.
                 const auto text=std::wstring_view(lyrics_.lines[center].text).substr(focus->begin,focus->end-focus->begin);
                 const auto style=lyrics_.lines[center].format(focus->begin,focus->end);
@@ -400,7 +401,7 @@ void App::syncMist(bool visible) {
         mist_.last={};
         // Keep the last cloud image, but never replay a gust or a partial
         // lyric movement that occurred before the pause.
-        mist_.field.updraft.clear();
+        mist_.field.lyricWind.clear();
         lyricPage_.slide.windSpan=0;
         return;
     }

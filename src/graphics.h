@@ -33,16 +33,17 @@ struct MistField {
     DWORD seed=GetTickCount()^GetCurrentProcessId();
     ULONGLONG frame{},revision{};
     float blend{};
-    struct Updraft {
+    struct LyricWind {
         static_assert(width%2==0 && height%2==0);
         static constexpr int cols=width/2,rows=height/2;
-        static constexpr float maxLift=112.f; // density cells per second
+        static constexpr float maxSpeed=112.f; // density cells per second
+        bool lastUp{};
         std::vector<float> velocity,scratch,shifted,shiftedNext;
         void clear() { velocity.clear(); }
         void push(float y,float span,float font,float distance);
         void transport(float dt,MistField& clouds);
         void advance(float seconds,MistField& clouds);
-    } updraft;
+    } lyricWind;
     void advance(float seconds,float speed=1.f);
     void tint(const std::vector<Color>& tints,std::vector<Color>& pixels) const;
 };

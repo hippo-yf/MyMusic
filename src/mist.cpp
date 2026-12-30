@@ -285,15 +285,17 @@ bool driftFour(const MistField& field,int x,int y,__m128 dx,__m128 dy,float* out
 #endif
 }
 
-// Inputs are fractions of the lyrics pane. Integrating the distance travelled
-// (not the number of paints) keeps a fast or interrupted slide proportional.
-void MistField::Updraft::push(float y,float span,float font,float distance) {
-    if (distance<=0 || span<=0) return;
+// Distance is a fraction of pane height, positive for rising lyrics. Integrate
+// only the distance actually travelled, including during interrupted slides.
+void MistField::LyricWind::push(float y,float span,float font,float distance) {
+    if (distance==0 || span<=0) return;
+    const bool reversing=!velocity.empty() && lastUp!=(distance>0);
+    lastUp=distance>0;
     if (velocity.empty()) {
         velocity.assign(cols*rows,0.f);
         scratch.resize(velocity.size());
     }
-    // Lift a broad front along with its trailing edge so a cloud can travel
+    // Move a broad front along with its trailing edge so a cloud can travel
     // with the text without stretching into a thin column.
     const float rx=.5f*viewWidth*std::min(.72f,.26f+.78f*span);
     const float ry=.5f*viewHeight*std::min(.34f,.23f+2.f*font);
@@ -304,19 +306,23 @@ void MistField::Updraft::push(float y,float span,float font,float distance) {
             const float u=(i-cols*.5f)/rx;
             const float w=1-u*u-v*v;
             if (w<=0) continue;
-            auto& lift=velocity[j*cols+i];
-            lift=std::min(maxLift,lift+impulse*w*w);
+            auto& speed=velocity[j*cols+i];
+            const float weight=w*w;
+            // Soften the previous gust once at the turning point. Air
+            // outside the moving row keeps travelling in its old direction.
+            if (reversing) speed*=1-weight;
+            speed=std::clamp(speed+impulse*weight,-maxSpeed,maxSpeed);
         }
     }
 }
 
-void MistField::Updraft::advance(float seconds,MistField& clouds) {
-    // Upward velocity follows a damped advection-diffusion equation.
-    // Grid y increases downwards, so the upstream sample is one row below.
-    constexpr float diffusion=2.25f,rise=33.f,decay=1.25f,frequency=60.f;
-    static_assert(4*diffusion+rise+decay<=frequency);
+void MistField::LyricWind::advance(float seconds,MistField& clouds) {
+    // Advect signed velocity in one grid. Rising air arrives from below,
+    // falling air from above. Opposing currents cancel where they meet.
+    constexpr float diffusion=2.25f,travel=33.f,decay=1.25f,frequency=60.f;
+    static_assert(4*diffusion+travel+decay<=frequency);
     const int steps=std::max(1,int(std::ceil(seconds*frequency)));
-    const float dt=seconds/steps,spread=dt*diffusion,carry=dt*rise;
+    const float dt=seconds/steps,spread=dt*diffusion,carry=dt*travel;
     const float keep=1-4*spread-carry-dt*decay;
     for (int substep=0;substep<steps;++substep) {
         float peak=0;
@@ -324,11 +330,13 @@ void MistField::Updraft::advance(float seconds,MistField& clouds) {
             const int k=y*cols;
             for (int x=0;x<cols;++x) {
                 const int i=k+x;
+                const float above=y?velocity[i-cols]:0;
                 const float below=y+1<rows?velocity[i+cols]:0;
+                const float incoming=std::max(0.f,below)+std::min(0.f,above);
                 const float neighbors=(x?velocity[i-1]:velocity[i])+(x+1<cols?velocity[i+1]:velocity[i])+
-                                      (y?velocity[i-cols]:velocity[i])+below;
-                scratch[i]=keep*velocity[i]+spread*neighbors+carry*below;
-                peak=std::max(peak,scratch[i]);
+                                      above+below;
+                scratch[i]=keep*velocity[i]+spread*neighbors+carry*incoming;
+                peak=std::max(peak,std::abs(scratch[i]));
             }
         }
         velocity.swap(scratch);
@@ -340,9 +348,9 @@ void MistField::Updraft::advance(float seconds,MistField& clouds) {
     }
 }
 
-void MistField::Updraft::transport(float dt,MistField& clouds) {
+void MistField::LyricWind::transport(float dt,MistField& clouds) {
     // Use the idle solver buffer for a stream function. Its curl draws air
-    // in below the rising core and fans it out above, replenishing the gap.
+    // behind the moving core and fans it out ahead, replenishing the gap.
     // No damping at the visible edges: the flow extends past all four.
     for (int y=0;y<rows;++y) for (int x=0;x<cols;++x) {
         const int k=y*cols+x;
@@ -420,7 +428,7 @@ void MistField::advance(float seconds,float speed) {
         transportMist(*this,next);
     }
     // Follow the lyric's wall-clock motion even at low ambient wind speeds.
-    if (!updraft.velocity.empty()) updraft.advance(seconds,*this);
+    if (!lyricWind.velocity.empty()) lyricWind.advance(seconds,*this);
     ++revision;
 }
 
