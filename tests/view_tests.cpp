@@ -207,23 +207,22 @@ class ViewTest {
         app.playback_=before;
     }
 
-    void coverLyricSlide() {
+    void playerLyricSlide(bool isMini) {
         using namespace std::chrono_literals;
         using enum Control;
         auto& page=app.lyricPage_;
-        const auto before=app.playback_;
-        app.playback_.playing=false;
+        const int w=isMini?Layout::miniWidth:856,h=isMini?Layout::miniHeight:640;
         app.playback_.seconds=50.94;
         app.resetLyricPage();
-        auto frame=render(L"cover-lyrics-before.png",856,640,Panel::none,Session::defaultTheme);
+        auto frame=render(isMini?L"mini-lyrics-before.png":L"cover-lyrics-before.png",w,h,Panel::none,Session::defaultTheme);
         const auto area=app.ui_[lyric];
-        const float step=area.height()/3;
+        const float step=area.height()/(isMini?1:3);
         auto visible=[&](float y) {
             int index=app.lyricRowAt({area.cx(),y});
             return index<0?-1:page.visibleRows()[index].line;
         };
-        require(page.center==0 && !page.slide.active() && visible(area.cy())==0 &&
-                visible(area.cy()-step)==-1,"first lyric starts under the cover in the center slot");
+        require(app.ui_.singleLyric==isMini && page.center==0 && !page.slide.active() && visible(area.cy())==0 &&
+                visible(area.cy()-step)==-1,"first player lyric starts in the center slot");
         auto paint=[&](bool full=false) {
             auto& g=app.g_;
             g.target_->BeginDraw();
@@ -241,10 +240,10 @@ class ViewTest {
         check_hresult(app.g_.target_->EndDraw());
         const auto start=page.slide.start;
         require(page.slide.active() && page.center==1 && visible(area.cy())==0 &&
-                !page.slide.windSpan && !app.mist_.period,"playback starts the left slide without clouds");
+                !page.slide.windSpan && !app.mist_.period,"playback starts the player slide without clouds");
         const auto first=paint();
         for (int i=1;i<=16;++i) {
-            require(page.slide.nextFrame==start+i*10ms,"cover lyrics share the sidebar frame cadence");
+            require(page.slide.nextFrame==start+i*10ms,"player lyrics share the sidebar frame cadence");
             app.advanceLyricSlide(page.slide.nextFrame);
         }
         const auto middle=paint();
@@ -254,13 +253,13 @@ class ViewTest {
                 first!=middle && middle==paint(true),"moving lyrics match the full repaint and hit targets at 160 ms");
         require(outgoing && incoming && app.g_.lyricRuns_[0].layout==outgoing && app.g_.lyricRuns_[1].layout==incoming,
                 "a slide reuses both karaoke layouts");
-        frame=render(L"cover-lyrics-mid.png",856,640,Panel::none,Session::defaultTheme);
+        frame=render(isMini?L"mini-lyrics-mid.png":L"cover-lyrics-mid.png",w,h,Panel::none,Session::defaultTheme);
         for (int i=17;i<=32;++i) {
-            require(page.slide.nextFrame==start+i*10ms,"left slide keeps its frame schedule through completion");
+            require(page.slide.nextFrame==start+i*10ms,"player slide keeps its frame schedule through completion");
             app.advanceLyricSlide(page.slide.nextFrame);
         }
-        require(!page.slide.active() && visible(area.cy())==1 && paint()!=middle,
-                "the cover lyric settles in the center after 320 ms");
+        require(!page.slide.active() && visible(area.cy())==1 && paint()!=middle && (!isMini || page.rows.size()==1),
+                "the player lyric settles in the center after 320 ms");
         app.scrollLyrics(1);
         paint(true);
         require(page.slide.active() && page.slide.toTop<page.slide.fromTop,"browse forward to the final line");
@@ -269,7 +268,7 @@ class ViewTest {
         app.scrollLyrics(-1);
         paint(true);
         require(page.slide.active() && page.slide.toTop>page.slide.fromTop && std::abs(page.displayedTop()-top)<.01f,
-                "reversing a cover slide preserves the displayed position");
+                "reversing a player slide preserves the displayed position");
         app.advanceLyricSlide(page.slide.start+320ms);
         app.scrollLyrics(1);
         paint(true);
@@ -278,11 +277,20 @@ class ViewTest {
         app.opening_=true;
         app.click({lyric});
         require(!page.slide.active() && app.pendingSeek_==51 && app.lyricBrowse_<0,
-                "clicking a moving cover lyric seeks to the visible line immediately");
+                "clicking a moving player lyric seeks to the visible line immediately");
         app.opening_=false;
         app.pendingSeek_=0;
         app.cursor_={-1,-1};
         app.handle(WM_TIMER,App::lyricTimer,0);
+    }
+    void playerLyricSlides() {
+        using namespace std::chrono_literals;
+        using enum Control;
+        auto& page=app.lyricPage_;
+        const auto before=app.playback_;
+        app.playback_.playing=false;
+        playerLyricSlide(true);
+        playerLyricSlide(false);
         const auto settings=app.lib_.session;
         for (bool compact:{false,true}) {
             auto& s=app.lib_.session;
@@ -528,6 +536,17 @@ class ViewTest {
         require(!app.showWheelVolume_,"temporary volume hint expires");
     }
 
+    void checkMaximizedFrame() {
+        const auto hwnd=app.window_;
+        MONITORINFO monitor{sizeof(monitor)};
+        RECT frame{};
+        require(IsZoomed(hwnd) && !IsIconic(hwnd) && GetWindowRect(hwnd,&frame) &&
+                GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor) &&
+                EqualRect(&frame,&monitor.rcWork),"maximized player fills the work area");
+        require(GetPropW(hwnd,L"NonRudeHWND")==reinterpret_cast<HANDLE>(TRUE),
+                "maximized player keeps the auto-hide taskbar opt-out");
+    }
+
     void minimizeWindow() {
         const auto hwnd=app.window_;
         app.layout();
@@ -557,11 +576,7 @@ class ViewTest {
             MapWindowPoints(hwnd,nullptr,reinterpret_cast<POINT*>(&client),2);
             require(!(GetWindowLongPtrW(hwnd,GWL_STYLE)&WS_CAPTION) && EqualRect(&client,&window),
                     "restoring leaves only the player caption and no client offset");
-            if (zoomed) {
-                MONITORINFO monitor{sizeof(monitor)};
-                require(GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor) &&
-                        EqualRect(&client,&monitor.rcWork),"maximized player fills the work area after restore");
-            }
+            if (zoomed) checkMaximizedFrame();
             for (auto id:{Control::minimize,Control::maximize,Control::close}) {
                 const auto b=ui[id];
                 if (id==Control::maximize && app.mini_) continue;
@@ -1148,14 +1163,17 @@ class ViewTest {
         app.click({maximize});
         const auto fullHeight=std::lround(ui.height*app.scale_);
         const auto fullPlayer=std::lround(ui.split*app.scale_);
-        require(IsZoomed(hwnd),"maximize player");
+        checkMaximizedFrame();
+        SendMessageW(hwnd,RegisterWindowMessageW(L"TaskbarButtonCreated"),0,0);
+        checkMaximizedFrame();
         minimizeWindow();
         toggle();
         auto tall=bounds();
         require(!IsZoomed(hwnd) && !ui.hasList() && tall.bottom-tall.top==fullHeight &&
                 tall.right-tall.left==fullPlayer,"collapse just the right pane from maximized");
         toggle();
-        require(IsZoomed(hwnd) && ui.hasList(),"re-expand maximized");
+        require(ui.hasList(),"re-expand maximized");
+        checkMaximizedFrame();
         app.click({maximize});
         auto normal=bounds();
         require(EqualRect(&normal,&restored),"preserve normal bounds through maximized playlist toggle");
@@ -2528,7 +2546,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         coverResize();
         responsivePlayer();
         lyricSidebar();
-        coverLyricSlide();
+        playerLyricSlides();
         auto frame=render(L"lyrics.png",856,640);
         auto hit=[&](Rect r){return app.hit({r.cx(),r.cy()});};
         require(app.g_.fallback_ && ui.art.bottom<ui[lyric].top && ui[lyric].bottom<=ui[visualizer].top &&
@@ -3994,6 +4012,8 @@ int main() {
         GetCurrentProcessId(),GetTickCount64());
     if (std::filesystem::exists(file)) return 2;
     try {
+        require(GetPropW(hwnd,L"NonRudeHWND")==reinterpret_cast<HANDLE>(TRUE),
+                "the shell must know this is a normal player before the first show");
         makeWave(file);
         {
             ViewTest test(hwnd,wc);

@@ -721,7 +721,12 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
 }
 
 LRESULT CALLBACK playerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    static constexpr wchar_t nonRude[]=L"NonRudeHWND";
     if (message==WM_CREATE) {
+        // With an auto-hidden taskbar the work area can fill the entire
+        // monitor. Opt out of Explorer's fullscreen detection before showing
+        // our captionless window so the taskbar can still slide over it.
+        SetPropW(hwnd,nonRude,reinterpret_cast<HANDLE>(TRUE));
         // Windows adds WS_CAPTION to overlapped windows at creation. Remove
         // it before the initial SWP_FRAMECHANGED so a taskbar restore cannot
         // expose a second set of caption buttons above the player controls.
@@ -729,6 +734,7 @@ LRESULT CALLBACK playerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         if (style&WS_CAPTION) SetWindowLongPtrW(hwnd,GWL_STYLE,style&~LONG_PTR(WS_CAPTION));
         return 0;
     }
+    if (message==WM_NCDESTROY) RemovePropW(hwnd,nonRude);
     if (message==WM_NCCALCSIZE) return 0;
     auto app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (message == WM_GETMINMAXINFO) {

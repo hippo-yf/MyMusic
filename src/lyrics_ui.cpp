@@ -360,7 +360,7 @@ bool App::arrangeLyricPage(int center,float position,int64_t time) {
         std::vector<LyricRow> old;
         // Explicit seeks reset the page. A quiet gap can leave the last painted
         // timestamp several seconds behind even during continuous playback.
-        const bool animate=!mini_ && !opening_ && pressed_.control!=Control::seek &&
+        const bool animate=!opening_ && pressed_.control!=Control::seek &&
                            (lyricBrowse_>=0 || time>=lyricPaintTime_);
         if (animate && sameLayout && std::abs(center-oldCenter)<=3)
             old=std::move(slide.active()?slide.rows:page.rows);
