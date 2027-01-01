@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.6.1 LANGUAGES CXX RC)
+project(MyMusic VERSION 1.6.2 LANGUAGES C CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -13,6 +13,9 @@ add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WIN
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc;/MP>")
 
 add_subdirectory(third_party/monkeys_audio)
+add_library(archive_inflate STATIC third_party/zlib/inflate.c third_party/zlib/inffast.c
+    third_party/zlib/inftrees.c third_party/zlib/adler32.c third_party/zlib/crc32.c third_party/zlib/zutil.c)
+target_compile_definitions(archive_inflate PRIVATE DYNAMIC_CRC_TABLE _CRT_SECURE_NO_WARNINGS)
 set(archive_dll "${CMAKE_CURRENT_SOURCE_DIR}/third_party/7zip/7z.dll")
 add_custom_target(archive_runtime
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:music_core>"
@@ -20,8 +23,9 @@ add_custom_target(archive_runtime
     VERBATIM)
 add_library(music_core STATIC src/player.cpp src/sound.cpp src/spectrum.cpp src/library.cpp src/playlist_binary.cpp src/cover_cache.cpp src/cover_image.cpp src/filename_order.cpp src/playlist_move.cpp src/levels.cpp src/pcm_reader.cpp src/seek_index.cpp src/names.cpp)
 add_dependencies(music_core archive_runtime)
-target_sources(music_core PRIVATE src/archive.cpp src/media_file.cpp)
-target_link_libraries(music_core PRIVATE maclib)
+target_sources(music_core PRIVATE src/archive.cpp src/archive_cache.cpp src/archive_formats.cpp src/media_file.cpp)
+target_sources(music_core PRIVATE src/archive_deflate.cpp src/archive_blocks.cpp)
+target_link_libraries(music_core PRIVATE maclib archive_inflate)
 target_sources(music_core PRIVATE src/ape_reader.cpp src/cue.cpp)
 target_sources(music_core PRIVATE src/time_stretch.cpp src/lyrics.cpp src/lyrics_tags.cpp src/iir.cpp src/fir.cpp)
 target_sources(music_core PRIVATE src/dsd_reader.cpp src/dsd_decoder.cpp src/id3.cpp src/media_tags.cpp src/cover_tags.cpp)
@@ -131,6 +135,13 @@ if(BUILD_TESTING)
     add_executable(archive_tests tests/archive_tests.cpp)
     target_link_libraries(archive_tests PRIVATE music_ui maclib)
     add_test(NAME archives COMMAND archive_tests)
+    add_test(NAME archive_cache COMMAND archive_tests --cache)
+    add_test(NAME archive_index COMMAND archive_tests --index "${CMAKE_CURRENT_SOURCE_DIR}/tests/archive_index")
+    set_tests_properties(archive_index PROPERTIES TIMEOUT 90)
+    set_tests_properties(archive_cache PROPERTIES TIMEOUT 90)
+    add_test(NAME archive_formats COMMAND "${CMAKE_COMMAND}" "-DPROBE=$<TARGET_FILE:archive_tests>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/archive_formats.cmake")
+    set_tests_properties(archive_formats PROPERTIES TIMEOUT 120)
     add_executable(session_tests tests/session_tests.cpp)
     target_link_libraries(session_tests PRIVATE music_ui)
     add_test(NAME collections_audio COMMAND session_tests)

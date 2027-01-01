@@ -99,6 +99,7 @@ struct PcmReader::Decoder {
     bool floating{},end{},sliced{},ogg{};
     std::shared_ptr<const SeekIndex> seekIndex;
     std::filesystem::path path;
+    std::stop_token stop;
     LONGLONG skipTo{};
     uint64_t discard{};
     LONGLONG oggOrigin{};
@@ -153,6 +154,7 @@ PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop) {
     }
     decoder_=std::make_unique<Decoder>();
     auto& d=*decoder_;
+    d.stop=stop;
     auto& reader=d.reader;
     const auto hr=openSource(path,&reader,stop);
     if (hr==MF_E_UNSUPPORTED_BYTESTREAM_TYPE && isOggAudio(path)) {
@@ -210,7 +212,7 @@ void PcmReader::seek(double seconds) {
         const auto frame=static_cast<uint64_t>(std::llround(seconds*rate_));
         try {
             ComPtr<IMFSourceReader> fromFrame;
-            auto skip=d.seekIndex->openAt(frame,rate_,&fromFrame);
+            auto skip=d.seekIndex->openAt(frame,rate_,&fromFrame,d.stop);
             d.replaceReader(std::move(fromFrame),rate_,channels_);
             d.sliced=true;
             d.discard=skip*channels_;
@@ -220,7 +222,7 @@ void PcmReader::seek(double seconds) {
             // file, never relative to a previously opened range.
             if (d.sliced) {
                 ComPtr<IMFSourceReader> full;
-                check_hresult(openSource(d.path,&full));
+                check_hresult(openSource(d.path,&full,d.stop));
                 d.replaceReader(std::move(full),rate_,channels_);
                 d.sliced=false;
             }
@@ -236,7 +238,7 @@ void PcmReader::seek(double seconds) {
         // can stamp the requested time onto PCM from the start of the page.
         const double preroll=std::max(.2,-static_cast<double>(d.oggOrigin)/second);
         if (d.oggLimit<0 && seconds>preroll && duration_>0)
-            d.oggLimit=oggSeekLimit(d.path,duration_,rate_);
+            d.oggLimit=oggSeekLimit(d.path,duration_,rate_,d.stop);
         const auto start=d.oggLimit<0?seconds:std::min(seconds,d.oggLimit);
         target.hVal.QuadPart=std::llround(std::max(0.,start-preroll)*second);
         if (target.hVal.QuadPart==0) {
@@ -245,7 +247,7 @@ void PcmReader::seek(double seconds) {
             if (d.oggOrigin>0) {
                 // Seeking to zero on a single-page Vorbis stream can skip
                 // the first short block. Start with a fresh source instead.
-                d.replaceReader(openOgg(d.path),rate_,channels_);
+                d.replaceReader(openOgg(d.path,d.stop),rate_,channels_);
                 return;
             }
         } else d.skipTo+=d.oggOrigin;

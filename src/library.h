@@ -366,6 +366,7 @@ public:
     std::optional<Bands>& eqSource();
     Track* current();
     void remove(int id);
+    void clearAlbum(int id);
     void clear();
     void setMode(Mode value);
     std::vector<Row> rows(bool foldGroups=false,PlaylistFilter* filter=nullptr) const;
@@ -381,6 +382,8 @@ public:
     bool save(const std::filesystem::path& file,bool keepRecovery=false);
 private:
     Playlist& insertDefault(Playlist list,size_t preceding);
+    void releaseAlbumData(int id);
+    std::set<std::string> removedCovers_;
     bool loadText(std::istream& in,const std::filesystem::path& file);
     enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist, lineLyrics, cueTracks, lyricFolders, albumFormats };
     PlaylistEncoding playlistEncoding() const;

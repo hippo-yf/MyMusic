@@ -124,7 +124,10 @@ void App::add(Paths paths, int destination, ImportSource source) {
     if (paths.empty()) return;
     Paths songs, folders;
     for (const auto& path : paths) {
-        if (archives::directory(path)) folders.push_back(path);
+        if (archives::directory(path)) {
+            auto first=archives::firstPart(path);
+            folders.push_back(first.empty()?path:first);
+        }
         else if ((isAudio(path) || cue::isSheet(path)) && archives::regular(path))
             songs.push_back(path.lexically_normal());
     }

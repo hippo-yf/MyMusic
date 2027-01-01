@@ -1,4 +1,5 @@
 #include "app.h"
+#include "archive.h"
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
@@ -467,6 +468,7 @@ void App::drawList() {
         return;
     }
     g_.clip(body);
+    std::filesystem::path lastArchive;
     for (int i=ui_.rowAt(body.top,scroll_);i<static_cast<int>(rows_.size());++i) {
         auto r=ui_.row(i,scroll_);
         if (r.top>=list.bottom) break;
@@ -479,9 +481,13 @@ void App::drawList() {
             drawAlbumRow(i,*group);
             continue;
         }
-        requestDetails(entry.group,entry.track);
         const auto& track = group->items[entry.track];
         const bool selected = active && entry.track == group->current;
+        // Painting an album must not start decompressing every visible song.
+        // Explicit metadata sorts are handled by warmCache(), info by the menu.
+        if (!track.requested && group->needsDetails(track) &&
+            (selected || !archives::inside(track.path,&lastArchive)))
+            requestDetails(entry.group,entry.track);
         if (selected || over) g_.fill(r,selected ? t.light : t.hover,10);
         const bool dragging=hover_==Hit{Control::row,i};
         if (dragging && !stacked) grip(g_,r.left+11,r.cy(),t.secondary);

@@ -1,6 +1,9 @@
 // Optional Windows probe. Each run uses an isolated playlist and muted output.
-// Arguments: "play <audio file> [hidden]", "library", "paint", "scroll", "dsp", "catalog", or "folders <parent>".
+// Arguments: "play <audio file> [hidden]", "archive <source>", "decode <source>",
+// "library", "paint", "scroll", "dsp", "catalog", or "folders <parent>".
 #include "app.h"
+#include "archive.h"
+#include "pcm_reader.h"
 #include "fir.h"
 #include <cmath>
 #include <psapi.h>
@@ -17,6 +20,7 @@ struct Sample {
     ULONGLONG cpu{},cycles{};
     IO_COUNTERS io{};
     PROCESS_MEMORY_COUNTERS_EX mem{};
+    archives::CacheInfo cache=archives::cacheInfo();
     Sample(){
         auto p=GetCurrentProcess();
         FILETIME c{},e{},k{},u{};
@@ -38,6 +42,12 @@ struct Sample {
           <<" peak_ws_mib="<<after.mem.PeakWorkingSetSize/1048576.
           <<" read_bytes="<<after.io.ReadTransferCount-io.ReadTransferCount
           <<" written_bytes="<<after.io.WriteTransferCount-io.WriteTransferCount
+          <<" ws_mib="<<after.mem.WorkingSetSize/1048576.
+          <<" cache_mib="<<after.cache.bytes/1048576.
+          <<" checkpoints_mib="<<after.cache.checkpointBytes/1048576.
+          <<" loaded_mib="<<(after.cache.loaded-cache.loaded)/1048576.
+          <<" hits="<<after.cache.hits-cache.hits
+          <<" evictions="<<after.cache.evictions-cache.evictions
           <<" clock="<<clocks<<" spectrum="<<plots<<" draws="<<draws<<std::endl;
     }
 };
@@ -131,6 +141,95 @@ public:
         pump(1200);
         pause.end("paused",clocks,plots,draws);
         a.stop();
+    }
+    void archive(const fs::path& root,bool decode) {
+        auto& lib=a.lib_;
+        lib.session.showSpectrum=true;
+        lib.match.enabled=false;
+        if (!decode) {
+            pump(250);
+            Sample idle;
+            pump(1000);
+            idle.end("idle");
+        }
+        Sample scan;
+        auto files=collectAudio({root});
+        if (files.empty()) throw std::runtime_error("no tracks");
+        std::sort(files.begin(),files.end());
+        if (decode) {
+            // A fresh process: measure all frames at full speed without
+            // playback timers or UI, after the directory has been indexed.
+            Sample full;
+            PcmReader input(files.back());
+            std::array<float,PcmReader::blockBytes/sizeof(float)> block;
+            uint64_t samples=0;
+            while (auto n=input.read(block,{})) samples+=n;
+            if (!input.atEnd() || !samples || std::abs(samples/double(input.channels())/input.rate()-input.duration())>.05)
+                throw std::runtime_error("incomplete decode");
+            full.end("decode");
+            return;
+        }
+        scan.end("scan");
+        auto& album=lib.defaultAlbum();
+        album.append(files);
+        lib.activeId=lib.defaultId;
+        album.select(album.size()-1);
+        a.rebuild(false);
+        if (!lib.current() || !samePath(lib.current()->path,files.back())) throw std::runtime_error("track order");
+        auto progress=[&](double target) {
+            auto until=GetTickCount64()+60000;
+            do {
+                pump(1);
+                auto state=a.player_.state();
+                if (state.gain!=0.) throw std::runtime_error("nonzero playback gain");
+                if (!a.opening_ && state.playing && state.queuedBytes && state.seconds>=target+.01 &&
+                    state.seconds<target+1.0) return;
+            } while (GetTickCount64()<until);
+            throw std::runtime_error("no playback progress");
+        };
+        Sample open;
+        a.openCurrent(true);
+        progress(0);
+        open.end("first");
+        const double duration=a.player_.state().duration;
+        if (duration<30) throw std::runtime_error("expected a long last track");
+        Sample settle;
+        pump(600);
+        settle.end("settle");
+        clocks=plots=draws=0;
+        const auto position=a.player_.state().seconds;
+        Sample playing;
+        pump(4000);
+        playing.end("play",clocks,plots,draws);
+        if (draws<5 || a.player_.state().seconds<position+3.8) throw std::runtime_error("playback stalled");
+        a.toggle();
+        pump(200);
+        Sample paused;
+        pump(1000);
+        if (a.player_.state().playing) throw std::runtime_error("pause failed");
+        paused.end("pause");
+        a.toggle();
+        pump(150);
+        auto jump=[&](const char* name,double target) {
+            Sample move;
+            a.seek(target);
+            progress(target);
+            move.end(name);
+        };
+        jump("near",a.player_.state().seconds-.25);
+        jump("far",duration*.85);
+        jump("back",duration*.2);
+        jump("repeat",duration*.85);
+        if (files.size()>1) {
+            Sample change;
+            a.playGroup(lib.activeId,0);
+            progress(0);
+            change.end("switch");
+        }
+        Sample stop;
+        a.stop();
+        pump(250);
+        stop.end("stop");
     }
     void folders(const fs::path& root) {
         auto& lib=a.lib_;
@@ -345,7 +444,7 @@ int wmain(int argc,wchar_t** argv) {
     // Windows suppresses invalidations for a hidden HWND. Give playback
     // a paintable tool window outside the virtual screen with zero opacity.
     // Do not steal focus or expose a taskbar button during measurement.
-    const bool playback=argc>=3 && std::wstring_view(argv[1])==L"play";
+    const bool playback=argc>=3 && (std::wstring_view(argv[1])==L"play" || std::wstring_view(argv[1])==L"archive");
     const bool scroll=std::wstring_view(argv[1])==L"scroll";
     const DWORD style=WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT;
     HWND w=CreateWindowExW(playback||scroll?style:0,L"STATIC",L"",WS_POPUP,
@@ -360,6 +459,8 @@ int wmain(int argc,wchar_t** argv) {
     try{
         ViewTest probe(w);
         if(std::wstring_view(argv[1])==L"library")probe.library();
+        else if(argc==3 && std::wstring_view(argv[1])==L"archive")probe.archive(fs::absolute(argv[2]),false);
+        else if(argc==3 && std::wstring_view(argv[1])==L"decode")probe.archive(fs::absolute(argv[2]),true);
         else if(scroll)probe.scroll();
         else if(std::wstring_view(argv[1])==L"paint")probe.paint();
         else if(std::wstring_view(argv[1])==L"dsp")dsp();
