@@ -16,7 +16,7 @@ void Layout::positionRows(float offset) {
     if (playingRow<0 || !hasList() || trackNumber.width()<=0) return;
     if (offset>=playingRow*rowHeight) frozenRow=playingRow;
     const auto r=row(playingRow,offset);
-    const float y=stackedRows()?r.top+rowHeight/4:r.cy();
+    const float y=stackedHeaders?r.top+rowHeight/4:r.cy();
     trackNumber.top=y-11;
     trackNumber.bottom=y+11;
     if (trackNumber.top<list.bottom) {
@@ -48,11 +48,17 @@ Rect Layout::row(int index, float offset) const {
 
 Rect Layout::groupButton(Control control,int index,float offset) const {
     const auto r=row(index,offset);
-    const float step=r.width()<355?31.f:36.f;
+    const float step=stackedHeaders || r.width()>=355?32.f:29.f;
     const int slot=control==Control::groupMore?0:control==Control::groupSort?1:
                    control==Control::groupAdd?2:3;
-    if (stackedRows()) return box(r.right-22-slot*36,r.top+rowHeight*.75f,36,rowHeight*.5f);
-    return box(r.right-24-slot*step,r.cy(),step,38);
+    const float y=stackedHeaders?r.top+rowHeight*.75f:r.cy();
+    return box(r.right-22-slot*step,y,step,stackedHeaders?rowHeight*.5f:38.f);
+}
+
+float Layout::countRight() const {
+    // Leave a fixed slot for the funnel so counts never shift between rows.
+    const float edge=stackedHeaders?list.right-8:groupButton(Control::groupPlay,0,0).left-4;
+    return edge-filterMarkSpace;
 }
 
 Rect Layout::frequencyBox(int index) const {
@@ -76,13 +82,14 @@ Rect Layout::spectrumPlot(int bands,bool compact) const {
 }
 
 void Layout::arrange(float w, float h, int count, bool compact, Panel open, const Session& session,
-                     int eqBands,int presetCount,int lyricRows,bool searching,const Playlist* playingAlbum,bool curveMode,
+                     int eqBands,int presetCount,int lyricRows,bool searching,TrackCount playingCount,bool curveMode,
                      bool detached) {
     using enum Control;
     width = w;
     height = h;
     bounds = {};
     frozenRow=-1;
+    stackedHeaders=false;
     trackNumber={};
     list = {};
     sideLyrics=!compact && !session.playlistHidden() && session.lyricsPane;
@@ -361,15 +368,15 @@ void Layout::arrange(float w, float h, int count, bool compact, Panel open, cons
             }
             b[searchClear]=box(b[searchBox].right-17,b[searchBox].cy(),30,30);
         }
-        if (playingAlbum) {
-            // The numerator is a text link within the normal album count.
-            const auto playButton=groupButton(groupPlay,0,0);
-            const float right=stackedRows()?list.right-10:playButton.left-6;
-            const float font=countSize(playingAlbum->size());
-            const float digit=font*.6f;
-            const float suffix=font*.45f+digit*std::to_wstring(playingAlbum->size()).size();
-            const float number=2+digit*std::to_wstring(playingAlbum->current+1).size();
-            trackNumber={right-suffix-number,0,right-suffix,0};
+        stackedHeaders=stackedRows();
+        if (playingCount.total) {
+            // Keep the button row stable, but locate the clickable digits
+            // using the actual bold run in the user's font.
+            const auto digits=std::to_wstring(playingCount.total).size();
+            const float reserve=countSize(playingCount.total)*(.38f+1.15f*digits)+2;
+            if (countRight()-reserve<list.left+64) stackedHeaders=true;
+            const float start=countRight()-playingCount.width;
+            trackNumber={start,0,start+playingCount.numerator,0};
         }
         // Keep the thumb's mapping continuous when a header sticks or releases.
         if (scrollLimit(count)>0) b[scrollbar]={w-(tightList?12:15),list.top,w-3,list.bottom};
@@ -570,7 +577,7 @@ void App::layout() {
     const bool wasSideLyrics=ui_.sideLyrics;
     ui_.arrange(r.right/scale_, r.bottom/scale_, static_cast<int>(rows_.size()), mini_, panel_,lib_.session,
                 lib_.gains.size(),static_cast<int>(lib_.userPresets.size()),lyricRows(),searchEdit_!=nullptr,
-                currentAlbumRow(),eqCurveMode_,floating_.window!=nullptr);
+                currentCount(),eqCurveMode_,floating_.window!=nullptr);
     if (wasSideLyrics!=ui_.sideLyrics) {
         resetLyricPage();
         if (ui_.sideLyrics) revealLyricHeader();
@@ -609,6 +616,12 @@ const Playlist* App::currentAlbumRow() {
         return nullptr;
     const auto album=lib_.active();
     return album && album->valid(album->current)?album:nullptr;
+}
+
+TrackCount App::currentCount() {
+    const auto album=currentAlbumRow();
+    if (!album) return {};
+    return g_.measureTrackCount(album->current+1,album->size(),Layout::countSize(album->size()));
 }
 
 void App::updateRows() {

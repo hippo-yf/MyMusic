@@ -22,28 +22,38 @@ enum class Control {
     eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
     color, themePage, fontPage, fontChinese, fontEnglish, fontScroll, fontDefaults, fontSearch, fontClear,
     hotkeyField, hotkeySwitch, hotkeyReset, hotkeyDefaults,
-    choice, sortAsc, sortDesc, lyricSize, lyricSpacing, lyricTiming, mistDensity, mistSpeed,
+    choice, sortAsc, sortDesc, lyricSize, lyricSpacing, lyricTiming, lyricMode, mistDensity, mistSpeed,
     projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
-    browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine
+    browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine,
+    addLyricFolder, lyricFolderRow, lyricFolderUp, lyricFolderDown, removeLyricFolder, formatChoice
 };
-enum class Panel { none, rate, eq, colors, fonts, volume, spectrum, hotkeys, commands, confirm, info, about, edit, picker };
+enum class Panel { none, rate, eq, colors, fonts, volume, spectrum, hotkeys, commands, confirm, info, about, edit, picker, formats };
 inline constexpr std::array sortIcons{Icon::letter,Icon::number,Icon::fileSize,Icon::calendar,Icon::artist,Icon::album,Icon::clock,Icon::shuffle};
 static_assert(sortIcons.size()==sortNames.size());
 std::wstring sortLabel(TrackSort order);
-enum class Action { start, details, sortNumbers, sortAlbum, refreshAlbum, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
+enum class Action { start, details, sortNumbers, sortAlbum, refreshAlbum, filterFormats, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
                     togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset, discardExit,
-                    chooseLyrics, automaticLyrics, reloadLyrics, lyricSize, lyricSpacing, lyricTiming, mistDensity, mistSpeed };
+                    chooseLyrics, automaticLyrics, reloadLyrics, lyricFolders, lyricSize, lyricSpacing, lyricTiming, lyricMode, mistDensity, mistSpeed };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
     static constexpr float sortHeader=42;
     Row row{};
     Point anchor{};
     std::filesystem::path trackPath;
+    unsigned trackNumber{};
+    bool matches(const Track& t) const {return trackNumber==t.trackNumber() && samePath(trackPath,t.path);}
+    bool matchesCurrent(Library& library) const {
+        const auto track=library.current();
+        return row.group==library.activeId && track && matches(*track);
+    }
     std::vector<Option> options;
     int highlight=-1;
     Action action{};
     std::wstring title, message;
     Paths dropped;
+    ImportFilter formats;
+    ImportFilter::Counts formatCounts{};
+    bool showFormatFocus{};
     bool descending{};
     struct PresetTarget {
         int album{},index{};
@@ -56,9 +66,16 @@ struct Popup {
     }
 };
 struct Picker {
+    enum class Mode { music, lyricFile, lyricFolders, addFolder };
+    Mode mode=Mode::music;
+    Paths lyricFolders;
+    bool managing() const {return mode==Mode::lyricFolders;}
+    float stride(Rect list) const {return managing() && list.width()<300?50.f:rowHeight;}
+    bool adding() const {return mode==Mode::addFolder;}
+    bool singleFile() const {return mode==Mode::lyricFile;}
     static constexpr float rowHeight=35;
     int destination{},anchor=-1,cursor=-1;
-    bool loading{},recursive{},lyricsOnly{};
+    bool loading{},recursive{};
     float scroll{},grab{};
     std::filesystem::path folder;
     std::vector<BrowserEntry> entries,places;
@@ -229,18 +246,21 @@ struct Layout {
     // The playing header stays in the album order. Only its screen position
     // sticks to the top edge once it would otherwise be scrolled out.
     int playingRow=-1, frozenRow=-1;
+    bool stackedHeaders{};
     Rect trackNumber{};
     float scrollLimit(int count) const;
     void positionRows(float offset);
     Rect scrollArea() const;
     int rowAt(float y,float offset) const;
     Rect row(int index, float offset) const;
-    static float countSize(int total) { return total>=100000?10.f:12.f; }
+    static float countSize(int total) { return total>=100000?10.f:total>=10000?12.f:14.f; }
+    static constexpr float filterMarkSpace=16;
+    float countRight() const;
     Rect groupButton(Control control,int index,float offset) const;
     Rect spectrumPlot(int bands,bool compact) const;
     void arrange(float width, float height, int count, bool mini, Panel open, const Session& session,
                  int eqBands=Bands::initial,int presetCount=0,int lyricRows=0,bool searching=false,
-                 const Playlist* playingAlbum=nullptr,bool curveMode=false,bool detached=false);
+                 TrackCount playingCount={},bool curveMode=false,bool detached=false);
     void arrangeTools(Panel open,int eqBands,int presetCount,bool curveMode,bool detached);
 };
 
@@ -312,11 +332,18 @@ private:
     bool started_{},closing_{},restoreMax_{};
     static constexpr UINT openLaunch=WM_APP+11,skipFailed=WM_APP+12;
     std::deque<Paths> launches_;
+    uint64_t importSerial_{},singlesClearedThrough_{};
+    std::map<uint64_t,int> pendingImports_; // Request to destination album, 0 for top-level imports.
     size_t warmGroup_{}, warmTrack_{};
     bool warming_{};
     std::vector<Row> rows_;
     std::filesystem::path statePath_;
     Player::State playback_;
+    AudioRange cueRun_{};
+    double cueOffset_{};
+    Player::State playbackState();
+    void armCueBoundary();
+    void advanceCue();
     spectrum::Display spectrum_;
     spectrum::Marker playingBars_{},paintedBars_{};
     bool spectrumRunning_{};
@@ -349,8 +376,8 @@ private:
     bool wheelTiming_{};
     bool showWheelVolume_{};
     std::set<int> adding_;
-    std::map<int,std::vector<FolderSource>> pendingPlay_;
     std::filesystem::path anchor_;
+    AudioRange anchorRange_{};
     bool waitingLevel_{};
     void toggleMatch();
     void scheduleLevels();
@@ -393,7 +420,8 @@ private:
     void closeFloating();
     void positionEditor(bool moveOnly=false);
     static constexpr UINT_PTR clockTimer = 1, tipTimer = 2, noticeTimer = 3, cacheTimer=4, dragTimer=5, spectrumTimer=6,
-                              lyricTimer=7,sortTimer=8,volumeTimer=9,lyricHeaderTimer=11,mistTimer=12;
+                              lyricTimer=7,sortTimer=8,volumeTimer=9,lyricHeaderTimer=11,mistTimer=12,
+                              coverDelayTimer=13,coverRetryTimer=14;
 
     void refresh() {
         InvalidateRect(window_,nullptr,FALSE);
@@ -434,6 +462,7 @@ private:
     void updateRows();
     bool emptyResults() const { return filter_.active()?!filter_.total:rows_.empty(); }
     const Playlist* currentAlbumRow();
+    TrackCount currentCount();
     void locateCurrentTrack();
     void openSearch();
     void closeSearch();
@@ -474,6 +503,10 @@ private:
     void saveCopyAndClose();
     void restoreSession();
     void drawPopup();
+    Hit formatHit(Point p) const;
+    void drawFormats();
+    void formatKey(UINT code);
+    void toggleFormat(int index);
     void prepareInfo();
     void drawInfo();
     void copySelection();
@@ -491,12 +524,19 @@ private:
     void pickerSelect(int index,bool extend,bool toggle);
     void choosePaths(bool currentFolder=false);
     void popupKey(UINT code);
-    void openPicker(int destination,bool lyricsOnly=false);
+    void openPicker(int destination,Picker::Mode mode=Picker::Mode::music);
+    void showLyricFolders(Paths folders,int selected=0);
+    void changeLyricFolder(Hit hit);
+    Hit lyricFolderHit(Point point) const;
+    void drawLyricFolders();
     void popupClick(Hit hit);
     static constexpr UINT editEnter=WM_APP+6,editEsc=WM_APP+7,editBlur=WM_APP+15;
     void updateCover();
+    void requestCover(bool reload=false,bool canRetry=true);
     lyrics::Sheet lyrics_;
     std::filesystem::path lyricTrack_;
+    int lyricAlbum_{};
+    unsigned lyricNumber_{};
     int lyricBrowse_=-1,lyricDelay_{};
     bool lyricLoading_{};
     int64_t lyricPaintTime_{};
@@ -554,13 +594,14 @@ private:
     int lyricRowAt(Point point) const;
     int lyricRows();
     void toggleLyrics();
-    void loadLyrics(std::optional<std::filesystem::path> selected=std::nullopt);
+    void loadLyrics(std::optional<std::filesystem::path> selected=std::nullopt,bool refreshIndex=false);
     void saveLyrics(std::filesystem::path path,int delay);
     void drawLyrics();
     bool lyricsChanged();
     void adjustLyrics(int delay);
     int64_t lyricTime();
-    lyrics::Highlight lyricHighlight(int index,int64_t time);
+    double lyricOrigin();
+    lyrics::Highlight lyricProgress(int index,int64_t time);
     int lyricCenter(int64_t time) const;
     void scrollLyrics(int steps);
     void clickLyrics();
@@ -569,6 +610,8 @@ private:
     void lyricAction(Action action);
     enum class ImportSource { picker, drop, open };
     void add(Paths paths, int destination = 0, ImportSource source = ImportSource::picker);
+    void finishAdd(Paths songs,Paths folders,int destination,ImportSource source,
+                   std::vector<Imports::Sheet> sheets,bool autoplay);
     std::wstring defaultAlbumLabel();
     void choose(bool folder, int destination = 0);
     void nameGroup(int id = 0);
@@ -617,8 +660,9 @@ private:
     void reveal(int index);
     float maxScroll() const;
     Rect scrollThumb() const;
+    Hit hoverHit(Point point,bool onFloating=false);
     Hit hit(Point point,bool onFloating=false);
-    Hit cursorHit() { return hit(cursor_,floating_.cursorInside); }
+    Hit cursorHit() { return hoverHit(cursor_,floating_.cursorInside); }
     void cancelPress();
     void mouseMove(Point point,bool onFloating=false);
     void click(Hit button);

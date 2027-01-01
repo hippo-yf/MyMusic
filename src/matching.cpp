@@ -33,7 +33,8 @@ void App::toggleMatch() {
             if (item->level.audible()) match.reference=item->level.rms;
             else if (needsScan(*item)) {
                 anchor_=item->path;
-                meter_.request(item->path,stamp(*item));
+                anchorRange_=item->range();
+                meter_.request(item->path,stamp(*item),item->range());
             }
         }
     }
@@ -48,14 +49,14 @@ void App::scheduleLevels() {
     if (!lib_.match.enabled || !anchor_.empty() || !player_.active() || !lib_.current()) return;
     const auto& item=*lib_.current();
     if (needsScan(item)) {
-        if (!lib_.match.reference) anchor_=item.path;
-        meter_.request(item.path,stamp(item));
+        if (!lib_.match.reference) {anchor_=item.path;anchorRange_=item.range();}
+        meter_.request(item.path,stamp(item),item.range());
         return;
     }
     // Use the decoder's actual end of stream, independent of estimated duration,
     // playback speed or a previous seek. A paused graph does not need lookahead.
-    const auto state=player_.state();
-    if (opening_ || !state.playing || !state.lastBlock) {
+    const auto state=playbackState();
+    if (opening_ || !state.playing || (!state.lastBlock && !item.part)) {
         meter_.cancel();
         return;
     }
@@ -66,7 +67,7 @@ void App::scheduleLevels() {
     if (list->mode!=Mode::repeat && list->mode!=Mode::shuffle && list->valid(next)) {
         const auto& track=list->items[next];
         if (needsScan(track) && !track.unavailable) {
-            meter_.request(track.path,stamp(track));
+            meter_.request(track.path,stamp(track),track.range());
             return;
         }
     }
@@ -78,7 +79,7 @@ void App::finishOpen() {
     if (!opening_ || !player_.active() || !item) return;
     auto& match=lib_.match;
     if (match.enabled) {
-        if (!anchor_.empty() && !samePath(anchor_,item->path)) {
+        if (!anchor_.empty() && (!samePath(anchor_,item->path) || anchorRange_!=item->range())) {
             // A quick skip must not replace the reference while it is being read.
             waitingLevel_=true;
             refresh();
@@ -86,8 +87,8 @@ void App::finishOpen() {
         }
         if (needsScan(*item)) {
             // Only the reference track can start before its own measurement ends.
-            if (!match.reference) anchor_=item->path;
-            meter_.request(item->path,stamp(*item));
+            if (!match.reference) {anchor_=item->path;anchorRange_=item->range();}
+            meter_.request(item->path,stamp(*item),item->range());
             if (match.reference>0) {
                 waitingLevel_=true;
                 refresh();
@@ -101,7 +102,8 @@ void App::finishOpen() {
     setRate(lib_.rate);
     applyVolume();
     setBands(lib_.gains);
-    playback_=player_.state();
+    playback_=playbackState();
+    armCueBoundary();
     if (playback_.duration>0 && playback_.duration!=item->duration) {
         item->duration=playback_.duration;
         if (lib_.active()->sorting.field==SortField::duration) queueMetadataSort(*lib_.active());
@@ -120,22 +122,24 @@ void App::finishOpen() {
 void App::levelReady() {
     const auto result=meter_.take();
     if (!result || !lib_.match.enabled) return;
-    bool reference=!anchor_.empty() && samePath(anchor_,result->path);
+    bool reference=!anchor_.empty() && samePath(anchor_,result->path) && anchorRange_==result->range;
     if (result->changed) {
         // Never apply a partial measurement if the file was rewritten mid-scan.
-        if (reference) meter_.request(result->path);
+        if (reference) meter_.request(result->path,{},result->range);
         else scheduleLevels();
         return;
     }
     auto store=[&](Playlist& list) {
         for (auto& track:list.items) {
-            if (!samePath(track.path,result->path)) continue;
+            if (!samePath(track.path,result->path) || track.range()!=result->range) continue;
             if (track.modified && stamp(track)!=result->stamp) {
                 // Discard late results from a replaced file, even if its
                 // original decode had finished before the UI received it.
                 if (fileStamp(track.path)!=result->stamp) continue;
-                if (track.updateStamp(result->stamp))
+                if (track.updateStamp(result->stamp)) {
                     requestDetails(list.id,static_cast<int>(&track-list.items.data()));
+                    if (&track==lib_.current()) requestCover();
+                }
             }
             track.level=result->level;
             track.levelFailed=!result->level.measured();

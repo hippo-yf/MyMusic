@@ -171,8 +171,10 @@ public:
         app.statePath_=dir/L"folders.playlist";
         app.start({album});
         auto& lib=app.lib_;
-        wait([&]{return app.adding_.empty() && !app.pendingTags_ && lib.current();},"launch with folder");
-        wait([&]{return app.playing() && !app.opening_;},"folder launch starts playback");
+        wait([&]{return app.adding_.empty() && !app.pendingTags_;},"launch with folder");
+        require(!app.opening_ && !app.playing() && !app.player_.active(),"folder launch must not start playback");
+        app.toggle();
+        wait([&]{return app.playing() && !app.opening_ && lib.current();},"manual play after folder launch");
         app.stop();
         lib.current()->title=L"文件内的旧标题";
         require(lib.current()->displayName()==L"第2集","show filename even with stale tags");

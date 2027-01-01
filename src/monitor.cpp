@@ -10,18 +10,42 @@ void Monitor::follow(const Library& library) {
     auto followList=[&](const Playlist& list) {
         if (!list.hasSources()) return;
         Source source{list.id,list.folders,{}};
-        for (const auto& track:list.items)
-            if (!list.linked(track.path)) source.singles.push_back({track.path,track.fileId});
+        source.formats=list.formats;
+        std::set<std::filesystem::path,PathLess> images;
+        auto add=[&](const Track& track) {
+            // A linked folder supplies its own current list of sheets.
+            // Reinserting old names would mask deletions on every rescan.
+            if (track.part && cue::isSheet(track.part->sheet) && !list.linked(track.part->sheet))
+                source.sheets.insert(track.part->sheet);
+            if (!list.linked(track.path) && (!track.part || images.insert(track.path).second))
+                source.singles.push_back({track.path,track.fileId});
+        };
+        for (const auto& track:list.items) add(track);
+        for (const auto& entry:list.filteredOut) add(entry.track);
         next.push_back(std::move(source));
     };
     for (const auto& list:library.groups) followList(list);
     std::lock_guard lock(mutex_);
     sources_=std::move(next);
+    pendingFormats_.clear();
     for (const auto& result:ready_) if (result.manual) requested_.insert(result.id);
     ready_.clear();
     ++revision_;
     if (!sources_.empty() && !thread_.joinable())
         thread_=std::jthread([this](std::stop_token stop){run(stop);});
+    signal_.notify_one();
+}
+
+void Monitor::setFormats(int id,ImportFilter formats) {
+    // The directories being watched haven't changed. Rescan only this
+    // album, carrying forward any manual refresh awaiting delivery.
+    std::lock_guard lock(mutex_);
+    pendingFormats_[id]=formats;
+    std::erase_if(ready_,[&](const Snapshot& result) {
+        if (result.id!=id) return false;
+        if (result.manual) requested_.insert(id);
+        return true;
+    });
     signal_.notify_one();
 }
 
@@ -61,6 +85,7 @@ struct Watch {
 void Monitor::run(std::stop_token stop) {
     using namespace std::chrono_literals;
     std::map<fs::path,Watch,PathLess> watches;
+    std::map<int,Snapshot::FileMap> withoutSheets;
     std::vector<Source> sources;
     // Native waits work beyond MAXIMUM_WAIT_OBJECTS. The callback only
     // wakes this thread. This thread owns the handles and all scanning.
@@ -79,7 +104,7 @@ void Monitor::run(std::stop_token stop) {
         bool rebuild=false;
         {
             std::unique_lock lock(mutex_);
-            auto requested=[&]{return version!=revision_ || !requested_.empty();};
+            auto requested=[&]{return version!=revision_ || !requested_.empty() || !pendingFormats_.empty();};
             auto wake=[&]{return requested() || notified_;};
             if (watches.empty()) signal_.wait(lock,stop,wake);
             else {
@@ -97,6 +122,15 @@ void Monitor::run(std::stop_token stop) {
                 version=revision_;
                 sources=std::move(sources_);
                 rebuild=true;
+            }
+            if (!pendingFormats_.empty()) {
+                for (auto& source:sources) {
+                    auto it=pendingFormats_.find(source.id);
+                    if (it==pendingFormats_.end()) continue;
+                    source.formats=it->second;
+                    dirty.insert(source.id);
+                }
+                pendingFormats_.clear();
             }
         }
         // Never join a pending wait callback while holding mutex_.
@@ -117,8 +151,14 @@ void Monitor::run(std::stop_token stop) {
                     w.tracksFiles=true;
                     w.groups.insert(s.id);
                 }
+                for (const auto& sheet:s.sheets) {
+                    auto& w=watches[sheet.parent_path()];
+                    w.tracksFiles=true;
+                    w.groups.insert(s.id);
+                }
             }
         }
+        if (rebuild) std::erase_if(withoutSheets,[&](const auto& item){return !dirty.contains(item.first);});
         const bool check=!rebuild && Clock::now()>=maintenance;
         poll=false;
         bool offline=false;
@@ -170,11 +210,15 @@ void Monitor::run(std::stop_token stop) {
             Snapshot data;
             data.id=source.id;
             data.manual=manual.contains(source.id);
-            source.scan(data,directories,stop);
+            source.scan(data,directories,withoutSheets[source.id],stop);
             if (stop.stop_requested()) return;
             std::lock_guard lock(mutex_);
             if (revision_!=version) {requested_.merge(manual);break;}
             manual.erase(source.id);
+            if (pendingFormats_.contains(source.id)) {
+                if (data.manual) requested_.insert(source.id);
+                continue;
+            }
             ready_.push_back(std::move(data));
             if (ready_.size()==1) PostMessageW(window_,changed,0,0);
         }

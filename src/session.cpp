@@ -188,14 +188,55 @@ void App::requestDetails(int id,int index,bool showInfo) {
     ++pendingTags_;
     const auto path=item.path;
     const FileStamp stamp{item.modified,item.info.bytes};
+    if (item.part) {
+        // All virtual tracks share one file header. Keep their CUE tags and
+        // individual durations even when the underlying tags arrive later.
+        for (auto& other:list->items)
+            if (other.part && samePath(other.path,path)) other.requested=true;
+        imports_.details(path,{},[this,id,path,stamp](Details info) {
+            --pendingTags_;
+            if (auto group=lib_.find(id)) {
+                int retry=-1;
+                for (auto& track:group->items) {
+                    if (!track.part || !samePath(track.path,path)) continue;
+                    track.requested=false;
+                    const FileStamp current{track.modified,track.info.bytes};
+                    const FileStamp read{info.modified,info.info.bytes};
+                    if (current.modified && current!=stamp && current!=read) {
+                        retry=int(&track-group->items.data());
+                        continue;
+                    }
+                    track.unavailable=!info.modified;
+                    if (!info.modified) continue;
+                    if (track.modified && track.updateStamp(read) && &track==lib_.current()) requestCover();
+                    if (track.artist.empty()) track.artist=info.artist;
+                    track.info=info.info;
+                    track.modified=info.modified;
+                    track.cached=true;
+                    if (info.seconds>0) track.duration=track.partDuration(info.seconds);
+                }
+                if (retry>=0) requestDetails(id,retry);
+                warming_=true;
+                queueMetadataSort(*group);
+                if (filter_.active() && !searchDirty_) {
+                    searchDirty_=true;
+                    SetTimer(window_,sortTimer,180,nullptr);
+                }
+                refresh();
+            }
+            warmCache();
+        });
+        return;
+    }
     imports_.details(path,item.cached?stamp:FileStamp{},[this,id,index,path,stamp,showInfo](Details info) {
         --pendingTags_;
         if (auto group=lib_.find(id)) {
             // The index usually survives the read. Look up by path only if
             // the playlist was rearranged while this request was in flight.
-            auto it=group->valid(index) && samePath(group->items[index].path,path)?
+            auto matches=[&](const Track& t){return !t.part && samePath(t.path,path);};
+            auto it=group->valid(index) && matches(group->items[index])?
                 group->items.begin()+index:
-                std::find_if(group->items.begin(),group->items.end(),[&](auto& t){return samePath(t.path,path);});
+                std::find_if(group->items.begin(),group->items.end(),matches);
             if (it!=group->items.end()) {
                 auto& track=*it;
                 track.requested=false;
@@ -206,10 +247,11 @@ void App::requestDetails(int id,int index,bool showInfo) {
                 } else if (!info.modified) track.unavailable=true;
                 else {
                     track.unavailable=false;
+                    const bool replaced=track.modified && current!=FileStamp{info.modified,info.info.bytes};
                     if (!info.albumOnly) {
                         // A replacement can be detected by a tag request
                         // before the directory monitor reports the new stamp.
-                        if (track.cached) track.updateStamp({info.modified,info.info.bytes});
+                        if (replaced) track.updateStamp({info.modified,info.info.bytes});
                         if (info.title.empty()) track.useFilename();
                         else track.setTitle(std::move(info.title));
                         track.artist=std::move(info.artist);
@@ -219,6 +261,7 @@ void App::requestDetails(int id,int index,bool showInfo) {
                         if (track.duration<=0) track.duration=info.seconds;
                     }
                     track.setAlbum(std::move(info.album),it==group->items.begin()?nullptr:&it[-1]);
+                    if (replaced && &track==lib_.current()) requestCover();
                     if (filter_.active() && !searchDirty_) {
                         searchDirty_=true;
                         SetTimer(window_,sortTimer,180,nullptr);
@@ -317,42 +360,68 @@ void App::updateCaption() {
 }
 
 void App::updateCover() {
-    imports_.cancelCover();
     updateCaption();
     loadLyrics();
+    if (auto item=lib_.current();item && !item->unavailable)
+        requestDetails(lib_.activeId,lib_.active()->current,true);
+    requestCover();
+}
+
+void App::requestCover(bool reload,bool canRetry) {
+    imports_.cancelCover();
+    KillTimer(window_,coverDelayTimer);
+    KillTimer(window_,coverRetryTimer);
     auto item=lib_.current();
     if (!item) {
         g_.changeCover({});
         return;
     }
-    const int id=lib_.activeId;
-    if (!item->unavailable) requestDetails(id,lib_.active()->current,true);
-    // Keep the same album's decoded artwork. Read other cache files on
-    // the worker, except for legacy inline data tied to the migration.
-    if (g_.showingCover(item->coverKey())) return;
+    const bool showing=g_.showingCover(item->coverKey());
+    reload=reload && !item->unavailable;
+    if (showing && !reload) return;
     if (item->storedCover.length) {
         auto image=lib_.coverFor(*item);
-        if (image.empty()) item->coverKnown=false;
-        g_.changeCover(std::move(image));
-    } else g_.changeCover({});
-    if (item->coverKey().empty() && (item->coverKnown || item->unavailable)) return;
+        if (!image.empty()) {g_.changeCover(std::move(image));return;}
+        item->coverKnown=false;
+    }
+    if (item->coverKey().empty() && (item->unavailable || (!reload && item->coverKnown))) {
+        g_.changeCover({});
+        return;
+    }
+    // Avoid a landscape flash on a fast cache hit, but never leave the
+    // previous song's picture up for the duration of a slow disk read.
+    if (!showing && g_.hasCover()) SetTimer(window_,coverDelayTimer,150,nullptr);
     const auto path=item->path;
     const FileStamp stamp{item->modified,item->info.bytes};
-    imports_.cover(item->unavailable?std::filesystem::path{}:path,statePath_,item->coverKey(),
-                   [this,path,id,stamp](ImageBytes jpeg,std::string key) {
+    imports_.cover(item->unavailable?std::filesystem::path{}:path,statePath_,reload?std::string{}:item->coverKey(),
+                   [this,path,id=lib_.activeId,stamp,canRetry,showing](CoverResult result) {
         auto group=lib_.active();
         auto current=lib_.current();
         if (!current || group->id!=id || !samePath(current->path,path) ||
             (stamp.modified && stamp!=FileStamp{current->modified,current->info.bytes})) return;
-        const bool hit=!key.empty() && key==current->coverKey();
-        if (!hit) {
+        KillTimer(window_,coverDelayTimer);
+        const bool cached=!result.key.empty();
+        if (cached && result.key!=current->coverKey()) {
             current->storedCover={};
             const auto previous=group->current?&group->items[group->current-1]:nullptr;
-            current->setCoverKey(std::move(key),previous);
+            current->setCoverKey(std::move(result.key),previous);
             SetTimer(window_,cacheTimer,1800,nullptr);
         }
-        current->coverKnown=!current->coverKey().empty() || (jpeg.empty() && !current->unavailable);
-        g_.changeCover(std::move(jpeg),current->coverKey());
+        // A missing cache file on an offline drive must not erase its key.
+        // Never cache a failure or a sidecar as a confirmed absence.
+        current->coverKnown=!current->coverKey().empty() || (!result.failed && result.jpeg.empty());
+        if (current->part && current->coverKnown) {
+            for (auto& track:group->items) {
+                if (&track==current || !track.part || !samePath(track.path,path)) continue;
+                track.coverId=current->coverId;
+                track.storedCover=current->storedCover;
+                track.coverKnown=true;
+            }
+        }
+        if (result.failed && canRetry && !current->unavailable && !showing)
+            SetTimer(window_,coverRetryTimer,2000,nullptr);
+        if (showing && result.jpeg.empty()) return;
+        g_.changeCover(std::move(result.jpeg),cached?std::string_view(current->coverKey()):std::string_view{});
         refreshSurface(false);
     });
 }
@@ -370,42 +439,39 @@ void App::refreshGroup(int id) {
 }
 
 void App::changed() {
-    bool update=false, watch=false;
-    Row start;
+    bool update=false, watch=false, filterMarkChanged=false;
     for (auto& data:monitor_.drain()) {
         auto list=lib_.find(data.id);
         if (!list) continue;
         const auto previous=lib_.current();
         const bool active=previous && lib_.activeId==list->id;
         const auto oldPath=active?previous->path:std::filesystem::path{};
+        const auto oldRange=active?previous->range():AudioRange{};
+        const auto number=active?previous->trackNumber():0;
         const uint64_t oldTime=active?previous->modified:0;
         const auto oldBytes=active?previous->info.bytes:0;
         const bool offline=active && previous->unavailable;
         const bool resume=playing();
+        const bool wasFiltered=list->hasFilteredFiles();
         const auto result=lib_.reconcile(data);
+        filterMarkChanged|=wasFiltered!=list->hasFilteredFiles();
+        if (panel_==Panel::formats && popup_.row.group==list->id) {
+            popup_.formatCounts=list->fileCounts();
+            refreshSurface(floating_.window!=nullptr);
+        }
         watch|=result.renamed;
         if (adding_.erase(list->id)) {
-            // Adding a folder to an existing album starts a song from that
-            // folder, even if the album already has a playback bookmark.
-            if (auto awaiting=pendingPlay_.extract(list->id)) {
-                const auto& folders=awaiting.mapped();
-                int step=list->mode==Mode::reverse?-1:1;
-                for (int i=list->first();list->valid(i);i+=step) {
-                    const auto& item=list->items[i];
-                    if (item.unavailable || !std::any_of(folders.begin(),folders.end(),
-                            [&](const auto& folder){return folder.contains(item.path);})) continue;
-                    start={list->id,i};
-                    pendingPlay_.clear();
-                    break;
-                }
-            }
             if (data.inaccessible) toast(L"部分路径暂时无法访问，已保留关联");
-            else if (!list->size()) toast(L"文件夹已关联，暂未找到音频");
+            else if (!list->size()) toast(list->formats.blocked?L"文件夹已关联，没有符合过滤条件的音频":
+                                                                  L"文件夹已关联，暂未找到音频");
             else if (!result.added) toast(L"文件夹已关联，没有新增曲目");
             refresh();
         }
         if (data.manual) {
-            if (active && !result) loadLyrics();
+            // Recheck the rest of the album on selection, not all at once.
+            for (auto& item:list->items)
+                if (item.coverKey().empty() && !item.storedCover.length) item.coverKnown=false;
+                if (active && !result) {loadLyrics(); requestCover(true);}
             refreshing_.erase(list->id);
             watch|=!data.deleted.empty();
             auto message=L"新增 "+std::to_wstring(result.added)+L"  ·  更新 "+std::to_wstring(result.updated)+
@@ -417,22 +483,22 @@ void App::changed() {
         update=true;
         if (active) {
             auto now=lib_.current();
-            if (!now || (!result.selectedRenamed && !samePath(now->path,oldPath))) {
+            if (!now || result.selectedFiltered || number!=now->trackNumber() ||
+                (!result.selectedRenamed && !samePath(now->path,oldPath))) {
                 stop();
                 if (!now) activatePlaylist(0);
                 if (now && resume) openCurrent(true);
                 else updateCover();
-            } else if (oldTime && (oldTime!=now->modified || oldBytes!=now->info.bytes)) {
+            } else if (oldRange!=now->range() || (oldTime && (oldTime!=now->modified || oldBytes!=now->info.bytes))) {
                 if (player_.active()) openCurrent(resume,opening_?pendingSeek_:playback_.seconds);
                 else updateCover();
             } else if (offline && !now->unavailable) updateCover();
-            else if (result.selectedRenamed || data.manual) loadLyrics();
+            else if (result.selectedRenamed || data.manual) {loadLyrics(); requestCover(data.manual);}
         }
     }
     if (update) {
         rebuild(watch);
         updateCaption();
         SetTimer(window_,cacheTimer,1800,nullptr);
-    }
-    if (start.group) playGroup(start.group,start.track);
+    } else if (filterMarkChanged) refreshList();
 }

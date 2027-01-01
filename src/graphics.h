@@ -65,6 +65,10 @@ inline Rect box(float x, float y, float w, float h) {
 }
 
 enum class Align { left, center, right };
+struct TrackCount {
+    int number{},total{};
+    float width{},numerator{};
+};
 enum class LineStyle { solid, dashed, dotted };
 struct FontChoice {
     std::wstring family,label;
@@ -75,7 +79,7 @@ enum class Icon {
     wave, search, edit, add, folder, folderPlus, trash, more, close, minimize, maximize, restore,
     play, pause, previous, next, order, loop, repeat, shuffle, speaker, muted, note,
     reverse, pin, unpin, mini, expand, hideList, showList, equalizer, sun, moon, refresh, chevron, down,
-    letter, number, fileSize, calendar, artist, album, clock, ascending, descending
+    letter, number, fileSize, calendar, artist, album, clock, ascending, descending, filter
 };
 
 class Graphics {
@@ -135,6 +139,7 @@ public:
     void drawInfoLine(IDWriteTextLayout* layout,Rect r,Color color,Color highlight,
                       UINT32 start,UINT32 count);
     void trackTags(Rect bounds,std::wstring_view artist,std::wstring_view album,float size,Color color);
+    TrackCount measureTrackCount(int number,int total,float size);
     void setLyricBackground(bool dark) { darkLyrics_=dark; }
     bool lyricText(std::wstring_view value,Rect r,float size,Color base,Color accent,
                    const lyrics::Highlight& progress,float pan=-1,float opacity=1,lyrics::Format style={});
@@ -144,6 +149,7 @@ public:
     void logo(Rect bounds,Color background,Color ink);
     HICON windowIcon(int size,Color background,Color ink) const;
     void cover(Rect r,const CoverPalette& palette);
+    bool hasCover() const {return !encoded_.empty();}
     bool showingCover(std::string_view key) const {
         return !key.empty() && !encoded_.empty() && key==coverKey_;
     }
@@ -172,6 +178,7 @@ private:
         float fontSize{},width{};
     };
     Label artistLabel_,albumLabel_;
+    TrackCount trackCount_;
     struct StyledText {
         std::vector<lyrics::StyleRun> runs;
         size_t offset{};

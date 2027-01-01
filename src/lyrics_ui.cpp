@@ -5,6 +5,10 @@
 
 namespace fs=std::filesystem;
 
+static bool sideMenuTrigger(Control id) {
+    return id==Control::lyricsTab || id==Control::lyricMenu;
+}
+
 bool App::lyricsVisible() const {
     const auto& s=lib_.session;
     return s.showLyrics || (s.lyricsPane && !mini_ && !s.playlistHidden());
@@ -45,7 +49,7 @@ void App::fadeLyricHeader(ULONGLONG now) {
         SetTimer(window_,lyricHeaderTimer,UINT(lyricHeaderDeadline_-now),nullptr);
         return;
     }
-    if (headerControl(pressed_.control)) {revealLyricHeader();return;}
+    if (headerControl(pressed_.control) || sideMenuTrigger(hover_.control)) {revealLyricHeader();return;}
     if (headerControl(focus_.control) || (panel_==Panel::commands && popup_.action==Action::chooseLyrics)) {
         stopLyricHeader();
         return;
@@ -67,8 +71,7 @@ void App::fadeLyricHeader(ULONGLONG now) {
 
 bool App::sideMenuVisible() const {
     if (!ui_.sideLyrics || !lyricHeaderOpacity()) return false;
-    return hover_.control==Control::lyricsTab || hover_.control==Control::lyricMenu ||
-           focus_.control==Control::lyricsTab || focus_.control==Control::lyricMenu ||
+    return sideMenuTrigger(hover_.control) || sideMenuTrigger(focus_.control) ||
            (panel_==Panel::commands && popup_.action==Action::chooseLyrics);
 }
 
@@ -125,7 +128,7 @@ void App::saveLyrics(fs::path path,int delay) {
     SetTimer(window_,cacheTimer,1200,nullptr);
 }
 
-void App::loadLyrics(std::optional<fs::path> selected) {
+void App::loadLyrics(std::optional<fs::path> selected,bool refreshIndex) {
     if (selected && !selected->empty() && !selected->is_absolute()) {
         std::error_code ec;
         *selected=fs::absolute(*selected,ec);
@@ -141,14 +144,21 @@ void App::loadLyrics(std::optional<fs::path> selected) {
     lyricBrowse_=-1;
     KillTimer(window_,lyricTimer);
     resetLyricPage();
-    if (audio!=lyricTrack_ || audio.empty()) lyrics_={};
+    const int album=track?lib_.activeId:0;
+    const unsigned number=track?track->trackNumber():0;
+    // Only whole-file lyrics share a timeline across slices of one image.
+    if (audio.empty() || audio!=lyricTrack_ || album!=lyricAlbum_ ||
+        (number!=lyricNumber_ && lyrics_.trackRelative)) lyrics_={};
     lyricTrack_=audio;
+    lyricAlbum_=album;
+    lyricNumber_=number;
     lyricLoading_=!audio.empty();
     layout();
     // Imports cancels pending and queued completions on each new request.
-    imports_.loadLyrics(audio,file,[this,audio,file,explicitChoice=selected.has_value()](lyrics::Sheet sheet) {
+    imports_.loadLyrics(audio,file,lib_.session.lyricFolders,track && track->part?track->title:std::wstring{},refreshIndex,
+                        [this,album,number,audio,file,explicitChoice=selected.has_value()](lyrics::Sheet sheet) {
         auto current=lib_.current();
-        if (closing_ || !current || current->path!=audio) return;
+        if (closing_ || !current || lib_.activeId!=album || current->trackNumber()!=number || current->path!=audio) return;
         lyricLoading_=false;
         if (explicitChoice && !file.empty() && sheet.source!=file) {
             toast(L"歌词文件为空、过大或无法读取");
@@ -169,10 +179,15 @@ void App::loadLyrics(std::optional<fs::path> selected) {
     });
 }
 
+double App::lyricOrigin() {
+    auto track=lib_.current();
+    return track && !lyrics_.trackRelative?track->range().start:0.;
+}
+
 int64_t App::lyricTime() {
     const auto pos=pressed_.control==Control::seek?seekTarget(cursor_.x):
                    opening_?pendingSeek_:playback_.seconds;
-    return std::llround(pos*1000)-lyricDelay_;
+    return std::llround((pos+lyricOrigin())*1000)-lyricDelay_;
 }
 
 int App::lyricCenter(int64_t time) const {
@@ -183,14 +198,29 @@ int App::lyricCenter(int64_t time) const {
     return current;
 }
 
-lyrics::Highlight App::lyricHighlight(int index,int64_t time) {
+lyrics::Highlight App::lyricProgress(int index,int64_t time) {
     const auto& line=lyrics_.lines[index];
-    if (index+1<int(lyrics_.lines.size())) return line.highlight(time,lyrics_.lines[index+1].ms);
-    // No following timestamp. Limit the estimate to the remaining track time.
-    auto end=std::llround(duration()*1000)-lyricDelay_;
-    if (end<=line.ms) end=INT64_MAX;
-    if (line.words.empty() && line.until==INT64_MAX) end=std::min(end,line.ms+6000);
+    const bool byLine=lib_.session.lyricsByLine;
+    int64_t end;
+    if (index+1<int(lyrics_.lines.size())) end=lyrics_.lines[index+1].ms;
+    else {
+        end=std::llround(duration()*1000)-lyricDelay_;
+        if (end<=line.ms) end=INT64_MAX;
+        if ((byLine || line.words.empty()) && line.until==INT64_MAX) end=std::min(end,line.ms+6000);
+    }
+    if (byLine) {
+        // Use only the cue's own duration for scrolling overflowing text.
+        // The entire cue, including any translation, is lit from the start.
+        end=std::min(end,line.until);
+        if (time<line.ms || time>=line.until) return {};
+        return {0,line.text.size(),time>=end?1.f:float(time-line.ms)/float(end-line.ms)};
+    }
     return line.highlight(time,end);
+}
+
+static int wrappedPart(const std::vector<UINT>& ends,float position) {
+    const auto next=std::upper_bound(ends.begin(),ends.end(),position);
+    return std::min(int(next-ends.begin()),int(ends.size())-1);
 }
 
 bool App::lyricsChanged() {
@@ -201,8 +231,17 @@ bool App::lyricsChanged() {
     if (current!=lyrics_.current(lyricPaintTime_)) return true;
     if (current<0 || (lyricBrowse_>=0 && lyricBrowse_!=current)) return false;
     const auto& line=lyrics_.lines[current];
-    return (now<line.until)!=(lyricPaintTime_<line.until) ||
-           lyricHighlight(current,now)!=lyricHighlight(current,lyricPaintTime_);
+    if ((now<line.until)!=(lyricPaintTime_<line.until)) return true;
+    if (lib_.session.lyricsByLine) {
+        if (ui_.sideLyrics) {
+            const auto& ends=lyricPage_.centerBreaks;
+            if (lyricBrowse_>=0 || int(ends.size())<=lyricPage_.capacity) return false;
+            const auto progress=lyricProgress(current,now);
+            return wrappedPart(ends,float(progress.end)*progress.fraction)!=lyricPage_.part;
+        }
+        if (!lyricOverflow_) return false;
+    }
+    return lyricProgress(current,now)!=lyricProgress(current,lyricPaintTime_);
 }
 
 void App::drawLyrics() {
@@ -266,10 +305,14 @@ void App::drawLyrics() {
         }
         const bool active=!lyrics_.timed || (time>=line.ms && time<line.until &&
                                              (i==count-1 || time<lyrics_.lines[i+1].ms));
-        const auto progress=active && lyrics_.timed?lyricHighlight(i,time):lyrics::Highlight{};
+        auto progress=active && lyrics_.timed?lyricProgress(i,time):lyrics::Highlight{};
         const auto base=!lyrics_.timed?t.accent:active||hover||lyricBrowse_>=0?t.ink:t.secondary;
-        const float pan=!lyrics_.timed && hover?
+        float pan=!lyrics_.timed && hover?
             std::clamp((cursor.x-bounds.left-8)/std::max(1.f,bounds.width()-16),0.f,1.f):-1.f;
+        if (lib_.session.lyricsByLine && active && lyrics_.timed) {
+            pan=progress.fraction;
+            progress={0,line.text.size(),1};
+        }
         lyricOverflow_=g_.lyricText(line.text,bounds,ui_.lyricFont,base,t.accent,progress,pan,alpha*weight,line.format());
     }
     g_.unclip();
@@ -346,9 +389,12 @@ bool App::arrangeLyricPage(int center,float position,int64_t time) {
     const bool changed=page.center!=center || page.width!=area.width() || page.font!=font;
     if (changed) page.centerBreaks=wrap(center);
     const auto& ends=page.centerBreaks;
-    const int cursor=lyricBrowse_>=0?lyricBrowsePart_:
-        int(std::upper_bound(ends.begin(),ends.end(),position)-ends.begin());
-    const int part=std::clamp(cursor,0,int(ends.size())-1);
+    // Keep every wrapped row of a line together whenever it fits in the pane.
+    const int lastPart=int(ends.size())-1;
+    int part;
+    if (lyricBrowse_>=0) part=std::clamp(lyricBrowsePart_,0,lastPart);
+    else if (lyrics_.timed && lib_.session.lyricsByLine && int(ends.size())<=capacity) part=lastPart/2;
+    else part=wrappedPart(ends,position);
     const bool sameLayout=page.width==area.width() && page.height==area.height() &&
                           page.font==font && page.step==step && page.capacity==capacity &&
                           (side || page.focusY==area.cy());
@@ -506,7 +552,8 @@ void App::drawSideLyrics(LyricPaint paint) {
     const int center=mist?lyricPage_.center:lyricCenter(time);
     const auto& active=lyrics_.lines[center];
     const bool timed=lyrics_.timed && time>=active.ms && time<active.until && lyrics_.current(time)==center;
-    const auto highlight=timed?lyricHighlight(center,time):lyrics::Highlight{};
+    const bool byLine=lib_.session.lyricsByLine;
+    const auto highlight=timed?lyricProgress(center,time):lyrics::Highlight{};
     const float position=std::lerp(float(highlight.begin),float(highlight.end),highlight.fraction);
     const bool rebuild=!mist && arrangeLyricPage(center,position,time);
     lyricPaintTime_=time;
@@ -517,7 +564,7 @@ void App::drawSideLyrics(LyricPaint paint) {
     // In between transitions, only one wrapped line needs a karaoke update.
     const Rect activeRow{area.left,std::max(area.top,focus-page.step*.5f),
                          area.right,std::min(area.bottom,focus+page.step*.5f)};
-    const bool wordOnly=paint==LyricPaint::word && !rebuild && !slide.active();
+    const bool wordOnly=paint==LyricPaint::word && !byLine && !rebuild && !slide.active();
     const Rect dirty=wordOnly?activeRow:area;
     auto backdrop=[&] {
         drawLyricBackground();
@@ -543,7 +590,8 @@ void App::drawSideLyrics(LyricPaint paint) {
         const auto style=line.format(row.begin,row.end);
         const bool over=hover_.control==Control::lyric && rect.contains(cursor_);
         const float delta=std::abs(rect.cy()-focus);
-        const float emphasis=std::max(0.f,1-delta/page.step);
+        const bool whole=byLine && timed && row.line==center;
+        const float emphasis=whole?1.f:std::max(0.f,1-delta/page.step);
         const float distance=std::min(1.f,delta/(area.height()*.5f));
         const float edge=std::min(rect.cy()-area.top,area.bottom-rect.cy());
         const float alpha=over?1.f:std::min(.73f-.42f*distance*distance,std::max(0.f,2*edge/page.step));
@@ -554,13 +602,13 @@ void App::drawSideLyrics(LyricPaint paint) {
             g_.text(text,rect,ui_.lyricFont,over?t.accent:t.ink,400,Align::center,
                     true,alpha*std::min(1.f,2*(1-emphasis)),style);
         if (emphasis<=0) continue;
-        if (current && timed && highlight.end>highlight.begin && position>row.begin && position<row.end) {
+        if (!byLine && current && timed && highlight.end>highlight.begin && position>row.begin && position<row.end) {
             const auto first=std::max<size_t>(highlight.begin,row.begin);
             const auto last=std::min<size_t>(highlight.end,row.end);
             const float fraction=(position-float(first))/float(last-first);
             g_.lyricText(text,rect,ui_.lyricFont,t.ink,t.accent,{first-row.begin,last-row.begin,fraction},-1,emphasis,style);
         } else {
-            const bool sung=lyricBrowse_<0 && (row.line<center || (row.line==center && timed && position>=row.end));
+            const bool sung=whole || (lyricBrowse_<0 && (row.line<center || (row.line==center && timed && position>=row.end)));
             if (sung && !style.runs.empty())
                 g_.lyricText(text,rect,ui_.lyricFont,t.ink,t.accent,{0,text.size(),1},-1,emphasis,style);
             else g_.text(text,rect,ui_.lyricFont,!lyrics_.timed || sung?t.accent:t.ink,600,Align::center,
@@ -598,14 +646,14 @@ void App::scrollLyrics(int steps) {
 
 void App::clickLyrics() {
     if (lyrics_.lines.empty()) {
-        if (!mini_ && lib_.current()) openPicker(0,true);
+        if (!mini_ && lib_.current()) openPicker(0,Picker::Mode::lyricFile);
         else if (ui_.sideLyrics) showLyricsPane(false);
         return;
     }
     const int index=lyricRowAt(cursor_);
     if (index<0) return;
     const auto row=lyricPage_.visibleRows()[index];
-    if (lyrics_.timed) seek((lyrics_.lines[row.line].ms+lyricDelay_)/1000.);
+    if (lyrics_.timed) seek((lyrics_.lines[row.line].ms+lyricDelay_)/1000.-lyricOrigin());
     else {lyricBrowse_=row.line;lyricBrowsePart_=row.part;refresh();}
 }
 
@@ -616,16 +664,22 @@ void App::lyricOptions() {
     popup_.action=Action::chooseLyrics;
     popup_.anchor.y=ui_[Control::lyricMenu].cy();
     auto& choices=popup_.options;
+    const bool automatic=track && (!track->lyricSettings || track->lyricSettings->file.empty());
     if (track) {
+        popup_.row.group=lib_.activeId;
         popup_.trackPath=track->path;
-        const bool automatic=!track->lyricSettings || track->lyricSettings->file.empty();
+        popup_.trackNumber=track->trackNumber();
         choices.push_back({L"选择歌词文件…",Action::chooseLyrics,!automatic});
+    }
+    choices.push_back({L"歌词文件夹…",Action::lyricFolders});
+    if (track) {
         choices.push_back({L"自动匹配歌词",Action::automaticLyrics,automatic});
         choices.push_back({L"重新加载歌词",Action::reloadLyrics});
     }
     if (lyrics_.timed || lyricDelay_) choices.push_back({L"歌词偏移",Action::lyricTiming});
     choices.push_back({L"歌词字号",Action::lyricSize});
     choices.push_back({L"歌词行距",Action::lyricSpacing});
+    choices.push_back({L"高亮方式",Action::lyricMode});
     if (ui_.sideLyrics) {
         choices.push_back({L"烟云浓度",Action::mistDensity});
         choices.push_back({L"扩散速度",Action::mistSpeed});
@@ -635,8 +689,7 @@ void App::lyricOptions() {
 
 void App::adjustLyricSetting(Control setting,int delta) {
     if (setting==Control::lyricTiming) {
-        auto track=lib_.current();
-        if (!track || track->path!=popup_.trackPath) {
+        if (!popup_.matchesCurrent(lib_)) {
             cancelPopup();
             toast(L"当前曲目已切换");
             return;
@@ -645,6 +698,15 @@ void App::adjustLyricSetting(Control setting,int delta) {
         return;
     }
     auto& s=lib_.session;
+    if (setting==Control::lyricMode) {
+        const bool byLine=delta?delta>0:!s.lyricsByLine;
+        if (s.lyricsByLine==byLine) return;
+        s.lyricsByLine=byLine;
+        resetLyricPage();
+        SetTimer(window_,cacheTimer,1200,nullptr);
+        refresh();
+        return;
+    }
     if (setting==Control::mistDensity || setting==Control::mistSpeed) {
         const bool density=setting==Control::mistDensity;
         auto& value=density?s.mistDensity:s.mistSpeed;
@@ -673,11 +735,11 @@ void App::adjustLyricSetting(Control setting,int delta) {
 }
 
 void App::lyricAction(Action action) {
-    auto track=lib_.current();
-    if (!track || track->path!=popup_.trackPath) {toast(L"当前曲目已切换");return;}
-    if (action==Action::chooseLyrics) {openPicker(0,true);return;}
+    if (action==Action::lyricFolders) {showLyricFolders(lib_.session.lyricFolders);return;}
+    if (!popup_.matchesCurrent(lib_)) {toast(L"当前曲目已切换");return;}
+    if (action==Action::chooseLyrics) {openPicker(0,Picker::Mode::lyricFile);return;}
     if (action==Action::automaticLyrics) {loadLyrics(fs::path{});return;}
-    if (action==Action::reloadLyrics) loadLyrics();
+    if (action==Action::reloadLyrics) loadLyrics(std::nullopt,true);
 }
 
 void App::adjustLyrics(int delay) {

@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include "sound.h"
+#include "cue.h"
 #include "spectrum.h"
 
 // Playback notifications are posted from Windows media threads to the UI.
@@ -15,6 +16,7 @@ public:
 
     static constexpr UINT buffered = WM_APP + 9;
     static constexpr UINT previewReady = WM_APP + 13;
+    static constexpr UINT boundary = WM_APP + 16;
     static constexpr size_t maxQueueBytes = 1024*1024;
 
     struct State {
@@ -31,7 +33,9 @@ public:
 
     explicit Player(HWND window);
     ~Player();
-    HRESULT open(const std::wstring& path, double volume, bool analyzeSpectrum=true) noexcept;
+    HRESULT open(const std::wstring& path, double volume, bool analyzeSpectrum=true,AudioRange range={}) noexcept;
+    void setBoundary(double seconds);
+    bool acceptsBoundary(WPARAM request,LPARAM generation) const;
     void enableSpectrum(bool enabled);
     void close(bool waitForRelease=true) noexcept;
     bool active() const { return media_ != nullptr; }

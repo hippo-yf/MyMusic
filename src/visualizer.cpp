@@ -142,7 +142,7 @@ void App::syncPlaybackTimers(bool minimized) {
     const bool animate=running && visible;
     const UINT period=running && !visible?(lyrics_.timed?33:130):0;
     if (animate==spectrumRunning_ && period==clockPeriod_) return;
-    if (running && player_.active()) playback_=player_.state();
+    if (running && player_.active()) playback_=playbackState();
     clockTick_=GetTickCount64();
     if (period!=clockPeriod_) {
         if (period) SetTimer(window_,clockTimer,period,nullptr);

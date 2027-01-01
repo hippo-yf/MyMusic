@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <stop_token>
 #include <string_view>
-#include <vector>
 
 namespace id3 {
 using Bytes=std::string_view;
@@ -56,5 +55,4 @@ void scan(uint64_t pos,uint64_t end,auto fetch,auto wanted,auto accept) {
 
 struct Text {std::wstring title,artist,album;};
 Text text(const media_file::File& file,uint64_t start,uint64_t end,std::stop_token stop);
-std::vector<unsigned char> cover(const media_file::File& file,uint64_t start,uint64_t end,std::stop_token stop);
 }

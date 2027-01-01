@@ -137,7 +137,14 @@ void App::endDrag(bool commit) {
         }
         SetTimer(window_,cacheTimer,900,nullptr);
     } else {
-        if (commit && slot.valid() && changingList) toast(L"目标中已有这首单曲，已保留原位置");
+        if (commit && slot.valid() && changingList) {
+            const auto from=lib_.find(src.group),to=lib_.find(slot.group);
+            if (from && to && from->valid(src.track) && !to->accepts(from->items[src.track]))
+                toast(L"目标专辑已过滤该格式，已保留原位置");
+            else if (from && to && from->valid(src.track) && to->conflictsWithImage(from->items[src.track]))
+                toast(L"同一文件的整轨和分轨不能混放，已保留原位置");
+            else toast(L"目标中已有这首单曲，已保留原位置");
+        }
         scroll_=drag.scroll;
         updateRows();
     }

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "test_keys.h"
 #include "eq_curve.h"
 #include "wave.h"
 #include <wincodec.h>
@@ -21,6 +22,10 @@ static void require(bool value,const char* what) {
 class ViewTest {
     ComPtr<IWICImagingFactory> factory;
     App app;
+    void pressKey(UINT code) {
+        TestKeyboard keyboard;
+        app.key(code,false);
+    }
     ComPtr<IWICBitmap> render(const wchar_t* output, int w=856, int h=584, Panel panel=Panel::none, int theme=0) {
         // These snapshots paint the inline fallback into a single bitmap.
         // Native window geometry and input are checked in floatingPanels().
@@ -30,7 +35,7 @@ class ViewTest {
         app.panel_=panel;
         app.ui_.arrange(static_cast<float>(w),static_cast<float>(h),static_cast<int>(app.rows_.size()),
                         app.mini_,panel,app.lib_.session,app.lib_.gains.size(),static_cast<int>(app.lib_.userPresets.size()),
-                        app.lyricRows(),app.searchEdit_!=nullptr,app.currentAlbumRow(),app.eqCurveMode_);
+                        app.lyricRows(),app.searchEdit_!=nullptr,app.currentCount(),app.eqCurveMode_);
         app.ui_.positionRows(app.scroll_);
         if (panel>=Panel::commands) app.positionPopup();
         if (app.editingFrequency()) app.positionEditor();
@@ -156,13 +161,13 @@ class ViewTest {
         std::vector<DWORD> pixels(row.Width*row.Height);
         const auto accent=app.palette().accent;
         const auto before=app.playback_;
-        auto count=[&](int ms) {
+        auto count=[&](int ms,bool repaint=false) {
             // These samples are independent seeks, not consecutive animation frames.
             app.resetLyricPage();
             app.playback_.seconds=(ms+app.lyricDelay_)/1000.;
             auto& g=app.g_;
             g.target_->BeginDraw();
-            app.drawTick(true,false);
+            app.drawTick(true,false,repaint);
             check_hresult(g.target_->EndDraw());
             check_hresult(bitmap->CopyPixels(&row,4*row.Width,UINT(4*pixels.size()),reinterpret_cast<BYTE*>(pixels.data())));
             return std::count_if(pixels.begin(),pixels.end(),[&](DWORD pixel) {
@@ -175,8 +180,20 @@ class ViewTest {
         require(first>0 && more>first && later>more,"progress within a glyph and across word timestamps");
         require(count(51120)==first && count(51000)==0,"seek backwards removes stale highlighting");
         require(!app.lyricsChanged(),"unchanged playback clock needs no lyric repaint");
+        app.adjustLyricSetting(Control::lyricMode,1);
+        const auto plain=count(45000,true),words=count(51000,true);
+        const bool panWords=app.lyricOverflow_;
+        const auto lateWords=count(53000,true),latePlain=count(48000,true);
+        require(plain>middle && words>later && (panWords || words==lateWords) &&
+                (app.lyricOverflow_ || plain==latePlain),"line mode lights both ordinary and word-timed lines from the start");
+        app.playback_.seconds=50.+app.lyricDelay_/1000.;
+        require(app.lyricOverflow_ || !app.lyricsChanged(),"line mode skips repainting within a short line");
+        app.playback_.seconds=51.+app.lyricDelay_/1000.;
+        require(app.lyricsChanged(),"line mode repaints on the next timestamp");
+        app.adjustLyricSetting(Control::lyricMode,-1);
+        require(count(51120,true)==first,"switching back restores the original word timing");
         app.playback_.duration=57.+app.lyricDelay_/1000.;
-        require(app.lyricHighlight(2,56000).fraction==.5f,"last line ends with a short track");
+        require(app.lyricProgress(2,56000).fraction==.5f,"last line ends with a short track");
         auto sample=std::move(app.lyrics_);
         app.lyrics_=lyrics::parse(L"[00:10]<00:10>"+std::wstring(56,L'全')+L"<00:19>");
         // At size 30 the first second can already fill 60% of the viewport,
@@ -184,6 +201,13 @@ class ViewTest {
         const auto left=count(10350),center=count(15000),right=count(19500);
         require(left>0 && left<center && center<right && count(10350)==left,
                 "long lyric follows the highlighted position in both directions");
+        app.adjustLyricSetting(Control::lyricMode,1);
+        app.lyrics_=lyrics::parse(L"[00:10]<00:10>"+std::wstring(80,L'W')+L"<00:18>"+std::wstring(160,L'i')+L"\n[00:20]下一句");
+        count(10000,true);
+        const auto lineStart=pixels;
+        count(19999,true);
+        require(app.lyricOverflow_ && pixels!=lineStart,"line highlighting still pans from the start to the end");
+        app.adjustLyricSetting(Control::lyricMode,-1);
         const auto oldCursor=app.cursor_;
         const auto oldHover=app.hover_;
         app.lyrics_=lyrics::parse(std::wstring(80,L'W')+std::wstring(120,L'i'));
@@ -892,7 +916,7 @@ class ViewTest {
             const int script=i==0 || i==2 || i==5?0:1;
             require(std::wstring_view(name)==app.g_.uiFonts().family(script),"mixed scripts have distinct font ranges");
         }
-        SendMessageW(host,WM_KEYDOWN,VK_END,0);
+        sendTestKey(host,VK_END);
         require(app.fontPanel_.scroll[1]>0 && app.lib_.session.uiFonts.names[1]==choices[1].back().family,
                 "keyboard selection reveals the last English family");
         auto scrollPoint=pixels(host,{ui.fontLists[1].cx(),ui.fontLists[1].cy()});
@@ -982,7 +1006,7 @@ class ViewTest {
             require(app.playlistHidden()==hidden && floating.window==host && ui.eqPlot.width()==plotWidth &&
                     app.panel_==Panel::eq,"collapsing the playlist keeps the detached EQ open at full size");
         }
-        SendMessageW(host,WM_KEYDOWN,VK_DELETE,0);
+        sendTestKey(host,VK_DELETE);
         require(app.lib_.gains.size()==3,"minimum anchors preserved by the Delete key");
         const auto limited=app.lib_.gains;
         const EqPlot floatingPlot(ui.eqPlot,limited);
@@ -993,9 +1017,9 @@ class ViewTest {
         mouse(host,WM_LBUTTONUP,end);
         require(!app.eqGesture_ && app.lib_.gains==limited,"drag-out respects the minimum point count");
         const auto curveWidth=ui.panel.width();
-        SendMessageW(host,WM_KEYDOWN,VK_INSERT,0);
+        sendTestKey(host,VK_INSERT);
         require(app.lib_.gains.size()==4 && ui.panel.width()==curveWidth,"add a point without moving the floating plot");
-        SendMessageW(host,WM_KEYDOWN,VK_DELETE,0);
+        sendTestKey(host,VK_DELETE);
         require(app.lib_.gains.size()==3 && app.lib_.gains.frequency(0)==20,"delete just the selected point");
         tap(host,ui.eqInterpolationTabs[0]);
         tap(host,ui.eqModes[0]);
@@ -1014,7 +1038,7 @@ class ViewTest {
         app.click({about});
         auto aboutHost=drag(-24,-32);
         checkIndependent();
-        SendMessageW(aboutHost,WM_KEYDOWN,VK_ESCAPE,0);
+        sendTestKey(aboutHost,VK_ESCAPE);
         require(!floating.window && app.panel_==Panel::none,"escape closes detached about");
         app.click({visualizer});
         auto graphHost=drag(x,y);
@@ -1037,7 +1061,7 @@ class ViewTest {
         tap(graphHost,ui.speeds.back());
         require(app.lib_.rate==speedChoices.back() && floating.window==graphHost,"choose speed in the detached panel");
         require(!app.lib_.keepPitch,"a speed preset retains the pitch setting");
-        SendMessageW(graphHost,WM_KEYDOWN,'P',0);
+        sendTestKey(graphHost,'P');
         require(app.lib_.keepPitch,"keyboard toggle in the floating panel");
         app.setRate(speedBefore);
         tap(owner,ui[sound]);
@@ -1352,7 +1376,7 @@ class ViewTest {
         app.openSearch();
         type(L"海边");
         require(app.filter_.total==3 && app.rows_.size()==4,"album name matches all its songs");
-        SendMessageW(app.searchEdit_,WM_KEYDOWN,VK_DOWN,0);
+        sendTestKey(app.searchEdit_,VK_DOWN);
         require(app.focus_==Hit{row,1},"down focuses first matching song");
         app.openSearch();
         app.togglePlaylist();
@@ -1360,7 +1384,7 @@ class ViewTest {
         app.openSearch();
         require(ui.hasList() && app.filter_.total==3,"restore filter when expanding");
         checkSearchFont("expanding the playlist preserves the search font");
-        SendMessageW(app.searchEdit_,WM_KEYDOWN,VK_ESCAPE,0);
+        sendTestKey(app.searchEdit_,VK_ESCAPE);
         require(!app.searchEdit_ && !app.filter_.active() && app.rows_==original && app.scroll_==108 &&
                 !album.expanded && album.current==1 && lib.activeId==album.id,"Escape preserves playback and original view");
         app.click({search});
@@ -1410,7 +1434,16 @@ class ViewTest {
                 ui.rowAt(ui.list.top+3,app.scroll_)==header-1,"scrolling back releases the header");
         app.scrollTo(60*Layout::rowHeight);
         render(L"playing-album-scrolled.png");
+        const auto unmarked=ui[locateTrack];
+        book.items.push_back(song(L"额外文件.mp3",L"山海漫游"));
+        book.setFormats({ImportFilter::type(L"额外文件.mp3")});
+        require(book.size()==95 && book.hasFilteredFiles(),"filter one file without changing the visible album");
+        render(L"playing-album-filtered.png");
         const auto number=ui[locateTrack];
+        const auto mark=ui.countRight()+Layout::filterMarkSpace/2;
+        require(Layout::countSize(book.size())>12 && number.right==unmarked.right &&
+                mark+6<ui.groupButton(groupPlay,header,app.scroll_).left &&
+                app.hit({mark,number.cy()})==Hit{group,header},"filter mark stays clear of play and the ordinal link");
         const auto first=ui.row(header,app.scroll_);
         const int index=app.rowIndex({book.id,11});
         require(app.rows_[header]==Row{book.id} && index==header+12 && std::count(app.rows_.begin(),app.rows_.end(),Row{book.id})==1 &&
@@ -1460,6 +1493,64 @@ class ViewTest {
         clickAt(narrow.cx(),narrow.cy());
         require(!app.filter_.active() && book.expanded && visible() && book.current==11 &&
                 app.playback_.seconds==52 && !app.opening_,"jump exits search and expands the album without a seek");
+        for (auto& group:lib.groups) group.expanded=group.id==book.id;
+        lib.groups[1].items.resize(125,song(L"示例.wav"));
+        app.updateRows();
+        app.scrollTo(0);
+        auto alignedCounts=[&](const ComPtr<IWICBitmap>& image) {
+            for (const auto& group:lib.groups) {
+                const auto row=ui.row(app.rowIndex({group.id}),app.scroll_);
+                const auto y=ui.stackedHeaders?row.top+Layout::rowHeight/4:row.cy();
+                // Check the rendered digits, including the fraction and rows
+                // without a funnel, against the same column of pixels.
+                WICRect crop{int(ui.countRight())-8,int(y)-10,8,20};
+                std::array<DWORD,8*20> pixels{};
+                check_hresult(image->CopyPixels(&crop,32,sizeof(pixels),reinterpret_cast<BYTE*>(pixels.data())));
+                int edge=-1;
+                for (int i=0;i<int(pixels.size());++i)
+                    if (pixels[i]!=pixels.front()) edge=std::max(edge,i%8);
+                require(edge>=5,"album totals end at the same right edge");
+            }
+        };
+        alignedCounts(render(L"album-counts.png"));
+        alignedCounts(render(L"album-counts-compact.png",Layout::minWidth,Layout::minHeight));
+        app.clearGroup(book.id,false);
+        lib.session.expanded.width=Layout::defaultWidth;
+        render(L"clear-filtered-compact.png",Layout::minPlayerWidth,Layout::minHeight,Panel::confirm);
+        lib.session.expanded.width=0;
+        const auto& runs=app.g_.textRuns_;
+        auto removal=std::find_if(runs.begin(),runs.end(),[&](const auto& run){return run.text==app.popup_.message;});
+        require(removal!=runs.end(),"draw a removal warning even on a narrow panel");
+        DWRITE_LINE_METRICS lines[2]{};
+        UINT32 count{};
+        check_hresult(removal->layout->GetLineMetrics(lines,2,&count));
+        require(count==2 && !lines[0].isTrimmed && !lines[1].isTrimmed &&
+                app.popup_.message.find(L"1 首隐藏")!=std::wstring::npos,
+                "the removal warning fits both visible and hidden totals on a narrow panel");
+        app.cancelPopup();
+        // A narrow numerator followed by a long suffix exposes an estimated
+        // digit width. Compare the hit box to the actual formatted layout.
+        book.items.resize(9999,song(L"sample.wav"));
+        book.select(0);
+        book.expanded=false;
+        app.updateRows();
+        const auto savedFonts=lib.session.uiFonts;
+        auto custom=savedFonts;
+        custom.names[UiFonts::english]=L"Times New Roman";
+        app.applyFonts(custom);
+        render(L"album-counts-custom.png");
+        auto fraction=std::find_if(runs.begin(),runs.end(),[](const auto& run){return run.text==L"1/9999";});
+        require(fraction!=runs.end(),"draw a long track count in a custom font");
+        DWRITE_HIT_TEST_METRICS digit{};
+        float x{},y{};
+        check_hresult(fraction->layout->HitTestTextPosition(0,FALSE,&x,&y,&digit));
+        const auto target=ui[locateTrack];
+        const float left=ui.countRight()-fraction->width+digit.left;
+        require(std::abs(target.left-left)<.05f && std::abs(target.width()-digit.width)<.05f &&
+                app.hit({left+digit.width/2,target.cy()})==Hit{locateTrack} &&
+                app.hit({left+digit.width+2,target.cy()})==Hit{group,app.rowIndex({book.id})},
+                "only the rendered ordinal is clickable after a font change");
+        app.applyFonts(savedFonts);
         app.playback_=beforeBook;
         lib=std::move(saved);
         app.scroll_=0;
@@ -2121,7 +2212,21 @@ class ViewTest {
                 "ordinary lyric interaction keeps header hidden");
         for (auto button:{playlist,pin,mini,minimize,maximize,close,listTab,lyricsTab,lyricMenu})
             require(hit(button).control==none,"a hidden header must never accept a click");
+        auto hoverDots=[&] {
+            POINT p{std::lround(ui[lyricMenu].cx()*app.scale_),std::lround(ui[lyricMenu].cy()*app.scale_)};
+            const auto pos=MAKELPARAM(p.x,p.y);
+            ClientToScreen(app.window_,&p);
+            require(app.handle(WM_NCHITTEST,0,MAKELPARAM(p.x,p.y))==HTCLIENT,
+                    "the dots receive mouse movement instead of dragging the window");
+            app.handle(WM_MOUSEMOVE,0,pos);
+            require(app.hover_==Hit{lyricMenu} && app.sideMenuVisible() && hit(lyricMenu)==Hit{lyricMenu},
+                    "directly hovering the dots reveals the lyrics menu");
+            return pos;
+        };
+        hoverDots();
+        require(app.lyricHeaderOpacity()==1 && repaintHeader()!=visibleHeader,"direct hover paints the dots after fading");
         app.mouseMove({-1,-1});
+        app.fadeLyricHeader(app.lyricHeaderDeadline_+220);
         render(L"sidebar-lyrics-idle-forest.png",856,640,Panel::none,9);
         render(L"sidebar-lyrics-idle-light.png",856,640);
         frame=render(L"sidebar-lyrics-idle.png",856,640,Panel::none,Session::defaultTheme);
@@ -2180,10 +2285,10 @@ class ViewTest {
         checkClockRepaint(frame);
         auto showMenu=[&] {
             app.mouseMove({ui[lyricsTab].cx(),ui[lyricsTab].cy()});
+            app.fadeLyricHeader(app.lyricHeaderDeadline_+220);
             require(app.sideMenuVisible() && ui[lyricsTab].right==ui[lyricMenu].left &&
                     hit(lyricMenu)==Hit{lyricMenu},"hover reveals the adjacent lyrics menu");
-            app.mouseMove({ui[lyricMenu].cx(),ui[lyricMenu].cy()});
-            require(app.hover_==Hit{lyricMenu} && app.sideMenuVisible(),"menu stays visible over the dots");
+            hoverDots();
         };
         showMenu();
         render(L"sidebar-lyrics-hover.png",856,640);
@@ -2280,19 +2385,36 @@ class ViewTest {
         require(ui.sideLyrics && ui[lyric].left>ui.split,"expand restores the selected tab");
         render(L"sidebar-lyrics-tall.png",920,930);
         require(app.lyricPage_.capacity>capacity,"taller lyrics pane fits more lines");
-        showMenu();
-        app.click(hit(lyricMenu));
+        app.mouseMove({ui[lyric].cx(),ui[lyric].cy()});
+        require(app.lyricHeaderOpacity()==1 && !app.sideMenuVisible(),"visible header starts without the dots");
+        const auto dots=hoverDots();
+        app.fadeLyricHeader(app.lyricHeaderDeadline_+220);
+        require(app.sideMenuVisible(),"the dots stay visible under a stationary pointer");
+        app.handle(WM_LBUTTONDOWN,0,dots);
+        app.handle(WM_LBUTTONUP,0,dots);
         require(app.panel_==Panel::commands && app.sideMenuVisible(),"sidebar menu opens and stays visible");
         app.fadeLyricHeader(app.lyricHeaderDeadline_+220);
         require(app.lyricHeaderOpacity()==1 && app.sideMenuVisible(),"keep the header while adjusting lyrics");
-        require(app.popup_.options.size()==8 && app.popup_.options[3].action==Action::lyricTiming &&
-                app.popup_.options[4].action==Action::lyricSize && app.popup_.options[5].action==Action::lyricSpacing &&
-                app.popup_.options[6].action==Action::mistDensity && app.popup_.options[7].action==Action::mistSpeed,
+        require(app.popup_.options.size()==10 && app.popup_.options[0].action==Action::chooseLyrics &&
+                app.popup_.options[1].action==Action::lyricFolders && app.popup_.options[4].action==Action::lyricTiming &&
+                app.popup_.options[5].action==Action::lyricSize && app.popup_.options[6].action==Action::lyricSpacing &&
+                app.popup_.options[7].action==Action::lyricMode &&
+                app.popup_.options[8].action==Action::mistDensity && app.popup_.options[9].action==Action::mistSpeed,
                 "sidebar offset precedes typography and cloud controls");
+        auto menuY=[&](int row){return ui.panel.top+24+36.f*row;};
+        const auto byLine=app.hit({ui.panel.cx()+48,menuY(7)});
+        require(byLine==Hit{lyricMode,1} && !s.lyricsByLine,"word highlighting is the initial mode");
+        app.click(byLine);
+        require(s.lyricsByLine && app.panel_==Panel::commands,"toggle line highlighting in the sidebar");
+        render(L"sidebar-line-menu.png",856,640,Panel::commands,Session::defaultTheme);
+        app.popup_.highlight=7;
+        pressKey(VK_LEFT);
+        require(!s.lyricsByLine,"keyboard switches back to word highlighting");
+        app.popup_.highlight=-1;
         auto settingHit=[&](Control control,int delta) {
             auto r=ui.panel;
-            const int row=control==lyricSize?4:control==lyricSpacing?5:control==mistDensity?6:7;
-            const auto point=Point{r.right-68+38.f*delta,r.top+24+36.f*row};
+            const int row=control==lyricSize?5:control==lyricSpacing?6:control==mistDensity?8:9;
+            const auto point=Point{r.right-68+38.f*delta,menuY(row)};
             require(app.hit(point)==Hit{control,delta},"sidebar setting in menu");
             app.click(app.hit(point));
         };
@@ -2302,14 +2424,14 @@ class ViewTest {
                 s.lyricSize==saved.lyricSize && s.lyricSpacing==saved.lyricSpacing,"separate sidebar typography");
         settingHit(lyricSpacing,0);
         require(s.sideLyricSpacing==Session::defaultSideSpacing,"reset side spacing in menu");
-        wheel(box(ui.panel.right-68,ui.panel.cy()+54,20,20),WHEEL_DELTA);
+        wheel(box(ui.panel.right-68,menuY(6),20,20),WHEEL_DELTA);
         require(s.sideLyricSpacing==Session::defaultSideSpacing+1,"wheel on menu side spacing");
         settingHit(mistDensity,1);
         settingHit(mistSpeed,-1);
         require(s.mistDensity==75 && s.mistSpeed==29 && app.canDrawPartial(false,true),
                 "mist menu supports live animation previews");
-        wheel(box(ui.panel.right-68,ui.panel.cy()+126,20,20),WHEEL_DELTA);
-        wheel(box(ui.panel.right-68,ui.panel.cy()+90,20,20),-WHEEL_DELTA);
+        wheel(box(ui.panel.right-68,menuY(9),20,20),WHEEL_DELTA);
+        wheel(box(ui.panel.right-68,menuY(8),20,20),-WHEEL_DELTA);
         require(!s.customMist(),"wheel controls density and speed independently");
         app.adjustLyricSetting(mistSpeed,-100);
         app.syncMist(true);
@@ -2342,10 +2464,10 @@ class ViewTest {
         require(!app.g_.mist_ && app.g_.mistPixels_==cached && app.g_.mistPalette_.density==100,
                 "zero density draws the theme without regenerating colours, pixels or a cloud bitmap");
         settingHit(mistDensity,0);
-        app.popup_.highlight=7;
-        app.key(VK_LEFT,false);
+        app.popup_.highlight=9;
+        pressKey(VK_LEFT);
         require(s.mistSpeed==49,"keyboard speed adjustment");
-        app.key(VK_RETURN,false);
+        pressKey(VK_RETURN);
         require(s.mistDensity==70 && s.mistSpeed==30 && app.panel_==Panel::commands,
                 "click and keyboard restore 70% density and 3x diffusion");
         app.syncMist(true);
@@ -2359,7 +2481,7 @@ class ViewTest {
         const auto medium=contrast(menu);
         require(clear==0 && medium>clear && heavy>medium,"density changes the actual cloud contrast");
         checkMistMotion(menu);
-        const auto timing=box(ui.panel.right-68,ui.panel.cy()-18,44,26);
+        const auto timing=box(ui.panel.right-68,menuY(4),44,26);
         require(app.hit({timing.cx(),timing.cy()})==Hit{lyricTiming,0},"sidebar timing readout");
         wheel(timing,WHEEL_DELTA);
         require(app.lyricDelay_==-100 && app.panel_==Panel::commands,"wheel up advances the lyrics");
@@ -2377,6 +2499,13 @@ class ViewTest {
                 "long lines wrap on narrow sidebar and menu stays accessible");
         app.mouseMove({-1,-1});
         checkClockRepaint(narrow);
+        app.adjustLyricSetting(lyricMode,1);
+        render(L"sidebar-line-wrap.png",Layout::minWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
+        app.playback_.seconds=59.9;
+        require(page.centerBreaks.size()>1 && int(page.centerBreaks.size())<=page.capacity &&
+                !app.lyricsChanged(),"wrapped lines stay together while the whole cue is lit");
+        app.playback_.seconds=56;
+        app.adjustLyricSetting(lyricMode,-1);
         render(L"sidebar-lyrics-wrap.png",Layout::minWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
         const int phrase=page.center;
         const auto& line=app.lyrics_.lines[phrase];
@@ -2413,11 +2542,11 @@ class ViewTest {
         require(app.panel_==Panel::commands && ui.panel.right<=ui.split,"settings open away from the lyrics");
         app.adjustLyricSetting(lyricTiming,700);
         render(L"sidebar-lyrics-menu.png",Layout::minWidth,Layout::minHeight,Panel::commands);
-        require(app.lyricDelay_==lyrics::maxDelay && app.hit({ui.panel.right-30,ui.panel.cy()-18})==Hit{panelBody},
+        require(app.lyricDelay_==lyrics::maxDelay && app.hit({ui.panel.right-30,menuY(4)})==Hit{panelBody},
                 "maximum delay disables later in the narrow sidebar menu");
         app.adjustLyricSetting(lyricTiming,-1400);
         checkMistMotion(render(L"sidebar-lyrics-early.png",Layout::minWidth,Layout::minHeight,Panel::commands,Session::defaultTheme));
-        require(app.lyricDelay_==-lyrics::maxDelay && app.hit({ui.panel.right-106,ui.panel.cy()-18})==Hit{panelBody},
+        require(app.lyricDelay_==-lyrics::maxDelay && app.hit({ui.panel.right-106,menuY(4)})==Hit{panelBody},
                 "maximum advance disables earlier");
         app.adjustLyricSetting(lyricTiming,0);
         app.adjustLyricSetting(lyricSize,100);
@@ -2426,6 +2555,23 @@ class ViewTest {
         app.openPanel(Panel::none);
         checkMistMotion(render(L"sidebar-lyrics-largest.png",Layout::minWidth,Layout::minHeight));
         require(!page.rows.empty() && page.rows.size()<=2,"largest text still has a visible row");
+        app.adjustLyricSetting(lyricMode,1);
+        app.playback_.seconds=55.;
+        render(L"sidebar-line-largest.png",Layout::minWidth,Layout::minHeight);
+        app.playback_.seconds=55.01;
+        require(int(page.centerBreaks.size())>page.capacity && page.part==0 && !app.lyricsChanged(),
+                "an oversized line starts on the first row without word-by-word updates");
+        app.playback_.seconds=59.95;
+        require(app.lyricsChanged(),"advance through lines taller than the sidebar");
+        render(L"sidebar-line-scroll.png",Layout::minWidth,Layout::minHeight);
+        app.advanceLyricSlide(page.slide.start+App::LyricPage::Slide::duration);
+        render(L"sidebar-line-last.png",Layout::minWidth,Layout::minHeight);
+        const int last=app.lyricRowAt({ui[lyric].cx(),page.focusY});
+        require(!page.slide.active() && last>=0 && page.visibleRows()[last].line==page.center &&
+                page.visibleRows()[last].end==app.lyrics_.lines[page.center].text.size(),
+                "the final row of an oversized line is visible and clickable after scrolling");
+        app.adjustLyricSetting(lyricMode,-1);
+        app.playback_.seconds=56;
         auto sidebarLines=std::move(app.lyrics_);
         app.lyrics_={};
         checkMistMotion(render(L"sidebar-lyrics-empty.png",856,Layout::minHeight));
@@ -2484,6 +2630,10 @@ Dialogue: 0,0:00:54.00,0:00:56.00,Default,,0,0,0,,下一行)";
             auto has=[&](DWORD color) {
                 return std::any_of(pixels.begin(),pixels.end(),[&](DWORD p){return (p&0xffffff)==color;});
             };
+            if (settings.lyricsByLine) {
+                require(has(0xffbb55) && !has(0x44ddff),"line mode uses ASS primary ink for the whole cue");
+                return;
+            }
             require(has(0xffbb55) && has(0x44ddff),"ASS primary and secondary ink in the actual lyric area");
             auto& layout=app.g_.currentLyric().layout;
             DWRITE_FONT_WEIGHT weight{};
@@ -2512,7 +2662,12 @@ Dialogue: 0,0:00:54.00,0:00:56.00,Default,,0,0,0,,下一行)";
                     [](DWORD p){return (p&0xffffff)==0x44ddff;}),"clear row between lyric text and underlines");
         };
         colors(render(L"lyrics-ass.png",856,640,Panel::none,Session::defaultDarkTheme));
+        app.adjustLyricSetting(lyricMode,1);
+        colors(render(L"lyrics-ass-line.png",856,640,Panel::none,Session::defaultDarkTheme));
+        colors(render(L"lyrics-ass-line-mini.png",Layout::miniWidth,Layout::miniHeight,Panel::none,Session::defaultDarkTheme));
         settings.lyricsPane=true;
+        colors(render(L"lyrics-ass-line-side.png",856,640,Panel::none,Session::defaultDarkTheme));
+        app.adjustLyricSetting(lyricMode,-1);
         colors(render(L"lyrics-ass-side.png",856,640,Panel::none,Session::defaultDarkTheme));
         settings.sideLyricSpacing=0;
         settings.sideLyricSize=40;
@@ -2570,6 +2725,9 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         require(app.hover_.control==lyricMenu && idle!=menuPixels(),"no hover gap before lyric menu");
         app.mouseMove({-1,-1});
         require(idle==menuPixels(),"hide the lyric menu after leaving");
+        app.mouseMove({ui[lyricMenu].cx(),ui[lyricMenu].cy()});
+        require(app.hover_==Hit{lyricMenu} && idle!=menuPixels(),"direct hover also reveals the cover lyrics menu");
+        app.mouseMove({-1,-1});
         checkClockRepaint(frame);
         const float coverSize=ui.art.height();
         const auto switchBefore=ui[lyricToggle];
@@ -2589,7 +2747,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         app.click({listTab});
         require(!ui.sideLyrics && !settings.showLyrics && app.lyrics_.lines.empty() && !ui[lyric].width(),
                 "leaving the lyrics tab respects hidden cover lyrics");
-        app.key('L',false);
+        pressKey('L');
         waitForLyrics();
         require(settings.showLyrics && app.lyrics_.source==sample && app.lyricCenter(app.lyricTime())==1,
                 "shortcut restores the chosen file at the current position");
@@ -2605,13 +2763,22 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         require(app.lyricCenter(app.lyricTime())==1,"return to timed position");
         app.layout();
         app.click({lyricMenu});
-        require(app.panel_==Panel::commands && app.popup_.options.size()==6 &&
-                app.popup_.options[3].action==Action::lyricTiming && app.popup_.options[4].action==Action::lyricSize &&
-                app.popup_.options[5].action==Action::lyricSpacing && ui.panel.height()==12+6*36,
+        require(app.panel_==Panel::commands && app.popup_.options.size()==8 &&
+                app.popup_.options[0].action==Action::chooseLyrics && app.popup_.options[1].action==Action::lyricFolders &&
+                app.popup_.options[4].action==Action::lyricTiming && app.popup_.options[5].action==Action::lyricSize &&
+                app.popup_.options[6].action==Action::lyricSpacing && app.popup_.options[7].action==Action::lyricMode &&
+                ui.panel.height()==12+8*36,
                 "timing is immediately above lyric size and spacing");
         const auto menu=ui.panel;
         const auto normal=ui;
-        const float timingY=menu.cy()+18,sizeY=menu.cy()+54,spacingY=menu.cy()+90;
+        const float timingY=menu.top+24+4*36,sizeY=timingY+36,spacingY=sizeY+36;
+        for (int side:{1,-1}) {
+            const auto option=app.hit({menu.cx()+side*48.f,spacingY+36});
+            require(option==Hit{lyricMode,side},"both highlighting options are clickable");
+            app.click(option);
+            require(settings.lyricsByLine==(side>0) && app.panel_==Panel::commands && !app.lyricLoading_,
+                    "live mode switches keep the current file loaded and the menu open");
+        }
         auto sizeTap=[&](int change,Control setting=lyricSize) {
             const Point p{menu.right-68+38.f*change,setting==lyricSize?sizeY:spacingY};
             require(app.hit(p)==Hit{setting,change},"lyric controls remain under pointer");
@@ -2637,10 +2804,10 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         require(settings.lyricSize==18,"wheel adjusts font size");
         sizeTap(0);
         require(settings.lyricSize==Session::defaultLyricSize,"click value to reset font");
-        for (int i=0;i<5;++i) app.key(VK_DOWN,false);
-        app.key(VK_LEFT,false);
-        require(settings.lyricSize==15 && app.popup_.highlight==4,"keyboard lyric size step");
-        app.key(VK_RETURN,false);
+        for (int i=0;i<6;++i) pressKey(VK_DOWN);
+        pressKey(VK_LEFT);
+        require(settings.lyricSize==15 && app.popup_.highlight==5,"keyboard lyric size step");
+        pressKey(VK_RETURN);
         require(settings.lyricSize==16 && app.panel_==Panel::commands,"keyboard reset");
         sizeTap(1,lyricSpacing);
         sizeTap(1,lyricSpacing);
@@ -2651,16 +2818,16 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         require(settings.lyricSpacing==Session::defaultLyricSpacing+1,"wheel adjusts line spacing");
         sizeTap(0,lyricSpacing);
         require(settings.lyricSpacing==Session::defaultLyricSpacing,"reset line spacing by clicking the number");
-        app.key(VK_DOWN,false);
-        app.key(VK_RIGHT,false);
+        pressKey(VK_DOWN);
+        pressKey(VK_RIGHT);
         require(settings.lyricSpacing==Session::defaultLyricSpacing+1,"keyboard adjusts line spacing");
-        app.key(VK_RETURN,false);
+        pressKey(VK_RETURN);
         require(settings.lyricSpacing==Session::defaultLyricSpacing,"keyboard resets line spacing");
-        app.key(VK_UP,false);
-        app.key(VK_UP,false);
-        app.key(VK_LEFT,false);
+        pressKey(VK_UP);
+        pressKey(VK_UP);
+        pressKey(VK_LEFT);
         require(app.lyricDelay_==-100 && app.panel_==Panel::commands,"keyboard advances lyrics");
-        app.key(VK_RETURN,false);
+        pressKey(VK_RETURN);
         require(!app.lyricDelay_ && app.panel_==Panel::commands,"keyboard resets timing");
         app.popup_.highlight=-1;
         app.mouseMove({-1,-1});
@@ -2694,7 +2861,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         app.opening_=false;
         app.pendingSeek_=0;
         app.cursor_={-1,-1};
-        app.picker_.lyricsOnly=true;
+        app.picker_.mode=Picker::Mode::lyricFile;
         app.picker_.entries={{L"folder",L"字幕",true},{sample,L"测试.lrc",false},{L"test.srt",L"第一章.srt",false},
                              {ass,L"逐字样式.ass",false}};
         app.popup_.title=L"选择歌词文件";
@@ -2704,6 +2871,17 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         render(L"lyrics-picker.png",856,640,Panel::picker,3);
         require(!ui.checkBox.width() && !ui.currentBtn.width() && app.picker_.selected==std::set<int>{2},
                 "single file lyric picker");
+        app.picker_={};
+        app.picker_.mode=Picker::Mode::lyricFolders;
+        app.picker_.lyricFolders={L"D:\\音乐\\歌词",L"D:\\资料\\外置歌词\\演唱会",L"E:\\Lyrics"};
+        app.picker_.cursor=1;
+        app.popup_.title=L"歌词文件夹";
+        render(L"lyrics-folders.png",856,640,Panel::picker,Session::defaultTheme);
+        require(app.popupHit({ui.currentBtn.cx(),ui.currentBtn.cy()})==Hit{addLyricFolder} &&
+                !ui.checkBox.width() && !ui.editBox.width(),"folder controls replace the path editor");
+        render(L"lyrics-folders-compact.png",Layout::minPlayerWidth,Layout::minHeight,Panel::picker,3);
+        require(ui.currentBtn.left>ui.panel.left && ui.browser.top>=ui.currentBtn.bottom &&
+                ui.browser.bottom<ui.acceptBtn.top,"compact lyric folder controls fit");
         app.picker_={};
         app.panel_=Panel::none;
         app.notice_.clear();
@@ -2784,6 +2962,44 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         app.popup_={};
     }
 
+    void formatHover(const ComPtr<IWICBitmap>& bitmap) {
+        const auto panel=app.ui_.panel;
+        const float y=panel.top+150;
+        auto move=[&](float x) {app.mouseMove({panel.left+x,y});};
+        auto groupPixels=[&] {
+            app.g_.target_->BeginDraw();
+            app.drawPanel();
+            check_hresult(app.g_.target_->EndDraw());
+            WICRect crop{int(panel.left)+18,int(y)-20,130,40};
+            std::vector<BYTE> pixels(4*crop.Width*crop.Height);
+            check_hresult(bitmap->CopyPixels(&crop,4*crop.Width,UINT(pixels.size()),pixels.data()));
+            return pixels;
+        };
+        move(72);
+        require(app.hover_==Hit{Control::formatChoice,6},"lossless group hover");
+        app.click(app.hover_);
+        const auto hot=groupPixels();
+        move(210);
+        require(app.hover_==Hit{Control::formatChoice,7},"FLAC hover");
+        const auto idle=groupPixels();
+        require(idle!=hot,"leaving a group removes its hover");
+        bool crossedGap=false;
+        for (int x=268;x<=282;++x) {
+            move(float(x));
+            crossedGap|=app.hover_.control==Control::panelBody;
+            require(groupPixels()==idle,"moving between FLAC and APE must not flash the group");
+        }
+        require(crossedGap && app.hover_==Hit{Control::formatChoice,8},"cross the gap to APE");
+        app.popupKey(VK_UP);
+        app.popupKey(VK_DOWN);
+        require(groupPixels()!=idle,"arrow keys visibly focus the selected group");
+        move(274);
+        require(groupPixels()==idle,"switching to the mouse clears the keyboard outline in gaps");
+        move(72);
+        app.click(app.hover_);
+        move(274);
+    }
+
     void albumSorting() {
         using enum Control;
         auto& lib=app.lib_;
@@ -2829,9 +3045,9 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         render(L"album-sort-light.png",728,510,Panel::commands,0);
         require(ui.panel.left>=ui.split && ui.panel.right<=ui.width && ui.panel.bottom<ui.height,
                 "sort popup fits the narrow player");
-        app.key(VK_DOWN,false);
-        app.key(VK_RIGHT,false);
-        app.key(VK_RETURN,false);
+        pressKey(VK_DOWN);
+        pressKey(VK_RIGHT);
+        pressKey(VK_RETURN);
         require(album.sorting==TrackSort{SortField::filename,true},"keyboard descending filename sort");
         require(lib.move({album.id,0},{album.id,2}).group==album.id && album.manualOrder &&
                 album.sorting==TrackSort{SortField::filename,true},"manual edit keeps previous sort icon");
@@ -2847,9 +3063,9 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         render(L"album-sort-random.png",Layout::minWidth,Layout::minHeight,Panel::commands,Session::defaultTheme);
         require(ui.panel.top>=0 && ui.panel.bottom<=ui.height && app.popup_.options[randomIndex].checked,
                 "current random sort fits the smallest window");
-        app.key(VK_RIGHT,false);
+        pressKey(VK_RIGHT);
         require(!app.popup_.descending && app.popup_.highlight==randomIndex,"random ignores direction keys");
-        app.key(VK_RETURN,false);
+        pressKey(VK_RETURN);
         require(!album.sorting.descending && lib.current()->path==track,"shuffle again by keyboard");
         app.click({groupSort,0});
         app.click(sortChoice(1,false));
@@ -2915,9 +3131,9 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         app.mouseMove({slider.right+4,slider.cy()});
         app.pressed_={};
         require(s.spectrumBands==32,"maximum spectrum count");
-        app.key(VK_LEFT,false);
+        pressKey(VK_LEFT);
         require(s.spectrumBands==31,"single step with arrow key");
-        app.key(VK_ESCAPE,false);
+        pressKey(VK_ESCAPE);
         spectrumPreview();
         render(L"spectrum-dark.png",728,510,Panel::none,4);
         require(app.ui_[visualizer].right<app.ui_.split && app.ui_[play].bottom<app.ui_.height,
@@ -2962,7 +3178,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         }
         app.selectSpectrumStyle(0);
         render(L"spectrum-panel-narrow.png",728,510,Panel::spectrum,4);
-        app.key(VK_ESCAPE,false);
+        pressKey(VK_ESCAPE);
         app.playback_.playing=false;
         app.spectrum_={};
         render(L"spectrum-paused.png");
@@ -3088,7 +3304,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         mouse(WM_LBUTTONUP,mid);
         require(bands.size()==4 && bands[1]==7 && bands[2]==10 && bands.cubicSpline,
                 "new point uses the cubic rather than the linear midpoint");
-        app.key(VK_DELETE,false);
+        pressKey(VK_DELETE);
         tap(ui.eqModes[0]);
         tap(ui.eqCounts[8-Bands::minimum]);
         require(bands[2]==7 && bands.cubicSpline,"changing the band count uses the same spline");
@@ -3149,7 +3365,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         require(bands==boosted && !app.eqGesture_->outside,"dragging back restores the anchor");
         mouse(WM_MOUSEMOVE,{plot.x(700),plot.y(-5)});
         require(bands.frequency(3)==499 && bands[3]<0,"drag cannot cross neighbouring frequencies");
-        app.key(VK_ESCAPE,false);
+        pressKey(VK_ESCAPE);
         require(bands==boosted && !app.eqGesture_,"escape cancels the gesture and restores the curve");
         mouse(WM_LBUTTONDOWN,anchor());
         mouse(WM_LBUTTONUP,outside);
@@ -3158,12 +3374,12 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         mouse(WM_LBUTTONDOWN,anchor());
         mouse(WM_LBUTTONUP,{ui.eqPlot.cx(),ui.eqPlot.bottom+10});
         require(bands==flat && !app.eqGesture_,"release below the plot deletes the point");
-        app.key(VK_INSERT,false);
+        pressKey(VK_INSERT);
         require(bands.size()==9 && bands.frequency(app.eqSelected_)==flat.gapFrequency(),"add in the largest visible gap");
-        app.key(VK_DELETE,false);
+        pressKey(VK_DELETE);
         require(bands==flat,"Delete removes the selected point");
         app.setBands(Bands::flat(12));
-        app.key(VK_INSERT,false);
+        pressKey(VK_INSERT);
         require(bands==Bands::flat(12),"no thirteenth point");
         render(L"eq-curve-12.png",856,584,Panel::eq,11);
         render(L"eq-curve-12-narrow.png",Layout::minPlayerWidth,Layout::minHeight,Panel::eq,11);
@@ -3315,7 +3531,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
                 lib.selectedPreset==0 && lib.userPresets.size()==2,"failed deletion restores album preset selections");
         app.statePath_=state;
         lib.selectedPreset=1;
-        app.key(VK_F2,false);
+        pressKey(VK_F2);
         enterName(L"播客 · 清晰");
         require(lib.currentPreset()->name==L"播客 · 清晰","rename custom preset");
         auto stored=lib.gains;
@@ -3346,7 +3562,7 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         auto current=lib.gains;
         lib.defaultAlbum().savedPlayback->selectedPreset=2;
         lib.groups[2].savedPlayback->selectedPreset=2;
-        app.key(VK_DELETE,false);
+        pressKey(VK_DELETE);
         clickAt(ui.acceptBtn,Control::accept);
         restored.load(state);
         require(app.panel_==Panel::eq && lib.userPresets.size()==2 && !lib.currentPreset() &&
@@ -3367,8 +3583,8 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         clickAt(ui.eqNextBtn,Control::eqNext);
         clickAt(ui.eqTags[0],Control::eqUser);
         require(lib.selectedPreset==5,"page forward to last tag");
-        app.key(VK_DELETE,false);
-        app.key(VK_RETURN,false);
+        pressKey(VK_DELETE);
+        pressKey(VK_RETURN);
         require(app.eqPage_==0 && lib.userPresets.size()==5,"removing final page restores previous tags");
         const auto source=lib.gains;
         const auto graph=lib.session.spectrumBands;
@@ -3634,17 +3850,21 @@ public:
         app.update_->status=updates::Status::failed;
         render(L"about-retry.png",728,510,Panel::about,0);
         app.update_.reset();
-        app.key(VK_ESCAPE,false);
+        pressKey(VK_ESCAPE);
         require(app.panel_==Panel::none && app.playing(),"about leaves playback alone");
         render(L"collections.png");
         auto volume=app.ui_[Control::sound],play=app.ui_[Control::play];
         require(volume.cy()==play.cy() && volume.left>app.ui_[Control::next].right &&
                 app.hit({volume.cx(),volume.cy()}).control==Control::sound,"rightmost inline volume");
         auto row=app.ui_.row(0,0);
-        require(app.hit({row.right-60,row.cy()})==Hit{Control::groupSort,0} &&
-                app.hit({row.right-96,row.cy()})==Hit{Control::groupAdd,0} &&
-                app.hit({row.right-132,row.cy()})==Hit{Control::groupPlay,0} &&
-                app.hit({row.right-24,row.cy()})==Hit{Control::groupMore,0},"collection actions");
+        float actionLeft=row.right-134;
+        for (auto id:{Control::groupPlay,Control::groupAdd,Control::groupSort,Control::groupMore}) {
+            const auto b=app.ui_.groupButton(id,0,0);
+            require(b.width()==32 && b.left==actionLeft &&
+                    app.hit({b.left+1,b.cy()})==Hit{id,0} && app.hit({b.right-1,b.cy()})==Hit{id,0},
+                    "compact album actions keep distinct hit areas");
+            actionLeft=b.right;
+        }
         auto checkListButtons=[&] {
             float previous=app.ui_.list.left;
             for (auto id:{Control::search,Control::add,Control::newGroup,Control::clearAll}) {
@@ -3718,7 +3938,7 @@ public:
         require(app.drag_.target.slot.group==lib.activeId && app.drag_.target.slot.index==1,
                 "insert after a song");
         render(L"drag-insert.png",856,622);
-        app.key(VK_ESCAPE,false);
+        pressKey(VK_ESCAPE);
         require(!app.drag_.active() && lib.defaultAlbum().size()==2,"cancel drag before release");
         // Folding the two expanded albums above the last header removes six
         // rows. Dragging to the top must not leave their height above row 0.
@@ -3735,7 +3955,7 @@ public:
                 app.ui_.row(0,app.scroll_).top==app.ui_.list.top && app.maxScroll()==0 &&
                 app.drag_.target.slot.index==0 && app.drag_.target.line<=app.ui_.list.top,
                 "folded albums and their first insertion line stay at the top without a blank gap");
-        app.key(VK_ESCAPE,false);
+        pressKey(VK_ESCAPE);
         require(app.rows_==lib.rows() && app.scroll_==0,"cancel restores expanded albums without a gap");
         app.hover_={};
         app.cursor_={-1,-1};
@@ -3878,6 +4098,29 @@ public:
         app.menu({Control::groupMore,activeHeader},{810,268});
         render(L"menu.png",856,584,Panel::commands,9);
         require(app.hit({app.ui_.panel.cx(),app.ui_.panel.top+22})==Hit{Control::choice,0},"menu actions");
+        require(std::any_of(app.popup_.options.begin(),app.popup_.options.end(),[](const auto& item) {
+            return item.action==Action::filterFormats;
+        }),"album menu offers a format filter");
+        app.popup_.title=L"文件过滤  ·  夜航 · 纯音乐";
+        app.popup_.formats.blocked=ImportFilter::type(L"a.mp3")|ImportFilter::type(L"a.oga")|
+                                    ImportFilter::type(L"a.dsf")|ImportFilter::type(L"a.dff");
+        app.popup_.formatCounts={125,4,0,12053,18,32,2,0,21,8,1,0,4,10,5,6};
+        auto formatsImage=render(L"album-formats.png",856,584,Panel::formats,Session::defaultTheme);
+        auto checkFormats=[&]{
+            auto panel=app.ui_.panel;
+            std::set<int> cells;
+            for (float y=panel.top+46;y<app.ui_.acceptBtn.top;y+=6)
+                for (float x=panel.left;x<panel.right;x+=6) {
+                    auto target=app.popupHit({x,y});
+                    if (target.control==Control::formatChoice) cells.insert(target.index);
+                }
+            require(cells.size()==2+7+std::size(ImportFilter::extensions),"all grouped filter targets fit");
+        };
+        checkFormats();
+        formatHover(formatsImage);
+        render(L"album-formats-compact.png",Layout::minPlayerWidth,Layout::minHeight,Panel::formats,4);
+        checkFormats();
+        app.popup_={};
         app.popup_.title=L"添加到「夜航 · 纯音乐」";
         auto& picker=app.picker_;
         picker.folder=L"C:\\音乐";

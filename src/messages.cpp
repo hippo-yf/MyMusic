@@ -167,7 +167,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             POINT here{GET_X_LPARAM(pos),GET_Y_LPARAM(pos)};
             ScreenToClient(source,&here);
             const auto location=inputPoint(source,here);
-            const auto target=hit(location,onFloating);
+            const auto target=hoverHit(location,onFloating);
             auto h=target.control;
             SetCursor(LoadCursorW(nullptr,panelTitle(location,target)?IDC_SIZEALL:
                       h==Control::eqPoint || eqGesture_?IDC_SIZEALL:
@@ -368,7 +368,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         if (panelInput && panel_==Panel::picker) {
-            picker_.scroll=std::clamp(picker_.scroll-delta*Picker::rowHeight*3,0.f,picker_.range(ui_.browser));
+            picker_.scroll=std::clamp(picker_.scroll-delta*picker_.stride(ui_.browser)*3,0.f,picker_.range(ui_.browser));
             hover_=cursorHit();
             refreshSurface(onFloating);
             return 0;
@@ -628,6 +628,9 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case Player::buffered:
         if (player_.accepts(wParam)) scheduleLevels();
         return 0;
+    case Player::boundary:
+        if (player_.acceptsBoundary(wParam,lParam)) advanceCue();
+        return 0;
     case Player::ended:
         if (player_.acceptsEnd(wParam,lParam)) step(1, true);
         return 0;
@@ -646,6 +649,12 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (player_.accepts(wParam)) failure(static_cast<HRESULT>(lParam));
         return 0;
     case WM_TIMER:
+        if (wParam==coverDelayTimer || wParam==coverRetryTimer) {
+            if (!KillTimer(window_,wParam) || closing_) return 0;
+            if (wParam==coverRetryTimer) requestCover(false,false);
+            else {g_.changeCover({});refreshSurface(false);}
+            return 0;
+        }
         if (wParam==mistTimer) {
             if (!lyricPage_.slide.active()) updateMist();
             return 0;
@@ -682,7 +691,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             if (!closing_ && !pendingTags_) saveSession();
         } else if ((wParam==spectrumTimer || (wParam==clockTimer && clockPeriod_)) && player_.active() && !opening_) {
             const auto last = playback_;
-            playback_ = player_.state();
+            playback_ = playbackState();
             if (playback_.playing != last.playing || playback_.duration != last.duration) {
                 syncSpectrum();
                 if (!IsIconic(window_)) refresh();

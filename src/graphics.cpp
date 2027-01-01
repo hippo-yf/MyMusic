@@ -392,6 +392,21 @@ void Graphics::StyledText::draw(Graphics& g,IDWriteTextLayout* layout,Point orig
                                  u.ink?inks[u.ink-1].brush.Get():paint);
 }
 
+TrackCount Graphics::measureTrackCount(int number,int total,float size) {
+    if (number==trackCount_.number && total==trackCount_.total) return trackCount_;
+    const auto ordinal=std::to_wstring(number);
+    const auto text=ordinal+L"/"+std::to_wstring(total);
+    auto layout=makeLayout(text,textFormat(text,size,400,Align::left),4096,64);
+    const auto end=static_cast<UINT32>(ordinal.size());
+    check_hresult(layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD,{0,end}));
+    DWRITE_TEXT_METRICS metrics{};
+    check_hresult(layout->GetMetrics(&metrics));
+    float slash{},y{};
+    DWRITE_HIT_TEST_METRICS hit{};
+    check_hresult(layout->HitTestTextPosition(end,FALSE,&slash,&y,&hit));
+    return trackCount_={number,total,metrics.width,slash};
+}
+
 void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align,
                     bool smooth,float opacity,lyrics::Format style) {
     if (value.empty() || r.width()<1 || r.height()<=0) return;
@@ -641,6 +656,9 @@ void Graphics::icon(Icon icon, float x, float y, float size, Color c) {
     case Icon::search:
         target_->DrawEllipse(Ellipse({10.2f,10.2f},7.1f,7.1f),brush(c),2.1f);
         line({15.4f,15.4f},{21,21},c,2.4f);
+        break;
+    case Icon::filter:
+        path({{3,4},{21,4},{21,6},{14,13},{14,19},{10,21},{10,13},{3,6}},c);
         break;
     case Icon::edit:
         stroke({{3,21},{4.2f,15.8f},{16.8f,3.2f},{20.8f,7.2f},{8.2f,19.8f},{3,21}});
@@ -1043,7 +1061,11 @@ void Graphics::changeCover(std::vector<unsigned char> bytes,std::string_view key
 void Graphics::cover(Rect r,const CoverPalette& palette) {
     if (!cover_ && !encoded_.empty()) {
         try { cover_ = artwork(); }
-        catch (const winrt::hresult_error&) { encoded_.clear(); }
+        catch (const winrt::hresult_error& e) {
+            // A lost D2D target is temporary. Recreate from the same JPEG
+            // when the render target is replaced on the next paint.
+            if (e.code()!=D2DERR_RECREATE_TARGET) encoded_.clear();
+        }
     }
     // Retain only the current landscape. Theme changes never recolor or
     // decode an embedded cover, and hidden presets cost no bitmap memory.

@@ -1,12 +1,20 @@
 #pragma once
 #include "library.h"
 #include <iosfwd>
+#include <span>
 
 namespace covers {
 constexpr unsigned maxEdge=640;
+constexpr size_t maxImage=32*1024*1024;
 constexpr size_t maxJpeg=2*1024*1024;
 bool validKey(std::string_view key);
-ImageBytes thumbnail(ImageBytes& original);
+ImageBytes thumbnail(std::span<const unsigned char> original);
+struct Picture {
+    ImageBytes jpeg;
+    bool failed{};
+};
+Picture embedded(const std::filesystem::path& path,std::stop_token stop={});
+Picture adjacent(const std::filesystem::path& audio,std::stop_token stop={});
 std::string store(const std::filesystem::path& playlist,const ImageBytes& jpeg);
 ImageBytes load(const std::filesystem::path& playlist,const std::string& key);
 

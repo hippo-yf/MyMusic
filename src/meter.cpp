@@ -11,14 +11,15 @@ void Meter::cancel(const std::filesystem::path& keep) {
     stamp_={};
 }
 
-void Meter::request(const std::filesystem::path& path,FileStamp stamp) {
+void Meter::request(const std::filesystem::path& path,FileStamp stamp,AudioRange range) {
     std::lock_guard lock(mutex_);
-    if (samePath(requested_,path) && (!stamp.modified || !stamp_.modified || stamp_==stamp)) return;
+    if (range_==range && samePath(requested_,path) && (!stamp.modified || !stamp_.modified || stamp_==stamp)) return;
     interrupt_.request_stop();
     interrupt_=std::stop_source{};
     result_.reset();
     requested_=path;
     stamp_=stamp;
+    range_=range;
     queued_=!path.empty();
     if (!queued_) return;
     if (!thread_.joinable()) thread_=std::jthread([this](std::stop_token stop){run(stop);});
@@ -46,12 +47,13 @@ void Meter::run(std::stop_token stop) {
             if (stop.stop_requested()) break;
             queued_=false;
             result.path=requested_;
+            result.range=range_;
             cancel=interrupt_;
         }
         std::stop_callback onExit(stop,[&] { cancel.request_stop(); });
         result.stamp=fileStamp(result.path);
         if (result.stamp.modified)
-            result.level=measureFile(result.path,cancel.get_token());
+            result.level=measureFile(result.path,cancel.get_token(),result.range);
         result.changed=result.stamp!=fileStamp(result.path);
         if (result.changed) result.level={};
         std::lock_guard lock(mutex_);

@@ -131,6 +131,7 @@ void Graphics::setFonts(UiFonts fonts,bool refreshInstalled) {
     formats_.clear();
     artistLabel_={};
     albumLabel_={};
+    trackCount_={};
     lyricRuns_={};
 }
 

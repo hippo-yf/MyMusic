@@ -1,4 +1,5 @@
 #pragma once
+#include "cue.h"
 #include <filesystem>
 #include <stop_token>
 
@@ -20,4 +21,4 @@ struct VolumeMatch {
     void remember(AudioLevel source,double master,double applied);
 };
 
-AudioLevel measureFile(const std::filesystem::path& path,std::stop_token stop={});
+AudioLevel measureFile(const std::filesystem::path& path,std::stop_token stop={},AudioRange range={});

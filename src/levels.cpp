@@ -78,10 +78,10 @@ private:
 };
 }
 
-AudioLevel measureFile(const std::filesystem::path& path,std::stop_token stop) {
+AudioLevel measureFile(const std::filesystem::path& path,std::stop_token stop,AudioRange range) {
     if (stop.stop_requested()) return {};
     try {
-        PcmReader reader(path,stop);
+        PcmSlice reader(path,stop,range);
         std::array<float,PcmReader::blockBytes/sizeof(float)> block;
         const auto channels=reader.channels();
         const auto rate=reader.rate();

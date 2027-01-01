@@ -184,7 +184,7 @@ void large(const fs::path& dir) {
                 bool(a.album)==bool(b.album) && (!a.album || *a.album==*b.album) &&
                 b.info.bytes==a.info.bytes && b.info.bitrate==a.info.bitrate && b.info.sampleRate==a.info.sampleRate &&
                 b.info.channels==2 && b.info.bits==24 && a.fileId==b.fileId && a.modified==b.modified &&
-                b.cached && b.coverKnown && a.unavailable==b.unavailable && a.coverKey()==b.coverKey() && a.level==b.level,
+                b.cached && b.coverKnown==!a.coverKey().empty() && a.unavailable==b.unavailable && a.coverKey()==b.coverKey() && a.level==b.level,
                 "all metadata across compression blocks");
     }
     require(restored.items[2].album==restored.items[3].album && restored.items[2].hasAlbum(),
@@ -353,6 +353,74 @@ void playerLayout(const fs::path& dir) {
     mist.session.mistSpeed=50;
     require(mist.save(file) && again.load(file) && again.session.mistSpeed==50 &&
             !fs::exists(file.native()+L".bak.6"),"5x speed persists without another upgrade backup");
+    const auto byWord=contents(file);
+    require(!again.session.lyricsByLine,"existing playlists default to word highlighting");
+    again.session.lyricsByLine=true;
+    require(again.save(file) && contents(file.native()+L".bak.6")==byWord && mist.load(file) &&
+            mist.session.lyricsByLine && !mist.session.lyricsPane && mist.session.mistSpeed==50 &&
+            mist.session.uiFonts==again.session.uiFonts,"line highlighting persists independently of the sidebar");
+    mist.session.lyricsByLine=false;
+    require(mist.save(file) && contents(file)==byWord && !fs::exists(file.native()+L".bak.7"),
+            "switching back to word highlighting restores the previous format");
+    require(mist.session.lyricFolders.empty(),"legacy playlist has no custom lyric folder");
+    mist.session.lyricFolders={file.parent_path()/L"优先歌词",file.parent_path()/L"第二目录"};
+    require(mist.save(file) && contents(file.native()+L".bak.7")==byWord && again.load(file) &&
+            again.session.lyricFolders==mist.session.lyricFolders,"ordered lyric directories persist with backup");
+    std::reverse(again.session.lyricFolders.begin(),again.session.lyricFolders.end());
+    require(again.save(file) && mist.load(file) && mist.session.lyricFolders==again.session.lyricFolders &&
+            !fs::exists(file.native()+L".bak.8"),"reordering folders saves without extra migration");
+    mist.session.lyricFolders.clear();
+    require(mist.save(file) && contents(file)==byWord,"empty folder list restores the compatible format");
+    auto filtered=file.parent_path()/L"format-options.playlist";
+    Library albums;
+    albums.create(L"全部");
+    albums.create(L"只收 FLAC");
+    require(albums.save(filtered) && again.load(filtered) && !again.hasFormatFilters(),"all formats in older playlists");
+    const auto unfilteredBytes=contents(filtered);
+    again.groups[1].formats.blocked=ImportFilter::all^ImportFilter::type(L"audio.flac");
+    require(again.save(filtered) && contents(filtered.native()+L".bak")==unfilteredBytes &&
+            albums.load(filtered) && !albums.groups[0].formats.blocked &&
+            albums.groups[1].formats.allows(L"f.FLAC") && !albums.groups[1].formats.allows(L"f.mp3") &&
+            !albums.groups[1].formats.allows(L"f.cue"),"independent saved album filters and upgrade backup");
+    albums.groups[1].formats.blocked=0;
+    require(albums.save(filtered) && contents(filtered)==unfilteredBytes,"all selected restores earlier schema");
+    {
+        Library stored,loaded;
+        const auto root=fs::absolute(file).parent_path();
+        const Paths tracks{root/L"3.mp3",root/L"5.wav",root/L"4.flac",root/L"1.WAV",root/L"2.mp3"};
+        auto& group=stored.create(L"手动排序");
+        group.manualOrder=true;
+        group.append(tracks);
+        group.select(3);
+        group.resumeSeconds=14.;
+        group.items[0].lyricSettings=std::make_shared<LyricSettings>(LyricSettings{root/L"3.lrc",125});
+        stored.activate(group.id);
+        stored.session.position=14.;
+        const auto wavOnly=ImportFilter::all^ImportFilter::type(tracks[1]);
+        group.setFormats({wavOnly});
+        require(group.size()==2 && group.current==1 && group.resumeSeconds==14. &&
+                group.fileCounts()[0]==2 && group.fileCounts()[5]==2 && group.fileCounts()[3]==1,
+                "hidden singles keep their positions and the visible track bookmark");
+        require(stored.save(filtered) && loaded.load(filtered) && loaded.current() &&
+                loaded.current()->path==tracks[3] && loaded.active()->size()==2 &&
+                loaded.active()->current==1 && loaded.active()->resumeSeconds==14.,
+                "filtered queue and playback cursor survive restart");
+        auto& roundtrip=*loaded.active();
+        roundtrip.setFormats({ImportFilter::type(tracks[0])});
+        require(roundtrip.size()==3 && roundtrip.current==2 && roundtrip.items[1].path==tracks[2],
+                "changing one extension restores its original slot");
+        roundtrip.setFormats({});
+        require(roundtrip.size()==5 && roundtrip.current==3 && roundtrip.items[0].lyricSettings &&
+                roundtrip.items[0].lyricSettings->delay==125,"restore hidden track preferences");
+        for (size_t i=0;i<tracks.size();++i)
+            require(roundtrip.items[i].path==tracks[i],"restored manual order");
+        // The original schema 8 writer saved all tracks even if the
+        // selected song no longer matched the import settings.
+        roundtrip.formats.blocked=ImportFilter::type(tracks[3]);
+        require(loaded.save(filtered) && stored.load(filtered) && stored.current() &&
+                stored.current()->path==tracks[4] && !stored.session.position && !stored.active()->resumeSeconds,
+                "legacy filter applies to existing tracks on load without carrying over an unrelated bookmark");
+    }
 }
 
 void previousRelease(const fs::path& dir) {
@@ -365,6 +433,7 @@ void previousRelease(const fs::path& dir) {
     auto& s=lib.session;
     auto customize=[&] {
         s.lyricsPane=true;
+        s.lyricsByLine=true;
         s.sideLyricSize=38;
         s.sideLyricSpacing=0;
         s.mistDensity=0;
@@ -373,7 +442,7 @@ void previousRelease(const fs::path& dir) {
     };
     customize();
     require(original.starts_with(playlist_file::magic) && lib.load(path),"read the 1.4.1 fixture");
-    require(!s.lyricsPane && s.sideLyricSize==Session::defaultSideSize &&
+    require(!s.lyricsPane && !s.lyricsByLine && s.sideLyricSize==Session::defaultSideSize &&
             s.sideLyricSpacing==Session::defaultSideSpacing && s.mistDensity==Session::defaultMistDensity &&
             s.mistSpeed==Session::defaultMistSpeed && !s.uiFonts.custom(),
             "absent fields use installation defaults, not preferences from an earlier load");
@@ -392,7 +461,7 @@ void previousRelease(const fs::path& dir) {
             "opening an old list with default settings does not migrate or rewrite it");
     const auto previous=s;
     customize();
-    require(lib.save(path) && contents(backup)==original && lib.load(path) && s.lyricsPane &&
+    require(lib.save(path) && contents(backup)==original && lib.load(path) && s.lyricsPane && s.lyricsByLine &&
             s.sideLyricSize==38 && !s.sideLyricSpacing && !s.mistSpeed && !s.mistDensity &&
             s.uiFonts.names[UiFonts::english]==L"Georgia","explicit new settings survive an upgrade");
     s=previous;

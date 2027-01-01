@@ -1,4 +1,5 @@
 #include "app.h"
+#include "test_keys.h"
 #include "wave.h"
 #include "pcm_reader.h"
 #include <winrt/Windows.Foundation.h>
@@ -96,7 +97,10 @@ public:
         require(app.lib_.keepPitch,"preserve pitch by default before opening the first track");
         app.lib_.gains=presets[2].gains;
         app.add({dir/L"唱片"});
-        wait([&]{return !app.opening_ && app.playing();},"folder playback");
+        wait([&]{return app.adding_.empty();},"scan the first folder");
+        require(!app.playing() && !app.opening_ && !app.player_.active(),"a folder alone must stay idle");
+        app.toggle();
+        wait([&]{return !app.opening_ && app.playing();},"play the imported album on request");
         auto& lib=app.lib_;
         require(lib.active() && lib.active()->name==L"唱片" && lib.active()->size()==4,"one collection per folder");
         const int id=lib.activeId;
@@ -400,9 +404,16 @@ public:
         wait([&]{return app.adding_.empty() && !app.pendingTags_ && lib.active()->size()==4;},"merge overlapping inputs");
         require(lib.groups.size()==1 && lib.active()->folders.size()==2 && lib.active()->folders[1].recursive &&
                 !lib.active()->folders[0].recursive && lib.current()->path==sub/L"02.wav","mixed import starts the selected file");
+        wait([&]{return !app.opening_ && app.playing();},"selected track starts");
+        app.seek(2.);
+        wait([&]{return app.player_.state().seconds>=1.95;},"seek before adding a folder to the active album");
         app.add({second},id);
-        wait([&]{return app.adding_.empty() && !app.opening_ && app.playing() &&
-                        lib.current()->path==second/L"01.wav";},"folder playback starts within the requested folder");
+        wait([&]{return app.adding_.empty();},"rescan the existing folder");
+        require(!app.opening_ && app.playing() && lib.current()->path==sub/L"02.wav" &&
+                app.player_.state().seconds>=1.95,"adding a folder keeps the playing track and position");
+        app.add({second/L"01.wav"},id);
+        wait([&]{return !app.opening_ && app.playing() && lib.current()->path==second/L"01.wav";},
+             "explicitly adding an existing track to its album plays that track");
         app.stop();
         app.saveSession();
         Library copy;
@@ -541,9 +552,13 @@ public:
         const auto root=dir/L"混选";
         const auto empty=dir/L"空文件夹";
         fs::create_directory(empty);
-        app.add({empty,root/L"故事甲",root/L"故事乙"});
-        wait([&]{return app.adding_.empty() && app.playing() && !app.opening_;},"skip an empty folder");
-        require(lib.current()->path==root/L"故事甲"/L"2.wav","first nonempty album starts only once");
+        app.add({empty,root/L"故事甲",root/L"故事乙"},0,App::ImportSource::drop);
+        require(app.panel_==Panel::confirm,"folder drop asks about subfolders");
+        app.acceptPopup();
+        wait([&]{return app.adding_.empty();},"scan all dropped folders");
+        require(lib.groups.size()==4 && !lib.groups[1].size() && lib.groups[2].size()==1 && lib.groups[3].size()==1 &&
+                !app.playing() && !app.opening_ && !app.player_.active() && lib.current()->path==root/L"1.wav",
+                "dropping empty and populated folders leaves playback stopped");
         app.add({root/L"故事乙"});
         app.add({root/L"1.wav"});
         wait([&]{return app.adding_.empty() && app.playing() && !app.opening_;},"finish superseded import");
@@ -642,10 +657,25 @@ public:
         require(app.defaultAlbumLabel()==L"默认专辑" && !lib.defaultId && lib.groups.empty() && app.rows_.empty(),
                 "startup, display hints and invalid paths leave the default album absent");
         app.add({folder});
-        wait([&]{return app.adding_.empty() && !app.opening_ && app.playing();},"folder alone plays");
-        const int other=lib.activeId;
+        wait([&]{return app.adding_.empty();},"import a folder without activating it");
+        const int other=lib.targetId;
+        require(lib.find(other) && lib.find(other)->size()==2 && !lib.activeId && !app.playing() && !app.opening_,
+                "a folder creates an album without starting a track");
         app.add({first},other);
-        require(!lib.defaultId && lib.groups.size()==1,"a folder or explicit destination needs no default album");
+        wait([&]{return !app.opening_ && app.playing();},"play an explicit single in the chosen album");
+        require(!lib.defaultId && lib.groups.size()==1 && lib.activeId==other && lib.current()->path==first,
+                "a folder or explicit destination needs no default album");
+        app.toggle();
+        app.seek(2.);
+        wait([&]{return app.player_.state().seconds>=1.95;},"pause in the target album");
+        const auto extra=dir/L"拖入专辑";
+        fs::create_directory(extra);
+        makeWave(extra/L"00.wav");
+        app.add({extra},other,App::ImportSource::drop);
+        app.acceptPopup();
+        wait([&]{return app.adding_.empty() && lib.find(other)->size()==3;},"scan a folder dropped on the album");
+        require(!app.opening_ && !app.playing() && lib.activeId==other && lib.current()->path==first &&
+                app.player_.state().seconds>=1.95,"new tracks sorted before a paused song do not start or rewind it");
         app.add({first,second});
         wait([&]{return !app.opening_ && !app.pendingTags_ && app.playing();},"default album playback");
         const int id=lib.defaultId;
@@ -859,7 +889,10 @@ public:
         mouse(WM_MOUSEMOVE,{app.ui_.list.cx(),app.ui_.list.bottom-3});
         app.handle(WM_TIMER,App::dragTimer,0);
         require(app.scroll_>0,"drag at edge scrolls automatically");
-        app.key(VK_ESCAPE,false);
+        {
+            TestKeyboard keyboard;
+            app.key(VK_ESCAPE,false);
+        }
         require(app.scroll_==0 && !app.drag_.active() && lib.defaultAlbum().size()==2,"escape restores scroll");
         // Start below expanded songs, scroll the folded albums to both ends
         // and release on the first insertion line without using the top bar.

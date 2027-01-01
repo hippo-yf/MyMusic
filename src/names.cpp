@@ -47,7 +47,7 @@ SourceName Monitor::Directory::resolve(const fs::path& original,uint64_t known,b
     return {original.parent_path()/file->first,file->second.id};
 }
 
-void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,std::stop_token stop) {
+void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,Snapshot::FileMap& withoutSheet,std::stop_token stop) {
     auto resolve=[&](const fs::path& path,uint64_t& key,bool folder,FileStamp& stamp) {
         if (path==path.root_path()) return path;
         auto entry=directories.find(path.parent_path());
@@ -74,6 +74,8 @@ void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,std::stop_to
         if (stamp.modified && !data.manual) data.files.emplace(std::move(actual),stamp);
         else data.checkSingle(actual);
     }
+    data.sheets.insert(sheets.begin(),sheets.end());
+    data.readCues(stop,&withoutSheet,formats);
 }
 
 void Playlist::refreshNames(const Snapshot& snapshot,Changes& changes) {
@@ -109,22 +111,27 @@ void Playlist::refreshNames(const Snapshot& snapshot,Changes& changes) {
         for (const auto& path:excluded) updated.insert(rebase(path));
         excluded.swap(updated);
     }
-    for (int i=0;i<size();++i) {
-        auto& track=items[i];
+    const auto selected=valid(current)?&items[current]:nullptr;
+    visitStored([&](Track& track) {
         auto it=snapshot.names.find(track.path);
-        if (it==snapshot.names.end() && moved.empty()) continue;
+        if (it==snapshot.names.end() && moved.empty()) return;
         auto path=rebase(track.path);
         if (it!=snapshot.names.end()) {
             path=it->second.path;
             track.fileId=it->second.fileId;
             changes.identity=true;
         }
-        if (path==track.path) continue;
-        if (!track.title.empty() && track.title==track.nameView()) track.useFilename();
+        if (path==track.path) return;
+        if (!track.part && !track.title.empty() && track.title==track.nameView()) track.useFilename();
+        if (track.part) {
+            auto part=std::make_shared<cue::Part>(*track.part);
+            part->sheet=samePath(part->sheet,track.path)?path:rebase(part->sheet);
+            track.part=std::move(part);
+        }
         track.path=std::move(path);
         track.requested=false;
-        if (i==current) changes.selectedRenamed=true;
+        if (&track==selected) changes.selectedRenamed=true;
         changes.renamed=true;
         ++changes.updated;
-    }
+    });
 }

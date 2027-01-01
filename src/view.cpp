@@ -78,11 +78,12 @@ std::wstring formatInfo(const Track& item, InfoLevel level) {
     const auto& data = item.info;
     std::wstring out = fileType(item);
     const bool dsd=data.bits==1 && data.sampleRate && (out==L"DSF" || out==L"DFF");
+    if (item.part) out+=L"  ·  CUE "+std::to_wstring(item.trackNumber());
     if (dsd) out+=L"  ·  DSD"+std::to_wstring(data.sampleRate/44100);
     if (dsd && (level==InfoLevel::player || level==InfoLevel::encoding))
         return out+L"  ·  "+decimalLabel(data.sampleRate/1.e6,4)+L" MHz  ·  "+
             std::to_wstring((data.bitrate+500ull)/1000)+L" kbps";
-    if (level!=InfoLevel::encoding) {
+    if (level!=InfoLevel::encoding && !item.part) {
         if (data.bytes >= 1024*1024)
             out += L"  ·  "+decimalLabel(data.bytes/1048576.,2)+L" MB";
         else if (data.bytes)
@@ -90,7 +91,7 @@ std::wstring formatInfo(const Track& item, InfoLevel level) {
     }
     if (level==InfoLevel::compact) return out;
     if (data.bitrate) out += L"  ·  "+std::to_wstring((data.bitrate+500ull)/1000)+L" kbps";
-    else if (data.bytes && item.duration>0)
+    else if (!item.part && data.bytes && item.duration>0)
         out += L"  ·  ≈"+decimalLabel(data.bytes*.008/item.duration,0)+L" kbps";
     if (data.sampleRate && level!=InfoLevel::row) out += L"  ·  "+kiloLabel(data.sampleRate)+L" kHz";
     return out;
@@ -294,7 +295,7 @@ void App::drawAlbumRow(int i,const Playlist& album) {
     using enum Control;
     const auto& t=palette();
     const auto r=ui_.row(i,scroll_);
-    const bool stacked=ui_.stackedRows();
+    const bool stacked=ui_.stackedHeaders;
     const bool active=album.id==lib_.activeId;
     const bool expanded=filter_.expanded(album) && (!filter_.active() || filter_.counts.contains(album.id)) &&
                         !(drag_.active() && drag_.source.track<0);
@@ -313,31 +314,37 @@ void App::drawAlbumRow(int i,const Playlist& album) {
     }
     auto playButton=ui_.groupButton(groupPlay,i,scroll_);
     const bool current=i==ui_.playingRow;
-    const auto countBox=current?ui_.trackNumber:box(stacked?r.right-22:playButton.left-20,labelY,39,labelBottom-r.top);
+    const bool filtered=album.hasFilteredFiles();
+    const float right=ui_.countRight();
+    const auto match=filter_.counts.find(album.id);
+    const int total=current || match==filter_.counts.end()?album.size():match->second;
+    const auto digits=std::to_wstring(total);
+    const float size=Layout::countSize(total);
+    const float width=2+size*.62f*digits.size();
+    const Rect countBox{current?ui_.trackNumber.left-2:right-width,r.top,right,labelBottom};
     g_.text(album.name,{r.left+(stacked?30:compact?36:62),r.top,countBox.left-3,labelBottom},
             14,active?t.accent:t.ink,600);
     if (current) {
-        // The ordinal and total always refer to the complete, sorted album.
-        const float size=Layout::countSize(album.size());
-        g_.text(std::to_wstring(album.current+1),countBox,size,t.secondary,700,Align::right);
-        const Rect suffix{countBox.right,countBox.top,stacked?r.right-4:playButton.left,countBox.bottom};
-        g_.text(L"/"+std::to_wstring(album.size()),suffix,size,t.secondary,400);
+        // Shape the fraction as one right-aligned label, with just the link in bold.
+        const auto ordinal=std::to_wstring(album.current+1);
+        const lyrics::StyleRun link[]{{0,ordinal.size(),{.bold=true}}};
+        g_.text(ordinal+L"/"+digits,countBox,size,t.secondary,400,Align::right,false,1,{link});
     } else {
-        const auto match=filter_.counts.find(album.id);
-        const int hits=match==filter_.counts.end()?album.size():match->second;
-        g_.text(std::to_wstring(hits),countBox,Layout::countSize(hits),filter_.active()?t.accent:t.secondary,500,center);
+        g_.text(digits,countBox,size,filter_.active()?t.accent:t.secondary,500,Align::right);
     }
+    if (filtered) g_.icon(Icon::filter,right+Layout::filterMarkSpace/2,labelY,13,t.accent);
     if (drag_.active() && drag_.target.header==i) {
         const bool same=drag_.source.group==album.id;
         g_.text(same?L"移到专辑开头":L"移入专辑",{playButton.left,playButton.top,r.right-16,playButton.bottom},
                 13,t.accent,600,Align::right);
         return;
     }
-    const float hoverHeight=stacked?20.f:31.f;
+    const float hoverWidth=std::min(28.f,playButton.width()-2);
+    const float hoverHeight=stacked?20.f:30.f;
     auto action=[&](Control control,Icon icon,Color ink) {
         auto button=ui_.groupButton(control,i,scroll_);
         bool hovered=hover_==Hit{control,i};
-        if (hovered) g_.fill(box(button.cx(),button.cy(),30,hoverHeight),t.light,8);
+        if (hovered) g_.fill(box(button.cx(),button.cy(),hoverWidth,hoverHeight),t.light,8);
         g_.icon(icon,button.cx(),button.cy(),18,hovered?t.accent:ink);
     };
     if (album.size()) action(groupPlay,active && playing()?Icon::pause:Icon::play,albumInk);
@@ -345,7 +352,7 @@ void App::drawAlbumRow(int i,const Playlist& album) {
     const auto sort=ui_.groupButton(groupSort,i,scroll_);
     const bool sortHot=hover_==Hit{groupSort,i};
     const auto ink=sortHot?t.accent:albumInk;
-    if (sortHot) g_.fill(box(sort.cx(),sort.cy(),30,hoverHeight),t.light,8);
+    if (sortHot) g_.fill(box(sort.cx(),sort.cy(),hoverWidth,hoverHeight),t.light,8);
     if (album.sorting.field==SortField::random)
         g_.icon(Icon::shuffle,sort.cx(),sort.cy(),18,ink);
     else {

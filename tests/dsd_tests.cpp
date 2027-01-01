@@ -1,4 +1,5 @@
 #include "dsd_reader.h"
+#include "cover_fixture.h"
 #include "id3.h"
 #include "library.h"
 #include "lyrics.h"
@@ -161,11 +162,12 @@ void metadata(const fs::path& dsf,const fs::path& dff,const Stereo& tiny) {
     auto frame=[](const char* type,const std::string& body) {
         return type+number(body.size(),4)+std::string(2,0)+body;
     };
+    const auto jpeg=covers::thumbnail(bitmapFixture(103,48,48));
+    const auto expected=covers::thumbnail(jpeg);
     auto data=frame("TIT2","\3测试")+frame("TPE1","\3artist")+frame("TALB","\3album")+
-        frame("APIC",std::string("\3image/jpeg\0\3\0",14)+"art")+
+        cover_fixture::picture("broken",3,3,0)+cover_fixture::picture(cover_fixture::bytes(jpeg),4,3,0)+
         frame("USLT",std::string("\3eng\0",5)+"[00:01]test");
-    check(data.size()<128,"test ID3 size");
-    auto tag=std::string("ID3\3\0\0",6)+number(data.size(),4)+data;
+    auto tag=cover_fixture::tag(data,3);
     write(dsf,tiny.dsf(true,tag));
     write(dff,tiny.dff(false,chunk("ID3 ",tag)));
     for (const auto& path:{dsf,dff}) {
@@ -174,7 +176,7 @@ void metadata(const fs::path& dsf,const fs::path& dff,const Stereo& tiny) {
         check(SUCCEEDED(dsd::inspect(file,info)) && info.tag,"tag position");
         auto tags=dsd::tags(file,info,{});
         check(tags.title==L"测试" && tags.artist==L"artist" && tags.album==L"album","ID3 text");
-        check(id3::cover(file,info.tag,info.tagEnd,{})==ImageBytes{'a','r','t'},"ID3 cover");
+        check(!expected.empty() && covers::embedded(path).jpeg==expected,"DSD skips broken front cover");
         auto sheet=lyrics::load(path);
         check(sheet.timed && sheet.lines.size()==1 && sheet.lines[0].text==L"test","ID3 lyrics");
         PcmReader reader(path);
@@ -271,7 +273,9 @@ int wmain(int argc,wchar_t** argv) try {
         check(argc==1,"expected --fixtures dir or --decode input output");
         auto dir=fs::temp_directory_path()/("MyMusicDSD-"+std::to_string(GetCurrentProcessId()));
         check(fs::create_directory(dir),"temporary directory");
+        winrt::init_apartment();
         test(dir);
+        winrt::uninit_apartment();
         fs::remove_all(dir);
         std::cout<<"DSD tests passed\n";
     }

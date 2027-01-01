@@ -26,3 +26,23 @@ inline std::string coverFixture(const std::filesystem::path& file,unsigned color
     if (key.empty()) throw std::runtime_error("store test JPEG");
     return key;
 }
+
+namespace cover_fixture {
+inline std::string bytes(const ImageBytes& image) {
+    return {reinterpret_cast<const char*>(image.data()),image.size()};
+}
+inline std::string number(size_t n,int count=4,bool little=false,int bits=8) {
+    std::string result(count,0);
+    for (int i=0;i<count;++i,n>>=bits) result[little?i:count-1-i]=char(n&((1u<<bits)-1));
+    return result;
+}
+inline std::string tag(const std::string& frames,int version=4) {
+    return "ID3"+std::string(1,char(version))+std::string(2,0)+number(frames.size(),4,false,7)+frames;
+}
+inline std::string picture(const std::string& image,int role=3,int version=4,int enc=3) {
+    auto data=char(enc)+(version==2?std::string("JPG"):std::string("image/jpeg\0",11))+
+        char(role)+std::string(enc==1 || enc==2?2:1,0)+image;
+    if (version==2) return "PIC"+number(data.size(),3)+data;
+    return "APIC"+number(data.size(),4,false,version==4?7:8)+std::string(2,0)+data;
+}
+}

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <winrt/base.h>
 #include <algorithm>
+#include <bit>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -56,11 +57,6 @@ void readCurve(std::istream& input,Bands& curve) {
 // Saved collection indices start at zero, with -1 meaning no selection.
 constexpr int savedSingles=-2;
 
-constexpr std::wstring_view formats[] = {
-    L".mp3", L".wav", L".flac", L".m4a", L".aac", L".wma",
-    L".ogg", L".opus", L".oga", L".m4b", L".aif", L".aiff", L".dsf", L".dff"
-};
-
 FileStamp stampFrom(const auto& data) {
     return {(uint64_t(data.ftLastWriteTime.dwHighDateTime)<<32)|data.ftLastWriteTime.dwLowDateTime,
             (uint64_t(data.nFileSizeHigh)<<32)|data.nFileSizeLow};
@@ -101,11 +97,13 @@ bool Track::updateStamp(FileStamp stamp) {
         coverId.reset();
         storedCover={};
     }
-    useFilename();
-    artist.clear();
-    album.reset();
+    if (!part) {
+        useFilename();
+        artist.clear();
+        album.reset();
+    }
     info={stamp.bytes};
-    duration=0;
+    duration=partDuration(0);
     level={};
     levelFailed=false;
     modified=stamp.modified;
@@ -114,12 +112,12 @@ bool Track::updateStamp(FileStamp stamp) {
     return true;
 }
 
-bool isAudio(const fs::path& path) {
+uint32_t ImportFilter::type(const fs::path& path) {
     // Check the ASCII suffix directly. A leading dot alone is a filename.
     const std::wstring_view name=path.native();
     const auto dot=name.rfind(L'.');
     if (!dot || dot==name.npos || name.size()-dot>5 ||
-        name[dot-1]==L'\\' || name[dot-1]==L'/' || name[dot-1]==L':') return false;
+        name[dot-1]==L'\\' || name[dot-1]==L'/' || name[dot-1]==L':') return 0;
     wchar_t lower[5];
     const auto suffix=name.substr(dot);
     for (size_t i=0;i<suffix.size();++i) {
@@ -127,7 +125,13 @@ bool isAudio(const fs::path& path) {
         lower[i]=c>=L'A' && c<=L'Z'?static_cast<wchar_t>(c+32):c;
     }
     const std::wstring_view ext(lower,suffix.size());
-    return std::find(std::begin(formats),std::end(formats),ext)!=std::end(formats);
+    for (size_t i=0;i<std::size(extensions);++i)
+        if (extensions[i]==ext) return 1u<<i;
+    return 0;
+}
+
+bool isAudio(const fs::path& path) {
+    return (ImportFilter::type(path)&~ImportFilter::sheet)!=0;
 }
 
 // A directory listing already supplies sizes and last-write times. Do not
@@ -159,6 +163,7 @@ void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token st
             } else {
                 auto path=folder/data.cFileName;
                 if (isAudio(path)) files.emplace(std::move(path),stampFrom(data));
+                else if (cue::isSheet(path)) sheets.insert(std::move(path));
             }
         } while (FindNextFileW(search.handle,&data));
         if (GetLastError()!=ERROR_NO_MORE_FILES) online=false;
@@ -203,14 +208,85 @@ Paths collectAudio(const Paths& input, bool recursive, std::stop_token stop) {
     return files;
 }
 
+void Snapshot::readCues(std::stop_token stop,FileMap* withoutSheet,ImportFilter filter) {
+    parts.clear();
+    // Music folders are also changed by unrelated artwork, lyrics and
+    // playlist saves. Don't reopen every unindexed FLAC/APE on each event.
+    if (withoutSheet) {
+        if (manual) withoutSheet->clear();
+        else std::erase_if(*withoutSheet,[&](const auto& item){return !files.contains(item.first);});
+    }
+    // A separate sheet with track names takes precedence over an embedded index.
+    for (const auto& sheet:sheets) {
+        if (stop.stop_requested()) return;
+        if (filter.blocked&ImportFilter::sheet) break;
+        for (auto& song:cue::read(sheet,stop)) {
+            if (!files.contains(song.path) || (filter.blocked && !filter.allows(song.path))) continue;
+            auto& tracks=parts[song.path];
+            if (tracks.empty() || samePath(tracks.front().part.sheet,sheet))
+                tracks.push_back(std::move(song));
+        }
+    }
+    for (const auto& [path,stamp]:files) {
+        if (stop.stop_requested()) return;
+        if (!stamp.modified || !cue::mayContainSheet(path) || parts.contains(path)) continue;
+        if (filter.blocked && !filter.allows(path)) continue;
+        if (withoutSheet) {
+            auto found=withoutSheet->find(path);
+            if (found!=withoutSheet->end() && found->second==stamp) continue;
+        }
+        auto tracks=cue::read(path,stop);
+        if (stop.stop_requested()) return;
+        if (!tracks.empty()) {
+            parts.emplace(path,std::move(tracks));
+            if (withoutSheet) withoutSheet->erase(path);
+        } else if (withoutSheet) withoutSheet->insert_or_assign(path,stamp);
+    }
+}
+
+void Track::assignPart(const cue::Song& song) {
+    const double full=part && !part->range.end && duration>0?part->range.start+duration:0;
+    if (part && part->range!=song.part.range) {level={};levelFailed=false;}
+    part=std::make_shared<cue::Part>(song.part);
+    requested=false;
+    path=song.path;
+    filenameTitle=false;
+    title=song.title.empty()?L"曲目 "+std::to_wstring(song.part.number):song.title;
+    artist=song.artist;
+    setAlbum(song.album);
+    duration=partDuration(full);
+}
+
+int Playlist::appendCue(const cue::Songs& songs) {
+    if (songs.empty()) return -1;
+    int first=-1;
+    for (const auto& song:songs) {
+        if (!formats.allows(song.path,song.part)) continue;
+        excluded.erase(song.path);
+        auto it=std::find_if(items.begin(),items.end(),[&](const Track& t) {
+            return (!t.part || t.trackNumber()==song.part.number) && samePath(song.path,t.path);
+        });
+        const int index=int(it-items.begin());
+        if (first<0) first=index;
+        if (it==items.end()) items.emplace_back().assignPart(song);
+        else if (!it->part || *it->part!=song.part) {
+            it->assignPart(song);
+            it->level={};it->cached=false;
+        }
+    }
+    return first<0?-1:applyOrder(first);
+}
+
 int Playlist::append(const Paths& paths) {
     std::map<fs::path, int, PathLess> known;
     for (int i = 0; i < size(); ++i) known.emplace(items[i].path, i);
     const int before = size();
     int firstAdded = -1;
     for (const auto& path : paths) {
-        if (!isAudio(path)) continue;
+        const auto type=ImportFilter::type(path);
+        if (!(type&~ImportFilter::sheet)) continue;
         auto normal = path.lexically_normal();
+        if (formats.blocked&type) continue;
         excluded.erase(normal);
         auto [it, added] = known.try_emplace(normal, size());
         if (firstAdded < 0) firstAdded = it->second;
@@ -221,6 +297,92 @@ int Playlist::append(const Paths& paths) {
         }
     }
     return size()==before ? firstAdded : applyOrder(firstAdded);
+}
+
+bool Playlist::hasFilteredFiles() const {
+    if (!formats.blocked) return false;
+    if (!filteredOut.empty()) return true;
+    // Check the scan totals, not the entire album, on each header repaint.
+    // Unused CUE sheets may be counted even when their format is enabled.
+    for (auto mask=formats.blocked&ImportFilter::all;mask;mask&=mask-1)
+        if (unlistedFiles_[std::countr_zero(mask)]) return true;
+    return false;
+}
+
+ImportFilter::Counts Playlist::fileCounts() const {
+    auto counts=unlistedFiles_;
+    // Several virtual tracks can share an image and an external sheet. An
+    // embedded index has no file of its own. A whole-file fallback can also
+    // coexist with hidden external parts, so count their source just once.
+    std::set<fs::path,PathLess> split;
+    auto collect=[&](const Track& t) {
+        if (!t.part) return;
+        split.insert(t.path);
+        if (cue::isSheet(t.part->sheet)) split.insert(t.part->sheet);
+    };
+    for (const auto& t:items) collect(t);
+    for (const auto& entry:filteredOut) collect(entry.track);
+    auto count=[&](const fs::path& path) {
+        if (auto type=ImportFilter::type(path)) ++counts[std::countr_zero(type)];
+    };
+    for (const auto& file:split) count(file);
+    for (const auto& t:items) if (!t.part && !split.contains(t.path)) count(t.path);
+    for (const auto& entry:filteredOut)
+        if (!entry.track.part && !split.contains(entry.track.path)) count(entry.track.path);
+    return counts;
+}
+
+Changes Playlist::setFormats(ImportFilter filter) {
+    formats=filter;
+    Changes changes;
+    // A folder can supply the whole audio file (or its embedded index)
+    // while an external CUE is disabled. Restore the original parts once.
+    std::set<fs::path,PathLess> restoredSheets;
+    for (const auto& entry:filteredOut) {
+        const auto& t=entry.track;
+        if (!accepts(t)) continue;
+        ++changes.added;
+        if (t.part && cue::isSheet(t.part->sheet)) restoredSheets.insert(t.path);
+    }
+    auto replaced=[&](const Track& t) {
+        return !restoredSheets.empty() && (!t.part || !cue::isSheet(t.part->sheet)) &&
+               restoredSheets.contains(t.path);
+    };
+    for (const auto& t:items)
+        if (!accepts(t) || replaced(t)) ++changes.removed;
+    if (!changes) return changes;
+
+    if (filteredOut.empty())
+        canRestoreOrder_=!manualOrder && (sorting.field==SortField::chapter || sorting.field==SortField::filename);
+    const auto selected=valid(current)?&items[current]:nullptr;
+    int cursor=-1;
+    std::vector<Track> visible;
+    std::vector<FilteredTrack> hidden;
+    visible.reserve(size()+changes.added-changes.removed);
+    hidden.reserve(filteredOut.size()+changes.removed-changes.added);
+    visitStored([&](Track& track) {
+        const bool replace=replaced(track);
+        const bool keep=!replace && accepts(track);
+        if (&track==selected) {
+            cursor=static_cast<int>(visible.size());
+            changes.selectedFiltered=!keep;
+        }
+        if (keep) visible.push_back(std::move(track));
+        else if (!replace) {
+            track.requested=false;
+            hidden.push_back({static_cast<int>(visible.size()),std::move(track)});
+        }
+    });
+    filteredOut.swap(hidden);
+    items.swap(visible);
+    if (changes.selectedFiltered) {
+        resumeSeconds.reset();
+        if (mode==Mode::reverse && cursor>0) --cursor;
+    }
+    current=cursor<0?first():std::min(cursor,size()-1);
+    if (changes.added && (!canRestoreOrder_ || !restoredSheets.empty())) applyOrder();
+    else resetShuffle();
+    return changes;
 }
 
 int Playlist::applyOrder(int target) {
@@ -249,25 +411,33 @@ void Playlist::select(int index) {
     resetShuffle();
 }
 
-Track Playlist::remove(int index) {
+Track Playlist::remove(int index,bool reordering) {
     if (!valid(index)) return {};
     if (index==current) resumeSeconds.reset();
     if (linked(items[index].path)) excluded.insert(items[index].path);
+    // Explicit removal also removes a hidden alternative for the same file.
+    if (!reordering) std::erase_if(filteredOut,[&](FilteredTrack& entry) {
+        if (entry.before>index) --entry.before;
+        return !items[index].part && samePath(entry.track.path,items[index].path);
+    });
     auto removed=std::move(items[index]);
     items.erase(items.begin() + index);
     if (index < current || current >= size() || (index==current && current>0 && mode==Mode::reverse))
         --current;
-    if (items.empty()) manualOrder=false;
+    if (items.empty() && filteredOut.empty()) manualOrder=false;
     resetShuffle();
     return removed;
 }
 
 void Playlist::clear() {
     manualOrder=folderName=false;
+    canRestoreOrder_=false;
     sorting={};
     folders.clear();
     excluded.clear();
     items.clear();
+    filteredOut.clear();
+    unlistedFiles_={};
     current = -1;
     resumeSeconds.reset();
     resetShuffle();
@@ -331,25 +501,22 @@ Playlist& Library::defaultAlbum() {
     return insertDefault({},0);
 }
 
-Row Library::matchOpenFiles(Paths& paths) const {
-    if (paths.empty()) return {};
-    // Search the saved album order, including folded and filtered-out rows.
-    // Remove each match once so later albums cannot replace the first one.
-    std::set<fs::path,PathLess> missing(paths.begin(),paths.end());
-    Row first;
+Library::OpenMatches Library::matchOpenFiles(const Paths& paths) const {
+    OpenMatches matches;
+    for (const auto& path:paths) matches.try_emplace(path);
+    size_t remaining=matches.size();
+    if (!remaining) return matches;
+    // Only visible tracks are playable. Search in saved album order,
+    // independent of temporary search results and collapsed rows.
     for (const auto& album:groups) {
         for (int i=0;i<album.size();++i) {
-            const auto& path=album.items[i].path;
-            if (!missing.erase(path)) continue;
-            if (samePath(path,paths.front())) first={album.id,i};
-            if (missing.empty()) {
-                paths.clear();
-                return first;
-            }
+            auto hit=matches.find(album.items[i].path);
+            if (hit==matches.end() || hit->second.group) continue;
+            hit->second={album.id,i};
+            if (!--remaining) return matches;
         }
     }
-    std::erase_if(paths,[&](const auto& path){return !missing.contains(path);});
-    return first;
+    return matches;
 }
 
 void Library::restoreSingles(Playlist singles,size_t preceding) {
@@ -452,37 +619,124 @@ bool FolderSource::contains(const fs::path& path) const {
 Changes Playlist::reconcile(const Snapshot& snapshot) {
     Changes changes;
     refreshNames(snapshot,changes);
+    if (changes.renamed) canRestoreOrder_=false;
+    // Renaming a file can also change its extension.
+    if (changes.renamed && (formats.blocked || !filteredOut.empty())) {
+        auto delta=setFormats(formats);
+        changes.added+=delta.added;
+        changes.removed+=delta.removed;
+        changes.selectedFiltered=delta.selectedFiltered;
+    }
     // Keep the active song by path, even if files before it were removed.
     const auto selected=valid(current)?items[current].path:fs::path{};
+    const auto selectedNumber=valid(current)?items[current].trackNumber():0;
     // Snapshot keys already have stable addresses and case-insensitive
     // uniqueness. Only paths absent from this scan need a separate copy.
     std::unordered_set<const fs::path*> known;
-    known.reserve(std::min(items.size(),snapshot.files.size()));
+    known.reserve(std::min(items.size()+filteredOut.size(),snapshot.files.size()));
     std::set<fs::path,PathLess> unlisted;
+    std::set<const cue::Song*> present;
+    std::set<const fs::path*> expanding;
+    auto deleted=[&](const fs::path& path) {
+        return snapshot.deleted.contains(path) || std::any_of(snapshot.scanned.begin(),snapshot.scanned.end(),
+            [&](const auto& source){return source.contains(path);});
+    };
+    // Only a complete directory listing can retire a missing external index.
+    // Leave the image unclaimed so this same scan can import its embedded
+    // index or the whole file, including when the old parts were filtered.
+    auto lostSheet=[&](const Track& track) {
+        return track.part && cue::isSheet(track.part->sheet) &&
+               !snapshot.sheets.contains(track.part->sheet) && deleted(track.part->sheet);
+    };
+    std::erase_if(filteredOut,[&](FilteredTrack& entry) {
+        auto& track=entry.track;
+        auto file=snapshot.files.find(track.path);
+        if ((file==snapshot.files.end() && deleted(track.path)) ||
+            (file!=snapshot.files.end() && file->second.modified && lostSheet(track))) {
+            changes.identity=true;
+            return true;
+        }
+        track.unavailable=file==snapshot.files.end() || !file->second.modified;
+        if (file!=snapshot.files.end()) {
+            if (!formats.allows(track.path)) known.insert(&file->first);
+            if (!track.unavailable && track.updateStamp(file->second)) changes.identity=true;
+        }
+        return false;
+    });
+    // Keep the insertion positions of hidden tracks in sync with deletions
+    // in the visible queue in one pass, including manual album order.
+    const int removedBefore=changes.removed;
+    int index=0;
+    auto nextHidden=filteredOut.begin();
     std::erase_if(items,[&](Track& item) {
+        while (nextHidden!=filteredOut.end() && nextHidden->before<=index) {
+            nextHidden->before-=changes.removed-removedBefore;
+            ++nextHidden;
+        }
+        ++index;
         const auto found=snapshot.files.find(item.path);
-        if (found==snapshot.files.end() && (snapshot.deleted.contains(item.path) ||
-            std::any_of(snapshot.scanned.begin(),snapshot.scanned.end(),
-                        [&](const auto& source){return source.contains(item.path);}))) {
+        if (found==snapshot.files.end() && deleted(item.path)) {
+            ++changes.removed;
+            return true;
+        }
+        if (found!=snapshot.files.end() && found->second.modified && lostSheet(item)) {
+            expanding.insert(&found->first);
             ++changes.removed;
             return true;
         }
         const bool unique=found==snapshot.files.end()?unlisted.insert(item.path).second:
                                                      known.insert(&found->first).second;
-        if (!unique) {++changes.removed;return true;}
+        if (!unique && !item.part) {++changes.removed;return true;}
         const bool missing=found==snapshot.files.end() || !found->second.modified;
         if (missing!=item.unavailable) {item.unavailable=missing; item.levelFailed=false; changes.availability=true;}
         if (missing) return false;
         bool renamed=found->first!=item.path;
         if (renamed) {
-            if (!item.title.empty() && item.title==item.nameView()) item.useFilename();
+            if (!item.part && !item.title.empty() && item.title==item.nameView()) item.useFilename();
             item.path=found->first;
         }
-        if (item.updateStamp(found->second) || renamed) ++changes.updated;
+        bool updated=item.updateStamp(found->second) || renamed;
+        if (auto p=snapshot.parts.find(item.path);p!=snapshot.parts.end() &&
+            !p->second.empty() && formats.allows(item.path,p->second.front().part)) {
+            const auto& parts=p->second;
+            auto track=std::find_if(parts.begin(),parts.end(),[&](const auto& s){
+                return !item.part || s.part.number==item.trackNumber();
+            });
+            if (track==parts.end() || !present.insert(&*track).second) {++changes.removed;return true;}
+            if (!item.part || *item.part!=track->part || (!track->title.empty() && item.title!=track->title) ||
+                (!track->artist.empty() && item.artist!=track->artist) || !item.album || *item.album!=track->album) {
+                if (!item.part) expanding.insert(&found->first);
+                if (!item.part || item.range()!=track->part.range) {item.level={}; item.cached=false;}
+                item.assignPart(*track);
+                updated=true;
+            }
+        }
+        if (updated) ++changes.updated;
         return false;
     });
+    for (;nextHidden!=filteredOut.end();++nextHidden) nextHidden->before=size();
+    unlistedFiles_={};
     for (const auto& [path,stamp]:snapshot.files) {
-        if (!stamp.modified || known.contains(&path) || excluded.contains(path) || !linked(path)) continue;
+        if (!stamp.modified || excluded.contains(path) || (!linked(path) && !expanding.contains(&path))) continue;
+        if (formats.blocked) {
+            const auto type=ImportFilter::type(path);
+            if (formats.blocked&type) {
+                if (!known.contains(&path)) ++unlistedFiles_[std::countr_zero(type)];
+                continue;
+            }
+        }
+        if (auto p=snapshot.parts.find(path);p!=snapshot.parts.end() && !p->second.empty() &&
+            formats.allows(path,p->second.front().part)) {
+            for (const auto& song:p->second) if (!present.contains(&song)) {
+                auto& t=items.emplace_back();
+                t.assignPart(song);
+                t.modified=stamp.modified;
+                t.info.bytes=stamp.bytes;
+                ++changes.added;
+            }
+            continue;
+        }
+        if (known.contains(&path)) continue;
         Track track{path};
         track.useFilename();
         track.modified=stamp.modified;
@@ -490,9 +744,20 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
         items.push_back(std::move(track));
         ++changes.added;
     }
+    if (!snapshot.sheets.empty() && !folders.empty()) {
+        auto sheets=snapshot.sheets;
+        visitStored([&](const Track& t) {
+            if (t.part) sheets.erase(t.part->sheet);
+        });
+        for (const auto& file:sheets)
+            if (linked(file)) ++unlistedFiles_[std::countr_zero(ImportFilter::sheet)];
+    }
+    if (changes.updated) canRestoreOrder_=false;
     if (changes.added || changes.removed || changes.renamed ||
         (changes.updated && !manualOrder && sorting.metadata())) {
-        auto it=std::find_if(items.begin(),items.end(),[&](auto& item){return samePath(item.path,selected);});
+        auto it=std::find_if(items.begin(),items.end(),[&](auto& item){
+            return (!selectedNumber || item.trackNumber()==selectedNumber) && samePath(item.path,selected);
+        });
         const bool removed=it==items.end() && current>=0;
         const int oldSlot=current;
         current=it==items.end() ? -1 : static_cast<int>(it-items.begin());
@@ -742,6 +1007,8 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
                     hasInline_=true;
                     item.coverId.reset();
                 }
+                // Old versions also marked transient thumbnail failures as known.
+                item.coverKnown=item.storedCover.length || !item.coverKey().empty();
                 item.path=wide(path);
                 if (!item.path.is_absolute() || !isAudio(item.path)) continue;
                 if (!currentSeek) {
@@ -781,7 +1048,24 @@ bool Library::hasSavedPitch() const {
     });
 }
 
+bool Library::hasCue() const {
+    for (const auto& list:groups)
+        for (const auto& item:list.items) if (item.part) return true;
+    return false;
+}
+
+bool Library::hasFormatFilters() const {
+    return std::any_of(groups.begin(),groups.end(),[](const Playlist& list){return list.formats.blocked!=0;});
+}
+
 Library::PlaylistEncoding Library::playlistEncoding() const {
+    if (hasFormatFilters()) return PlaylistEncoding::albumFormats;
+    if (!session.lyricFolders.empty()) return PlaylistEncoding::lyricFolders;
+    // Earlier readers also reject standalone APE files in a track record.
+    for (const auto& list:groups)
+        for (const auto& item:list.items)
+            if (item.part || !_wcsicmp(item.path.extension().c_str(),L".ape")) return PlaylistEncoding::cueTracks;
+    if (session.lyricsByLine) return PlaylistEncoding::lineLyrics;
     // 1.5.0 rejects speeds above 3x and manually selected ASS files.
     // Auto-matched sidecars store no path and need no upgrade backup.
     if (session.mistSpeed>30) return PlaylistEncoding::assOrFastMist;

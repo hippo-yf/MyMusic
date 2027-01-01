@@ -12,6 +12,7 @@ public:
     static constexpr UINT changed=WM_APP+5;
     explicit Monitor(HWND window);
     void follow(const Library& library);
+    void setFormats(int id,ImportFilter formats);
     void refresh(int id);
     std::vector<Snapshot> drain();
 private:
@@ -30,7 +31,9 @@ private:
         int id;
         std::vector<FolderSource> folders;
         std::vector<SourceName> singles;
-        void scan(Snapshot& data,DirectoryMap& directories,std::stop_token stop);
+        std::set<std::filesystem::path,PathLess> sheets;
+        ImportFilter formats;
+        void scan(Snapshot& data,DirectoryMap& directories,Snapshot::FileMap& withoutSheet,std::stop_token stop);
     };
     HWND window_;
     std::mutex mutex_;
@@ -38,6 +41,7 @@ private:
     unsigned revision_{};
     bool notified_{};
     std::set<int> requested_;
+    std::map<int,ImportFilter> pendingFormats_;
     std::vector<Source> sources_;
     std::vector<Snapshot> ready_;
     void run(std::stop_token stop);

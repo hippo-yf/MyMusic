@@ -652,10 +652,119 @@ Sheet parse(Text text) {
     return timed;
 }
 
-Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop) {
+struct FolderIndex::Root {
+    struct Less {
+        bool operator()(const std::wstring& a,const std::wstring& b) const {
+            return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_LESS_THAN;
+        }
+    };
+    fs::path path;
+    std::map<std::wstring,std::vector<fs::path>,Less> files;
+    HANDLE watch=INVALID_HANDLE_VALUE;
+    explicit Root(const fs::path& p):path(p) {}
+    ~Root() {reset();}
+    void reset() {
+        if (watch!=INVALID_HANDLE_VALUE) FindCloseChangeNotification(watch);
+        watch=INVALID_HANDLE_VALUE;
+        files.clear();
+    }
+    bool prepare(std::stop_token stop) {
+        if (watch!=INVALID_HANDLE_VALUE && WaitForSingleObject(watch,0)==WAIT_TIMEOUT) return true;
+        reset();
+        // Watch before listing so changes during a long scan are not lost.
+        // Text itself is always read afresh, only file names are cached.
+        watch=FindFirstChangeNotificationW(path.c_str(),TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME);
+        std::vector<fs::path> pending{path};
+        while (!pending.empty()) {
+            auto folder=std::move(pending.back());
+            pending.pop_back();
+            if (stop.stop_requested()) {reset();return false;}
+            WIN32_FIND_DATAW data{};
+            struct Search {
+                HANDLE handle;
+                ~Search() {if (handle!=INVALID_HANDLE_VALUE) FindClose(handle);}
+            };
+            Search listing{FindFirstFileExW((folder/L"*").c_str(),FindExInfoBasic,&data,FindExSearchNameMatch,nullptr,0)};
+            if (listing.handle==INVALID_HANDLE_VALUE) continue;
+            do {
+                if (stop.stop_requested()) {reset();return false;}
+                const Text name=data.cFileName;
+                if (name==L"." || name==L"..") continue;
+                if (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
+                    // Never follow a junction back into the same tree.
+                    if (!(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+                        pending.push_back(folder/data.cFileName);
+                } else if (supported(data.cFileName)) {
+                    auto file=folder/data.cFileName;
+                    files[file.stem().wstring()].push_back(std::move(file));
+                }
+            } while (FindNextFileW(listing.handle,&data));
+        }
+        return true;
+    }
+    Sheet match(const std::wstring& name,std::stop_token stop) {
+        auto it=files.find(name);
+        if (it==files.end()) return {};
+        auto& paths=it->second;
+        // Match the normal format preference on ties. For identical formats,
+        // prefer the shallower file, then the path in a stable order.
+        auto priority=[](const fs::path& file) {
+            const auto ext=file.extension();
+            size_t i=0;
+            while (i<std::size(extensions) && _wcsicmp(ext.c_str(),extensions[i].data())) ++i;
+            return std::pair{i,std::count(file.native().begin(),file.native().end(),fs::path::preferred_separator)};
+        };
+        std::sort(paths.begin(),paths.end(),[&](const auto& a,const auto& b) {
+            auto x=priority(a),y=priority(b);
+            return x==y?Less{}(a.native(),b.native()):x<y;
+        });
+        Sheet best;
+        auto quality=Quality::empty;
+        for (const auto& file:paths) {
+            if (stop.stop_requested()) return {};
+            auto sheet=readFile(file);
+            const auto rank=sheet.quality();
+            if (rank==Quality::styledWords) return sheet;
+            if (rank>quality) {quality=rank;best=std::move(sheet);}
+        }
+        return best;
+    }
+};
+
+FolderIndex::FolderIndex()=default;
+FolderIndex::~FolderIndex()=default;
+
+void FolderIndex::configure(std::span<const fs::path> folders,bool refresh) {
+    if (!refresh && std::equal(folders.begin(),folders.end(),roots_.begin(),roots_.end(),
+        [](const auto& path,const auto& root){return path==root->path;})) return;
+    roots_.clear();
+    for (const auto& path:folders) roots_.push_back(std::make_unique<Root>(path));
+}
+
+Sheet FolderIndex::find(const fs::path& audio,Text trackTitle,std::stop_token stop) {
+    const auto name=audio.stem().wstring();
+    const std::wstring title(trackTitle);
+    for (auto& root:roots_) {
+        if (stop.stop_requested() || !root->prepare(stop)) return {};
+        if (!title.empty() && CompareStringOrdinal(title.c_str(),-1,name.c_str(),-1,TRUE)!=CSTR_EQUAL) {
+            auto sheet=root->match(title,stop);
+            if (!sheet.lines.empty()) {sheet.trackRelative=true;return sheet;}
+        }
+        auto sheet=root->match(name,stop);
+        if (!sheet.lines.empty()) return sheet;
+    }
+    return {};
+}
+
+Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,FolderIndex* folders,Text trackTitle) {
     if (audio.empty() || stop.stop_requested()) return {};
     if (!manual.empty() && supported(manual)) {
         auto sheet=readFile(manual);
+        if (!sheet.lines.empty()) {sheet.trackRelative=true;return sheet;}
+    }
+    if (folders && !stop.stop_requested()) {
+        auto sheet=folders->find(audio,trackTitle,stop);
         if (!sheet.lines.empty()) return sheet;
     }
     Sheet best;

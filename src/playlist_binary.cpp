@@ -24,7 +24,8 @@ static_assert(std::endian::native==std::endian::little && sizeof(wchar_t)==2 &&
               sizeof(float)==4 && sizeof(double)==8);
 constexpr uint32_t blockSize=64*1024;
 constexpr DWORD algorithm=COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW;
-constexpr uint32_t schema=1,sidebarSchema=2,mistSchema=3,fontSchema=4;
+constexpr uint32_t schema=1,sidebarSchema=2,mistSchema=3,fontSchema=4,lyricModeSchema=5,cueSchema=6;
+constexpr uint32_t lyricFolderSchema=7,formatSchema=8;
 constexpr uint32_t maxText=1024*1024, maxPath=32767, maxRecords=10000000;
 // Append new fields here. The original codes for duration (5) and shuffle
 // (6) must not change when items move in the sort menu.
@@ -290,9 +291,9 @@ void writeTrack(Output& out,const Track& t,const Track* prev,std::string_view ke
     check(!ec && file.is_absolute() && path.size()<=maxPath && path.find(L'\0')==path.npos && isAudio(file));
     const std::wstring_view last=prev && prev->path.is_absolute()?std::wstring_view(prev->path.native()):std::wstring_view{};
     const auto prefix=last.empty()?0:std::mismatch(path.begin(),path.end(),last.begin(),last.end()).first-path.begin();
-    const uint8_t flags=(t.cached?cached:0) | (t.coverKnown || !key.empty()?coverKnown:0) |
+    const uint8_t flags=(t.cached?cached:0) | (!key.empty()?coverKnown:0) |
         (t.unavailable?unavailable:0) | (t.level.measured()?measured:0) | (t.level.sampled?sampled:0) |
-        ((t.filenameTitle && t.title.empty()) || (!t.title.empty() && t.title==t.nameView())?stemTitle:0) |
+        (!t.part && ((t.filenameTitle && t.title.empty()) || (!t.title.empty() && t.title==t.nameView()))?stemTitle:0) |
         (prev && t.artist==prev->artist?sameArtist:0) |
         (prev && key==prev->coverKey() && !prev->storedCover.length?sameKey:0);
     const auto* lastAlbum=prev?prev->album.get():nullptr;
@@ -315,7 +316,7 @@ void writeTrack(Output& out,const Track& t,const Track* prev,std::string_view ke
     if (flags&measured) out.fields(t.level.rms,t.level.peak);
 }
 
-struct Revisions { bool levels,seek; };
+struct Revisions { bool levels,seek; uint32_t schema; };
 void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
     auto flags=in.value<uint8_t>();
     const auto packed=in.value<uint16_t>();
@@ -346,7 +347,8 @@ void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
     auto& a=t.info;
     in.fields(t.duration,a.bytes,a.bitrate,a.sampleRate,a.channels,a.bits,t.modified,t.fileId);
     t.cached=(flags&cached)!=0;
-    t.coverKnown=(flags&coverKnown)!=0;
+    // A negative result is session-local. Reprobe old empty entries lazily.
+    t.coverKnown=!t.coverKey().empty();
     t.unavailable=(flags&unavailable)!=0;
     if (flags&measured) {
         AudioLevel level;
@@ -367,19 +369,40 @@ void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
 // The old "singles before this header" field was -1 or nonnegative.
 // Older readers treat any negative value as an ordinary album at the end.
 constexpr int defaultAlbumMarker=-2;
-void writeList(Output& out,Playlist& list,size_t presetCount,
+bool validPart(const cue::Part& part,const Track& track) {
+    const auto [start,end]=part.range;
+    return part.sheet.is_absolute() && (cue::isSheet(part.sheet) || samePath(part.sheet,track.path)) &&
+           part.number>0 && part.number<=999 && std::isfinite(start) && start>=0 &&
+           std::isfinite(end) && (!end || end>start) && start<=1.e10 && end<=1.e10;
+}
+void writeList(Output& out,Playlist& list,size_t presetCount,uint32_t version,
                int placement=-1) {
+    // Schema 8 already stores a complete album and its filter. Interleave
+    // hidden tracks without copying them or changing the playing queue.
+    std::vector<Track*> stored;
+    int current=list.current;
+    if (!list.filteredOut.empty()) {
+        check(version>=formatSchema && list.formats.blocked);
+        const auto selected=list.valid(current)?&list.items[current]:nullptr;
+        stored.reserve(list.items.size()+list.filteredOut.size());
+        list.visitStored([&](Track& t) {
+            if (&t==selected) current=static_cast<int>(stored.size());
+            stored.push_back(&t);
+        });
+    }
+    const auto count=stored.empty()?list.items.size():stored.size();
+    auto at=[&](size_t i)->Track& {return stored.empty()?list.items[i]:*stored[i];};
     // Keep the normal record layout unchanged. Only customized tracks need a
     // path and a delay, and the text itself never belongs in the playlist.
     std::vector<uint32_t> customized;
-    for (uint32_t i=0;i<list.items.size();++i)
-        if (list.items[i].lyricSettings) customized.push_back(i);
+    for (uint32_t i=0;i<count;++i)
+        if (at(i).lyricSettings) customized.push_back(i);
     const bool bookmark=list.id>0 && list.valid(list.current) && list.resumeSeconds.has_value();
     const bool customOrder=list.sorting!=TrackSort{};
     const uint8_t flags=int(list.expanded) | (list.manualOrder<<1) | (list.folderName<<2) |
                         (!customized.empty()<<3) | (bookmark<<4) | (customOrder<<5) |
                         (list.savedPlayback.has_value()<<6) | (list.eqSource.has_value()<<7);
-    out.fields(flags,list.current,placement);
+    out.fields(flags,current,placement);
     if (bookmark) {
         check(std::isfinite(*list.resumeSeconds) && *list.resumeSeconds>=0);
         out.value(*list.resumeSeconds);
@@ -404,19 +427,36 @@ void writeList(Output& out,Playlist& list,size_t presetCount,
     }
     out.count(list.excluded.size());
     for (const auto& path:list.excluded) out.text(path.native(),maxPath);
-    out.count(list.items.size());
+    out.count(count);
     const Track* prev=nullptr;
-    for (auto& t:list.items) {
+    uint32_t parts=0;
+    for (uint32_t i=0;i<count;++i) {
+        auto& t=at(i);
+        if (t.part) ++parts;
         writeTrack(out,t,prev,out.cover(t));
         prev=&t;
     }
     if (!customized.empty()) {
         out.count(customized.size());
         for (auto i:customized) {
-            const auto& prefs=*list.items[i].lyricSettings;
+            const auto& prefs=*at(i).lyricSettings;
             out.fields(i,prefs.delay);
             out.text(prefs.file.native(),maxPath);
         }
+    }
+    if (version>=cueSchema) {
+        out.count(parts);
+        for (uint32_t i=0;parts && i<count;++i) {
+            const auto& t=at(i);
+            if (!t.part) continue;
+            check(validPart(*t.part,t));
+            out.fields(i,t.part->number,t.part->range.start,t.part->range.end);
+            out.text(t.part->sheet.native(),maxPath);
+        }
+    }
+    if (version>=formatSchema) {
+        check(!(list.formats.blocked&~ImportFilter::all));
+        out.value(list.formats.blocked);
     }
 }
 int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
@@ -471,6 +511,20 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
                   (prefs.file.empty() || (prefs.file.is_absolute() && lyrics::supported(prefs.file))));
             list.items[index].lyricSettings=std::make_shared<LyricSettings>(std::move(prefs));
         }
+    }
+    if (current.schema>=cueSchema) {
+        for (auto n=in.count(count);n;--n) {
+            uint32_t index;
+            cue::Part part;
+            in.fields(index,part.number,part.range.start,part.range.end);
+            part.sheet=in.path();
+            check(index<count && !list.items[index].part && validPart(part,list.items[index]));
+            list.items[index].part=std::make_shared<cue::Part>(std::move(part));
+        }
+    }
+    if (current.schema>=formatSchema) {
+        list.formats.blocked=in.value<uint32_t>();
+        check(!(list.formats.blocked&~ImportFilter::all));
     }
     // Both natural and drag-sorted lists are already in display order. Do
     // not rebuild filename number keys on startup or disturb the selection.
@@ -531,12 +585,14 @@ Session readSession(Input& in,uint32_t version,uint8_t libraryFlags) {
         }
     }
     if (version>=sidebarSchema) {
-        const auto pane=in.value<uint8_t>();
+        const auto lyricFlags=in.value<uint8_t>();
         s.sideLyricSize=in.value<uint8_t>();
         s.sideLyricSpacing=in.value<uint8_t>();
-        check(pane<=1 && s.sideLyricSize>=Session::minLyricSize && s.sideLyricSize<=Session::maxSideSize &&
+        check(lyricFlags<=(version>=lyricModeSchema?3:1) &&
+              s.sideLyricSize>=Session::minLyricSize && s.sideLyricSize<=Session::maxSideSize &&
               s.sideLyricSpacing<=Session::maxSideSpacing);
-        s.lyricsPane=pane!=0;
+        s.lyricsPane=(lyricFlags&1)!=0;
+        s.lyricsByLine=(lyricFlags&2)!=0;
         if (version>=mistSchema) {
             s.mistDensity=in.value<uint8_t>();
             s.mistSpeed=in.value<uint8_t>();
@@ -544,6 +600,14 @@ Session readSession(Input& in,uint32_t version,uint8_t libraryFlags) {
         }
         if (version>=fontSchema)
             for (auto& family:s.uiFonts.names) family=in.text(UiFonts::maxName);
+        if (version>=lyricFolderSchema) {
+            std::set<std::filesystem::path,PathLess> seen;
+            for (auto n=in.count();n;--n) {
+                auto folder=in.path();
+                check(folder.is_absolute() && seen.insert(folder).second);
+                s.lyricFolders.push_back(std::move(folder));
+            }
+        }
     }
     s.flatSpectrum=(libraryFlags&16)!=0;
     if (libraryFlags&4) {
@@ -567,7 +631,8 @@ Session readSession(Input& in,uint32_t version,uint8_t libraryFlags) {
 
 static bool serialize(Output& out,Library& lib) {
     const bool sidebar=lib.session.customSidebar();
-    const auto version=lib.session.uiFonts.custom()?fontSchema:
+    const auto version=lib.hasFormatFilters()?formatSchema:!lib.session.lyricFolders.empty()?lyricFolderSchema:lib.hasCue()?cueSchema:
+                       lib.session.lyricsByLine?lyricModeSchema:lib.session.uiFonts.custom()?fontSchema:
                        lib.session.customMist()?mistSchema:sidebar?sidebarSchema:schema;
     out.fields(version,AudioLevel::revision,seekRevision);
     const bool customSize=lib.session.lyricSize!=Session::defaultLyricSize;
@@ -583,7 +648,8 @@ static bool serialize(Output& out,Library& lib) {
         const auto& s=lib.session;
         check(s.sideLyricSize>=Session::minLyricSize && s.sideLyricSize<=Session::maxSideSize &&
               s.sideLyricSpacing>=0 && s.sideLyricSpacing<=Session::maxSideSpacing);
-        out.fields(uint8_t(s.lyricsPane),uint8_t(s.sideLyricSize),uint8_t(s.sideLyricSpacing));
+        const uint8_t lyricFlags=int(s.lyricsPane) | (s.lyricsByLine<<1);
+        out.fields(lyricFlags,uint8_t(s.sideLyricSize),uint8_t(s.sideLyricSpacing));
         if (version>=mistSchema) {
             check(s.mistDensity>=0 && s.mistDensity<=Session::maxMistDensity &&
                   s.mistSpeed>=0 && s.mistSpeed<=Session::maxMistSpeed);
@@ -591,6 +657,14 @@ static bool serialize(Output& out,Library& lib) {
         }
         if (version>=fontSchema)
             for (const auto& family:s.uiFonts.names) out.text(family,UiFonts::maxName);
+        if (version>=lyricFolderSchema) {
+            out.count(s.lyricFolders.size());
+            std::set<std::filesystem::path,PathLess> seen;
+            for (const auto& folder:s.lyricFolders) {
+                check(folder.is_absolute() && seen.insert(folder).second);
+                out.text(folder.native(),maxPath);
+            }
+        }
     }
     if (customSize) {
         check(lib.session.lyricSize>=Session::minLyricSize && lib.session.lyricSize<=Session::maxLyricSize);
@@ -625,10 +699,10 @@ static bool serialize(Output& out,Library& lib) {
     out.count(lib.groups.size());
     // Preserve the MyMusic4 record layout, including its now empty loose queue.
     Playlist empty;
-    writeList(out,empty,lib.userPresets.size());
+    writeList(out,empty,lib.userPresets.size(),version);
     for (auto& group:lib.groups) {
         out.text(group.name);
-        writeList(out,group,lib.userPresets.size(),group.id==lib.defaultId?defaultAlbumMarker:-1);
+        writeList(out,group,lib.userPresets.size(),version,group.id==lib.defaultId?defaultAlbumMarker:-1);
         if (savedPitch && group.savedPlayback) out.value(static_cast<uint8_t>(group.savedPlayback->keepPitch));
     }
     out.flush();
@@ -653,8 +727,8 @@ bool write(std::ostream& file,Library& lib,covers::Writer& artwork,Fingerprints&
 bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     Input in(file,blocks);
     const auto version=in.value<uint32_t>();
-    check(version>=schema && version<=fontSchema);
-    Revisions current{in.value<unsigned>()==AudioLevel::revision,in.value<unsigned>()==seekRevision};
+    check(version>=schema && version<=formatSchema);
+    Revisions current{in.value<unsigned>()==AudioLevel::revision,in.value<unsigned>()==seekRevision,version};
     uint8_t flags,mode;
     in.fields(flags,mode,lib.rate,lib.volume,lib.theme,lib.match.reference);
     check(mode<modeNames.size());
@@ -705,6 +779,14 @@ bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     if (active==-1) lib.activeId=lib.defaultId;
     if (target==-1) lib.targetId=lib.defaultId;
     if (auto playing=lib.active()) playing->savedPlayback.reset();
+    for (auto& list:lib.groups) if (list.formats.blocked) {
+        const auto changes=list.setFormats(list.formats);
+        if (list.id==lib.activeId && changes.selectedFiltered) {
+            lib.session.position=0;
+            lib.session.playing=false;
+            if (!list.size()) lib.activate(0);
+        }
+    }
     return in.finished();
 } catch (const Invalid&) { return false; }
   catch (const std::bad_alloc&) { return false; }

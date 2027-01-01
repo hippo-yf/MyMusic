@@ -50,9 +50,9 @@ std::vector<Row> Library::rows(bool foldGroups,PlaylistFilter* filter) const {
     if (!foldGroups && !searching) for (const auto& group:groups) if (group.expanded) count+=group.items.size();
     result.reserve(count);
     for (const auto& group:groups) {
-        // Keep the name, position and sound of an emptied default album for
-        // the next import. Linked folders still need a header while empty.
-        if (group.id==defaultId && !group.hasSources()) continue;
+        // An empty default album with a filter still needs an accessible
+        // menu, especially when every extension has been turned off.
+        if (group.id==defaultId && !group.hasSources() && !group.formats.blocked) continue;
         if (searching) {
             // Test the album name once, even for albums with thousands of songs.
             remaining.clear();
@@ -90,6 +90,16 @@ Changes Library::reconcile(const Snapshot& snapshot) {
     return list->reconcile(snapshot);
 }
 
+bool Playlist::conflictsWithImage(const Track& track) const {
+    // Mixing a whole file and a slice makes the next scan depend on row
+    // order. Check retained rows too, since the filter can be lifted later.
+    const auto conflict=[&](const Track& other) {
+        return bool(other.part)!=bool(track.part) && samePath(other.path,track.path);
+    };
+    return std::any_of(items.begin(),items.end(),conflict) ||
+           std::any_of(filteredOut.begin(),filteredOut.end(),[&](const auto& entry){return conflict(entry.track);});
+}
+
 Row Library::move(Row source,DropSlot slot) {
     auto from=find(source.group);
     if (!from || !slot.valid()) return {};
@@ -113,16 +123,23 @@ Row Library::move(Row source,DropSlot slot) {
         if (insertion>source.track) --insertion;
         if (insertion==source.track) return {};
     } else {
-        const auto& path=from->items[source.track].path;
+        const auto& track=from->items[source.track];
+        const auto& path=track.path;
+        if (!to->accepts(track) || to->conflictsWithImage(track)) return {};
         if (std::any_of(to->items.begin(),to->items.end(),
-                        [&](const Track& item){return samePath(item.path,path);})) return {};
+                        [&](const Track& item){return samePath(item.path,path) &&
+                            item.trackNumber()==from->items[source.track].trackNumber();})) return {};
     }
     const bool selected=from->current==source.track;
     const bool active=selected && activeId==source.group;
     const auto resume=from->resumeSeconds;
-    auto item=from->remove(source.track);
-    if (from!=to) item.requested=false; // Pending tag callbacks belong to the old list.
-    to->excluded.erase(item.path);
+    const bool excluded=from==to && from->excluded.contains(from->items[source.track].path);
+    auto item=from->remove(source.track,from==to);
+    if (from!=to) {
+        item.requested=false; // Pending tag callbacks belong to the old list.
+        for (auto& entry:to->filteredOut) if (entry.before>insertion) ++entry.before;
+    }
+    if (!excluded) to->excluded.erase(item.path);
     to->items.insert(to->items.begin()+insertion,std::move(item));
     if (active || (from==to && selected)) {
         to->current=insertion;

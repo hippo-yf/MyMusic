@@ -38,6 +38,50 @@ std::string asfTag(const std::wstring& name,const std::string& value,bool binary
 void write(const fs::path& path,const std::string& bytes) {
     check(bool(std::ofstream(path,std::ios::binary)<<bytes),"write test file");
 }
+void folderLyrics(const fs::path& dir) {
+    using namespace lyrics;
+    const auto audio=dir/L"Track.03.mp3",local=dir/L"Track.03.lrc",manual=dir/L"选定.txt";
+    const auto a=dir/L"歌词一",b=dir/L"歌词二",nested=a/L"专辑"/L"Disc 1";
+    fs::create_directories(nested);
+    fs::create_directory(b);
+    const auto low=b/L"Track.03.lrc",high=nested/L"track.03.TXT",title=a/L"第二轨.lrc";
+    write(audio,id3("USLT",std::string("\3eng\0",5)+"[00:01]embedded"));
+    write(local,"[00:00]<00:00>local<00:01> words");
+    write(manual,"manual");
+    write(high,"first folder");
+    write(low,"[00:00]second folder");
+    write(title,"[00:00]part");
+    write(a/L"track.03.ass","invalid");
+    write(a/L"track.03.lrc","");
+    FolderIndex index;
+    Paths roots{dir/L"offline",a,b};
+    index.configure(roots);
+    auto automatic=[&]{return load(audio,{},{},&index);};
+    check(automatic().source==high,"recursive case-insensitive match has priority over local and embedded lyrics");
+    check(load(audio,manual,{},&index).source==manual,"manual file wins over folder index");
+    check(load(audio,dir/L"missing.txt",{},&index).source==high,"missing manual file falls back");
+    auto part=load(audio,{},{},&index,L"第二轨");
+    check(part.source==title && part.trackRelative && !automatic().trackRelative,"CUE title gets per-track timing");
+    write(a/L"track.03.lrc","[00:00]new contents");
+    check(automatic().source==a/L"track.03.lrc","re-read contents and prefer timed lyrics inside a root");
+    std::swap(roots[1],roots[2]);
+    index.configure(roots);
+    check(automatic().source==low,"ordered folder precedence");
+    fs::remove(low);
+    check(automatic().source==a/L"track.03.lrc","deleted indexed file falls back");
+    fs::create_directories(b/L"new");
+    write(b/L"new"/L"track.03.lrc","[00:00]added");
+    for (int i=0;i<100 && automatic().source!=b/L"new"/L"track.03.lrc";++i) Sleep(5);
+    check(automatic().source==b/L"new"/L"track.03.lrc","directory notifications refresh a cached index");
+    std::stop_source cancel;
+    cancel.request_stop();
+    check(load(audio,{},cancel.get_token(),&index).lines.empty(),"cancelled lookup");
+    index.configure(Paths{dir/L"missing"});
+    check(automatic().source==local,"missing roots preserve existing sidecar quality choice");
+    fs::remove(local);
+    check(automatic().lines.at(0).text==L"embedded","embedded fallback without a sidecar");
+}
+
 void assLyrics(const fs::path& dir) {
     using namespace lyrics;
     const auto input=LR"([Script Info]
@@ -254,7 +298,7 @@ int main() {
     auto dir=fs::temp_directory_path()/(L"MyMusicLyrics-"+std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(dir)) return 1;
     int status=0;
-    try { run(dir); }
+    try { run(dir);folderLyrics(dir); }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n';status=1; }
     fs::remove_all(dir);
     winrt::uninit_apartment();

@@ -5,6 +5,13 @@
 #include <cmath>
 
 Hit App::hit(Point p,bool onFloating) {
+    const auto target=hoverHit(p,onFloating);
+    // The dots can reveal themselves on hover, but only accept clicks once visible.
+    if (target.control==Control::lyricMenu && ui_.sideLyrics && !sideMenuVisible()) return {};
+    return target;
+}
+
+Hit App::hoverHit(Point p,bool onFloating) {
     using enum Control;
     if (panel_!=Panel::none && onFloating==bool(floating_.window) && ui_.panel.contains(p)) {
         if (panel_>=Panel::commands) return popupHit(p);
@@ -60,7 +67,6 @@ Hit App::hit(Point p,bool onFloating) {
         if (hiddenHeader && headerControl(c)) continue;
         if (c==details && !lib_.current()) continue;
         if (c==clearAll && emptyResults()) continue;
-        if (c==lyricMenu && ui_.sideLyrics && !sideMenuVisible()) continue;
         if (ui_[c].width()>0 && ui_[c].contains(p)) return {c};
     }
     if (ui_.list.contains(p)) {
@@ -104,7 +110,7 @@ LRESULT App::nonClient(LPARAM coordinates) {
         p.y<(ui_.sideLyrics?ui_[Control::lyric].top:ui_.list.top);
     const bool header=mini_ || listHeader || (p.x<=ui_.split && p.y<(playlistHidden()?80.f:47.f)*ui_.coverScale);
     const bool narrowCover=ui_.split<292 && ui_.art.contains(p);
-    if ((panel_==Panel::none || floating_.window) && (header || narrowCover) && hit(p).control==Control::none) return HTCAPTION;
+    if ((panel_==Panel::none || floating_.window) && (header || narrowCover) && hoverHit(p).control==Control::none) return HTCAPTION;
     return HTCLIENT;
 }
 
@@ -189,7 +195,10 @@ void App::mouseMove(Point p,bool onFloating) {
         return;
     }
     if (!onFloating && moveDrag(p)) return;
-    auto h=hit(p,onFloating);
+    auto h=cursorHit();
+    const bool hideFormatFocus=panel_==Panel::formats && popup_.showFormatFocus &&
+                               onFloating==bool(floating_.window);
+    if (hideFormatFocus) popup_.showFormatFocus=false;
     if (h==hover_ && h.control==Control::lyric && !lyrics_.lines.empty()) {
         const int row=lyricRowAt(p);
         if (lyricRowAt(previous)!=row ||
@@ -197,7 +206,7 @@ void App::mouseMove(Point p,bool onFloating) {
              lyricPage_.visibleRows()[row].line==lyricPage_.center))
             refreshSurface(false);
     }
-    if (h!=hover_ || panelTitle(p,h)!=panelTitle(previous,hover_)) {
+    if (hideFormatFocus || h!=hover_ || panelTitle(p,h)!=panelTitle(previous,hover_)) {
         hover_=h;
         showTip_=false;
         KillTimer(window_,tipTimer);
@@ -518,7 +527,7 @@ void App::key(UINT code,bool repeat,HWND source) {
     case 'N': if (ctrl) nameGroup(); break;
     case 'M': if (ctrl) toggleMini(); else click({Control::mute}); break;
     case 'L':
-        if (ctrl && shift && !mini_ && lib_.current()) openPicker(0,true);
+        if (ctrl && shift && !mini_ && lib_.current()) openPicker(0,Picker::Mode::lyricFile);
         else if (ctrl && !shift) togglePlaylist();
         else if (!ctrl && !shift) toggleLyrics();
         break;

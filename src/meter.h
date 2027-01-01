@@ -13,11 +13,12 @@ public:
     struct Result {
         std::filesystem::path path;
         FileStamp stamp;
+        AudioRange range;
         AudioLevel level;
         bool changed{};
     };
     explicit Meter(HWND window):window_(window){}
-    void request(const std::filesystem::path& path,FileStamp stamp={});
+    void request(const std::filesystem::path& path,FileStamp stamp={},AudioRange range={});
     void cancel(const std::filesystem::path& keep={});
     std::optional<Result> take();
 private:
@@ -26,6 +27,7 @@ private:
     std::condition_variable_any signal_;
     std::filesystem::path requested_;
     FileStamp stamp_;
+    AudioRange range_;
     std::stop_source interrupt_;
     bool queued_{};
     std::optional<Result> result_;

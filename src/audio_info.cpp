@@ -58,9 +58,9 @@ void App::prepareInfo() {
     const Track* track=nullptr;
     if (list) {
         auto& index=popup_.row.track;
-        if (!list->valid(index) || !samePath(list->items[index].path,popup_.trackPath)) {
+        if (!list->valid(index) || !popup_.matches(list->items[index])) {
             auto found=std::find_if(list->items.begin(),list->items.end(),[&](const Track& item) {
-                return samePath(item.path,popup_.trackPath);
+                return popup_.matches(item);
             });
             index=found==list->items.end()?-1:static_cast<int>(found-list->items.begin());
         }
@@ -97,6 +97,11 @@ void App::prepareInfo() {
         line(name,t.accent,true);
         line(item.artist.empty()?list->name:item.artist,t.secondary);
         if (item.hasAlbum()) line(L"专辑名  "+*item.album,t.secondary);
+        if (item.part) {
+            line(L"CUE  第 "+std::to_wstring(item.trackNumber())+L" 轨     起点  "+
+                 timeLabel(item.range().start,true),t.ink);
+            if (cue::isSheet(item.part->sheet)) line(item.part->sheet.native(),t.secondary);
+        }
         line(formatInfo(item,narrow?InfoLevel::encoding:InfoLevel::player),t.ink);
         auto duration=L"时长  "+timeLabel(item.duration,true);
         std::wstring details;

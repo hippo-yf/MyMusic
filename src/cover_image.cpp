@@ -12,8 +12,8 @@ using winrt::check_hresult;
 namespace covers {
 // Decode only the first image and let WIC scale while reading. Never enlarge
 // a small cover. No container metadata is copied to the normalized JPEG.
-ImageBytes thumbnail(ImageBytes& original) {
-    if (original.empty() || original.size()>9*1024*1024) return {};
+ImageBytes thumbnail(std::span<const unsigned char> original) {
+    if (original.empty() || original.size()>maxImage) return {};
     try {
         ComPtr<IWICImagingFactory> factory;
         ComPtr<IWICStream> input;
@@ -21,7 +21,8 @@ ImageBytes thumbnail(ImageBytes& original) {
         ComPtr<IWICBitmapFrameDecode> frame;
         check_hresult(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)));
         check_hresult(factory->CreateStream(&input));
-        check_hresult(input->InitializeFromMemory(original.data(),static_cast<DWORD>(original.size())));
+        // WIC takes a mutable pointer even when the stream is only decoded.
+        check_hresult(input->InitializeFromMemory(const_cast<BYTE*>(original.data()),static_cast<DWORD>(original.size())));
         check_hresult(factory->CreateDecoderFromStream(input.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder));
         check_hresult(decoder->GetFrame(0,&frame));
         UINT w{},h{};

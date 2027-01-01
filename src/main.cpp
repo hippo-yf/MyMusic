@@ -1,10 +1,10 @@
 // Copyright (C) 2026 Hippo-yf
 // SPDX-License-Identifier: GPL-3.0-only
 #include "app.h"
+#include "window_frame.h"
 #include <algorithm>
 #include <shellapi.h>
 #include <shobjidl.h>
-#include <dwmapi.h>
 #include <winrt/base.h>
 
 static constexpr wchar_t playerClass[]=L"MyMusic.LocalPlayer";
@@ -46,8 +46,7 @@ static int run(HINSTANCE instance, int show, Paths files) {
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, (area.left+area.right-width)/2, (area.top+area.bottom-height)/2,
         width, height, nullptr, nullptr, instance, nullptr);
     if (!window) return 1;
-    MARGINS margins{0,0,1,0};
-    DwmExtendFrameIntoClientArea(window, &margins);
+    configurePlayerFrame(window);
     App app(window,{wc.hIconSm,wc.hIcon});
     SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
     SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE |

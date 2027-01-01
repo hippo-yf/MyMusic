@@ -1,5 +1,6 @@
 #pragma once
 #include "sound.h"
+#include "cue.h"
 #include "spectrum.h"
 #include "levels.h"
 #include "playlist_binary.h"
@@ -22,6 +23,23 @@ struct PathLess {
     bool operator()(const std::filesystem::path& a,const std::filesystem::path& b) const;
 };
 bool samePath(const std::filesystem::path& a,const std::filesystem::path& b);
+struct ImportFilter {
+    // Each position is a persistent bit in the playlist. Append new types
+    // at the end so old exclusions never change meaning.
+    static constexpr std::wstring_view extensions[]{
+        L".mp3",L".aac",L".wma",L".flac",L".ape",L".wav",L".aif",L".aiff",
+        L".m4a",L".m4b",L".ogg",L".oga",L".opus",L".dsf",L".dff",L".cue"
+    };
+    static constexpr uint32_t all=(1u<<std::size(extensions))-1;
+    static constexpr uint32_t sheet=1u<<15;
+    using Counts=std::array<uint32_t,std::size(extensions)>;
+    uint32_t blocked{};
+    static uint32_t type(const std::filesystem::path& path);
+    bool allows(const std::filesystem::path& path) const {return (type(path)&~blocked)!=0;}
+    bool allows(const std::filesystem::path& path,const cue::Part& part) const {
+        return allows(path) && (!(blocked&sheet) || !cue::isSheet(part.sheet));
+    }
+};
 bool isAudio(const std::filesystem::path& path);
 Paths collectAudio(const Paths& input, bool recursive = true, std::stop_token stop = {});
 
@@ -80,6 +98,16 @@ struct Track {
     uint64_t fileId{};
     CoverRef storedCover{};
     std::shared_ptr<const LyricSettings> lyricSettings;
+    std::shared_ptr<const cue::Part> part;
+    unsigned trackNumber() const {return part?part->number:0;}
+    AudioRange range() const {return part?part->range:AudioRange{};}
+    double partDuration(double full) const {
+        if (!part) return full;
+        const auto [start,end]=range();
+        const auto limit=end>0 && (full<=0 || end<full)?end:full;
+        return limit>start?limit-start:0.;
+    }
+    void assignPart(const cue::Song& song);
     // Null means an old cache without album metadata. A known empty tag is
     // distinct, so a file without an album is never scanned on every launch.
     std::shared_ptr<const std::wstring> album;
@@ -87,7 +115,7 @@ struct Track {
     void setAlbum(std::wstring name,const Track* previous=nullptr);
     bool updateStamp(FileStamp stamp);
     std::wstring_view nameView() const {
-        if (path.empty()) return title;
+        if (part || path.empty()) return title;
         std::wstring_view name=path.native();
         name.remove_prefix(name.find_last_of(L"\\/")+1);
         const auto dot=name.rfind(L'.');
@@ -105,7 +133,7 @@ struct Track {
         filenameTitle=true;
     }
     void setTitle(std::wstring value) {
-        if (!value.empty() && value==nameView()) useFilename();
+        if (!part && !value.empty() && value==nameView()) useFilename();
         else { title=std::move(value); filenameTitle=false; }
     }
 };
@@ -128,14 +156,18 @@ struct Snapshot {
     std::vector<FolderSource> scanned;
     std::map<std::filesystem::path,SourceName,PathLess> names;
     std::set<std::filesystem::path,PathLess> deleted;
-    std::map<std::filesystem::path,FileStamp,PathLess> files;
+    using FileMap=std::map<std::filesystem::path,FileStamp,PathLess>;
+    FileMap files;
+    std::set<std::filesystem::path,PathLess> sheets;
+    std::map<std::filesystem::path,cue::Songs,PathLess> parts;
+    void readCues(std::stop_token stop={},FileMap* withoutSheet=nullptr,ImportFilter filter={});
     void scanFolder(const std::filesystem::path& root,bool recursive,std::stop_token stop);
     void checkSingle(const std::filesystem::path& file);
 };
 
 struct Changes {
     int added{}, updated{}, removed{};
-    bool availability{},renamed{},identity{},selectedRenamed{};
+    bool availability{},renamed{},identity{},selectedRenamed{},selectedFiltered{};
     explicit operator bool() const { return added || updated || removed || availability || renamed || identity; }
 };
 
@@ -154,9 +186,14 @@ public:
     bool expanded = true;
     bool manualOrder{},folderName{};
     TrackSort sorting{};
+    ImportFilter formats;
     std::vector<FolderSource> folders;
     std::set<std::filesystem::path,PathLess> excluded;
     std::vector<Track> items;
+    // Only items participates in playback, counts, search and sorting.
+    // Keep filtered tracks once, with their position among visible tracks.
+    struct FilteredTrack {int before; Track track;};
+    std::vector<FilteredTrack> filteredOut;
     int current = -1;
     // Belongs to the track at current. Zero is a real bookmark, distinct
     // from an unplayed or finished album which starts at first().
@@ -169,18 +206,34 @@ public:
     Mode mode = Mode::order;
 
     int size() const { return static_cast<int>(items.size()); }
-    bool hasSources() const { return !items.empty() || !folders.empty(); }
+    bool hasSources() const { return !items.empty() || !filteredOut.empty() || !folders.empty(); }
     bool valid(int index) const { return index >= 0 && index < size(); }
     bool needsDetails(const Track& item,bool showInfo=false) const {
         const bool needAlbum=showInfo || (!manualOrder && sorting.field==SortField::album);
         return !item.unavailable && (!item.cached || (needAlbum && !item.album));
     }
     int append(const Paths& paths);
+    int appendCue(const cue::Songs& songs);
+    bool conflictsWithImage(const Track& track) const;
+    bool accepts(const Track& track) const {
+        return !formats.blocked || (track.part?formats.allows(track.path,*track.part):formats.allows(track.path));
+    }
+    Changes setFormats(ImportFilter filter);
+    ImportFilter::Counts fileCounts() const;
+    bool hasFilteredFiles() const;
+    template<class F> void visitStored(F visit) {
+        int i=0;
+        for (auto& hidden:filteredOut) {
+            while (i<size() && i<hidden.before) visit(items[i++]);
+            visit(hidden.track);
+        }
+        while (i<size()) visit(items[i++]);
+    }
     // Keep the selected track and return the new position of an optional second track.
     int sortBy(TrackSort order,int target=-1);
     int sortByFilename(int target=-1) { return sortBy({},target); }
     void select(int index);
-    Track remove(int index);
+    Track remove(int index,bool reordering=false);
     void clear();
     void setMode(Mode next);
     bool advance(int direction, bool automatic = false);
@@ -190,6 +243,11 @@ public:
     int first() const { return items.empty() ? -1 : mode == Mode::reverse ? size()-1 : 0; }
 private:
     friend class Library;
+    // Linked files discovered while their format was disabled need no Track.
+    ImportFilter::Counts unlistedFiles_{};
+    // Hidden slots preserve an existing filename order until a new sort,
+    // insertion or rename changes the order relative to those slots.
+    bool canRestoreOrder_{};
     void refreshNames(const Snapshot& snapshot,Changes& changes);
     int applyOrder(int target=-1);
     std::vector<int> bag_, history_, forward_;
@@ -240,6 +298,7 @@ struct Session {
     static constexpr float defaultSplit=.45f;
     float split{defaultSplit},scroll{};
     std::filesystem::path directory;
+    Paths lyricFolders;
     static constexpr int defaultLightTheme=1; // 湖水蓝
     static constexpr int defaultDarkTheme=11; // 石墨黑
     static constexpr int defaultTheme=defaultLightTheme;
@@ -251,7 +310,7 @@ struct Session {
     static constexpr int minLyricSize=12,defaultLyricSize=16,maxLyricSize=30;
     static constexpr int minLyricSpacing=0,defaultLyricSpacing=4,maxLyricSpacing=20;
     int lyricSize{defaultLyricSize},lyricSpacing{defaultLyricSpacing};
-    bool lyricsPane{};
+    bool lyricsPane{},lyricsByLine{};
     static constexpr int defaultSideSize=22,maxSideSize=64,defaultSideSpacing=12,maxSideSpacing=48;
     int sideLyricSize{defaultSideSize},sideLyricSpacing{defaultSideSpacing};
     static constexpr int defaultMistDensity=70,maxMistDensity=100,mistDensityStep=5;
@@ -295,8 +354,9 @@ public:
     Playlist& create(std::wstring name);
     // Only committed file imports and drops may create the default album.
     Playlist& defaultAlbum();
-    // Return the first requested song's album and leave only new files in paths.
-    Row matchOpenFiles(Paths& paths) const;
+    // An empty row means the requested file is new to the library.
+    using OpenMatches=std::map<std::filesystem::path,Row,PathLess>;
+    OpenMatches matchOpenFiles(const Paths& paths) const;
     void restoreSingles(Playlist singles,size_t preceding);
     Playlist* find(int id);
     Playlist* active() { return find(activeId); }
@@ -312,13 +372,15 @@ public:
     Changes reconcile(const Snapshot& snapshot);
     ImageBytes coverFor(const Track& track) const;
     bool hasSavedPitch() const;
+    bool hasCue() const;
+    bool hasFormatFilters() const;
     bool hasInlineCovers() const { return hasInline_; }
     bool load(const std::filesystem::path& file);
     bool save(const std::filesystem::path& file,bool keepRecovery=false);
 private:
     Playlist& insertDefault(Playlist list,size_t preceding);
     bool loadText(std::istream& in,const std::filesystem::path& file);
-    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist };
+    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist, lineLyrics, cueTracks, lyricFolders, albumFormats };
     PlaylistEncoding playlistEncoding() const;
     int nextId_ = 1;
     std::optional<Bands> initialEqSource_;

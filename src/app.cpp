@@ -125,7 +125,8 @@ void App::add(Paths paths, int destination, ImportSource source) {
     for (const auto& path : paths) {
         std::error_code ec;
         if (fs::is_directory(path,ec)) folders.push_back(path);
-        else if (isAudio(path) && fs::is_regular_file(path,ec)) songs.push_back(path.lexically_normal());
+        else if ((isAudio(path) || cue::isSheet(path)) && fs::is_regular_file(path,ec))
+            songs.push_back(path.lexically_normal());
     }
     if (folders.empty() && songs.empty()) { toast(L"没有找到支持的音频文件"); return; }
     // A collection ID comes only from its own +, menu, or a drop on that collection.
@@ -144,30 +145,118 @@ void App::add(Paths paths, int destination, ImportSource source) {
         openPanel(Panel::confirm);
         return;
     }
-    // Only the latest import may start playback when a folder scan finishes.
-    pendingPlay_.clear();
-    // Explorer opens and drops reuse existing tracks. The picker can still
-    // explicitly add the same file to another album.
-    Row song=source==ImportSource::picker?Row{}:lib_.matchOpenFiles(songs);
+    if (group && group->formats.blocked) {
+        // Discard disabled sheets before they can suppress a separately
+        // selected audio file. Explorer can still open existing tracks.
+        std::erase_if(songs,[&](const auto& path) {
+            return (source==ImportSource::picker || cue::isSheet(path)) && !group->formats.allows(path);
+        });
+        if (songs.empty() && folders.empty()) {toast(L"所选文件已被专辑的格式过滤设置排除");return;}
+    }
+    // Folder-only imports never compete with an explicit playback request.
+    if (!songs.empty()) ++importSerial_;
+    if (std::any_of(songs.begin(),songs.end(),[](const auto& p){
+        return cue::isSheet(p) || cue::mayContainSheet(p);
+    })) {
+        pendingImports_.emplace(importSerial_,destination);
+        imports_.readSheets(std::move(songs),[this,folders=std::move(folders),destination,source,
+                             serial=importSerial_,request=player_.requestId()](Paths songs,std::vector<Imports::Sheet> sheets) mutable {
+            if (closing_ || !pendingImports_.erase(serial)) return;
+            // Only loose tracks in a top-level import go to the default album.
+            // Parsed sheets and folders still have their own destinations.
+            if (!destination && serial<=singlesClearedThrough_) {
+                if (sheets.empty() && folders.empty()) return;
+                songs.clear();
+            }
+            finishAdd(std::move(songs),std::move(folders),destination,source,std::move(sheets),
+                      serial==importSerial_ && request==player_.requestId());
+        });
+    } else finishAdd(std::move(songs),std::move(folders),destination,source,{},true);
+}
+
+void App::finishAdd(Paths songs,Paths folders,int destination,ImportSource source,
+                    std::vector<Imports::Sheet> sheets,bool autoplay) {
+    auto group=lib_.find(destination);
+    if (destination && !group) {toast(L"目标专辑已不存在");return;}
+    if (sheets.empty() && songs.empty() && folders.empty()) {
+        toast(L"无法读取 CUE，请检查音频文件名和分轨时间");
+        return;
+    }
+    const int oldTarget=lib_.targetId;
+    int cueAlbum=0;
+    size_t cueBefore=songs.size();
+    fs::path cueSheet;
+    for (const auto& [before,parts]:sheets) {
+        const auto& first=parts.front();
+        Playlist* album=nullptr;
+        auto sheet=first.part.sheet;
+        const bool embedded=samePath(sheet,first.path);
+        if (source!=ImportSource::picker) {
+            for (auto& list:lib_.groups) {
+                auto it=std::find_if(list.items.begin(),list.items.end(),[&](const Track& t) {
+                    return t.part && (samePath(t.part->sheet,sheet) || (embedded && samePath(t.path,first.path)));
+                });
+                if (it!=list.items.end()) {album=&list;sheet=it->part->sheet;break;}
+            }
+        }
+        if (!album) {
+            album=group?group:&lib_.create(first.album);
+            if (album->appendCue(parts)<0) continue;
+        }
+        album->expanded=true;
+        if (!cueAlbum) {cueAlbum=album->id;cueSheet=std::move(sheet);cueBefore=before;}
+    }
+    // Reuse known files before applying the destination's filter to new
+    // ones. Preserve the ordinal of the first playable selection.
+    const auto matches=source==ImportSource::picker?Library::OpenMatches{}:lib_.matchOpenFiles(songs);
+    const auto target=group?group:lib_.find(lib_.defaultId);
+    Row song;
+    size_t index=0,firstSingle=songs.size();
+    std::erase_if(songs,[&](const auto& path) {
+        const size_t position=index++;
+        const auto match=matches.find(path);
+        const Row known=match==matches.end()?Row{}:match->second;
+        if (!known.group && target && !target->formats.allows(path)) return true;
+        if (position<firstSingle) {firstSingle=position;song=known;}
+        return known.group!=0;
+    });
     if (auto album=lib_.find(song.group)) {
         const bool expand=!album->expanded;
         album->expanded=true;
-        if (songs.empty() && folders.empty()) {
+        if (!cueAlbum && songs.empty() && folders.empty()) {
             if (expand) updateRows();
-            playGroup(song.group,song.track);
+            if (autoplay) playGroup(song.group,song.track);
             return;
         }
     }
     if (!songs.empty()) {
         auto& tracks=group?*group:lib_.defaultAlbum();
-        tracks.expanded=true;
         if (song.group==tracks.id) {
             // append() remaps its first path when new songs change the order.
             songs.insert(songs.begin(),tracks.items[song.track].path);
             song={};
         }
         const int first=tracks.append(songs);
-        if (!song.group) song={tracks.id,first};
+        if (first>=0) {
+            tracks.expanded=true;
+            if (!song.group) song={tracks.id,first};
+        }
+    }
+    if (auto album=lib_.find(cueAlbum);album && (!song.group || cueBefore<=firstSingle)) {
+        // Sorting ordinary files into this album may have moved the first part.
+        unsigned lowest=UINT_MAX;
+        for (int i=0;i<album->size();++i) {
+            auto& t=album->items[i];
+            if (t.part && t.trackNumber()<lowest && samePath(t.part->sheet,cueSheet) &&
+                (source!=ImportSource::picker || album->accepts(t))) {
+                song={cueAlbum,i};
+                lowest=t.trackNumber();
+            }
+        }
+    }
+    if (!song.group && folders.empty()) {
+        toast(L"所选文件已被专辑的格式过滤设置排除");
+        return;
     }
     if (group) group->expanded=true;
     int firstFolder=0;
@@ -183,12 +272,12 @@ void App::add(Paths paths, int destination, ImportSource source) {
         collection.addFolder(folder,lib_.recursive);
         if (!firstFolder) firstFolder=collection.id;
         adding_.insert(collection.id);
-        if (!song.group) pendingPlay_[collection.id].push_back({folder,lib_.recursive});
     }
-    lib_.targetId=song.group?song.group:firstFolder;
+    lib_.targetId=autoplay?(song.group?song.group:firstFolder):oldTarget;
     rebuild();
-    if (song.group) playGroup(song.group,song.track);
-    else if (firstFolder) reveal(rowIndex({firstFolder}));
+    // Only an explicitly supplied track starts playback, even in a mixed import.
+    if (song.group && autoplay) playGroup(song.group,song.track);
+    else if (firstFolder && autoplay) reveal(rowIndex({firstFolder}));
     refresh();
 }
 
@@ -229,8 +318,7 @@ void App::clearGroup(int id,bool erase) {
     popup_={};
     popup_.row.group=id;
     popup_.action=erase?Action::erase:Action::empty;
-    popup_.title=erase?L"删除专辑":L"清空专辑";
-    popup_.message=L"「"+group->name+L"」  ·  "+std::to_wstring(group->size())+L" 首";
+    popup_.title=(erase?L"删除专辑「":L"清空专辑「")+group->name+L"」";
     openPanel(Panel::confirm);
 }
 
@@ -249,6 +337,7 @@ void App::showDetails(Row row) {
     popup_.row=row;
     popup_.title=L"音频信息";
     popup_.trackPath=group->items[row.track].path;
+    popup_.trackNumber=group->items[row.track].trackNumber();
     requestDetails(row.group,row.track,true);
     openPanel(Panel::info);
 }
@@ -269,7 +358,7 @@ double App::rememberPosition() {
     if (!list || !list->valid(list->current)) return 0;
     // The UI clock can lag, or be stopped when minimized. A decoder that
     // is still opening has not applied the pending seek yet.
-    const double seconds=opening_?pendingSeek_:player_.active()?player_.state().seconds:playback_.seconds;
+    const double seconds=opening_?pendingSeek_:player_.active()?playbackState().seconds:playback_.seconds;
     if (player_.active() || seconds>0) list->resumeSeconds=seconds;
     return seconds;
 }
@@ -303,7 +392,6 @@ void App::activatePlaylist(int id) {
 void App::playGroup(int id, int index) {
     auto group = lib_.find(id);
     if (!group || !group->size() || (index>=0 && !group->valid(index))) return;
-    pendingPlay_.clear();
     // Also capture the paused startup position from older playlists.
     rememberPosition();
     activatePlaylist(id);
@@ -314,6 +402,53 @@ void App::playGroup(int id, int index) {
         group->select(index<0?group->first():index);
         openCurrent(true);
     }
+}
+
+namespace {
+bool contiguous(const Playlist& group,int index) {
+    if ((group.mode!=Mode::order && group.mode!=Mode::loop) || !group.valid(index+1)) return false;
+    const auto& a=group.items[index];
+    const auto& b=group.items[index+1];
+    return a.part && b.part && a.range().end>0 && a.range().end==b.range().start &&
+           samePath(a.path,b.path) && samePath(a.part->sheet,b.part->sheet);
+}
+}
+
+Player::State App::playbackState() {
+    auto state=player_.state();
+    if (auto item=lib_.current();item && item->part) {
+        state.seconds=std::max(0.,state.seconds-cueOffset_);
+        state.duration=item->partDuration(state.duration>0?state.duration+cueRun_.start:0.);
+        if (state.duration>0) state.seconds=std::min(state.seconds,state.duration);
+    }
+    return state;
+}
+
+void App::armCueBoundary() {
+    const auto item=lib_.current();
+    if (!item || !item->part) return;
+    const double end=item->range().end;
+    player_.setBoundary(end>0 && (!cueRun_.end || end<cueRun_.end)?end-cueRun_.start:0.);
+}
+
+void App::advanceCue() {
+    auto group=lib_.active();
+    if (!group || !lib_.current() || !lib_.current()->part) return;
+    // The user may have reordered the next song while this file was playing.
+    if (!contiguous(*group,group->current)) {step(1,true);return;}
+    if (pressed_.control==Control::seek) cancelPress();
+    group->advance(1,true);
+    auto& track=group->items[group->current];
+    cueOffset_=track.range().start-cueRun_.start;
+    playback_=playbackState();
+    if (playback_.duration>0) track.duration=playback_.duration;
+    armCueBoundary();
+    applyVolume();
+    scheduleLevels();
+    updateCover();
+    layout();
+    if (filter_.expanded(*group)) reveal(rowIndex({group->id,group->current}));
+    refresh();
 }
 
 void App::openCurrent(bool autoplay, double position,int skipsLeft) {
@@ -339,7 +474,11 @@ void App::openCurrent(bool autoplay, double position,int skipsLeft) {
     pendingSeek_ = position;
     opening_ = true;
     const bool analyze=lib_.session.showSpectrum || (autoplay && playingMarkBounds().width()>0);
-    const auto hr = player_.open(item->path,lib_.volume,analyze && !IsIconic(window_));
+    cueRun_=item->range();
+    if (item->part) {
+        for (int i=group->current;contiguous(*group,i);++i) cueRun_.end=group->items[i+1].range().end;
+    }
+    const auto hr = player_.open(item->path,lib_.volume,analyze && !IsIconic(window_),cueRun_);
     if (FAILED(hr)) failure(hr);
     refresh();
 }
@@ -360,6 +499,8 @@ void App::stop(bool switching) {
     spectrum_={};
     player_.close(!switching);
     playback_ = {};
+    cueRun_={};
+    cueOffset_=0.;
     opening_ = playOnOpen_ = error_ = waitingLevel_ = false;
     pendingSeek_ = 0;
     skipsLeft_=0;
@@ -397,7 +538,6 @@ void App::failure(HRESULT hr) {
 }
 
 void App::step(int direction, bool automatic) {
-    if (!automatic) pendingPlay_.clear();
     auto group = lib_.active();
     if (group && group->advance(direction, automatic)) {
         const int skips=automatic && group->mode!=Mode::repeat?group->size()-1:0;
@@ -409,7 +549,6 @@ void App::step(int direction, bool automatic) {
 }
 
 void App::toggle(bool allowPicker) {
-    pendingPlay_.clear();
     if (!lib_.current()) {
         auto group = lib_.find(lib_.targetId);
         if (group && group->size()) playGroup(group->id);
@@ -426,7 +565,7 @@ void App::toggle(bool allowPicker) {
         const auto hr = player_.play(!playback_.playing);
         if (FAILED(hr)) failure(hr);
         else {
-            playback_=player_.state();
+            playback_=playbackState();
             syncSpectrum();
             scheduleLevels();
         }
@@ -441,8 +580,9 @@ void App::seek(double seconds) {
     seconds = std::clamp(seconds, 0., duration());
     if (opening_) pendingSeek_ = seconds;
     else if (!player_.active()) openCurrent(false, seconds);
-    else if (FAILED(player_.seek(seconds))) toast(L"当前音频不支持跳转");
+    else if (FAILED(player_.seek(cueOffset_+seconds))) toast(L"当前音频不支持跳转");
     else {
+        armCueBoundary();
         playback_.seconds = seconds;
         spectrum_={};
         playingBars_={};

@@ -22,34 +22,50 @@ struct BrowserEntry {
     bool folder{};
 };
 
+struct CoverResult {
+    ImageBytes jpeg;
+    std::string key;
+    bool failed{}; // An inconclusive read must not suppress future attempts.
+};
+
 // All disk work runs in a separate COM apartment. Only deliver() invokes
 // completion handlers on the window thread, and no posted message owns memory.
 class Imports {
 public:
     static constexpr UINT ready = WM_APP + 4;
     explicit Imports(HWND window);
+    struct Sheet {
+        size_t before; // Number of ordinary files preceding this selection.
+        cue::Songs tracks;
+    };
+    void readSheets(Paths paths,std::function<void(Paths,std::vector<Sheet>)> done);
     void details(std::filesystem::path path, FileStamp cached, std::function<void(Details)> done);
     void cover(std::filesystem::path path, std::filesystem::path playlist,std::string cachedKey,
-               std::function<void(ImageBytes,std::string)> done);
+               std::function<void(CoverResult)> done);
     void cancelCover() {coverRequest_.request_stop();}
     void cancelBrowse() {browseRequest_.request_stop();}
     void deliver();
     void browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done,
-                bool lyricsOnly=false);
-    void loadLyrics(std::filesystem::path path,std::filesystem::path manual,
+                bool lyricsOnly=false,bool foldersOnly=false,ImportFilter formats={});
+    void loadLyrics(std::filesystem::path path,std::filesystem::path manual,Paths folders,
+                    std::wstring trackTitle,bool refresh,
                     std::function<void(lyrics::Sheet)> done);
 
 private:
     using Completion = std::function<void()>;
     using Job = std::function<Completion(std::stop_token)>;
-    void submit(Job job, bool urgent);
-    void run(std::stop_token stop);
+    struct Queue {
+        std::condition_variable_any signal;
+        std::deque<Job> pending;
+        std::jthread thread;
+    };
+    void submit(Job job, bool urgent,bool folderSearch=false);
+    void run(Queue& queue,std::stop_token stop);
 
     HWND window_;
     std::mutex lock_;
-    std::condition_variable_any signal_;
-    std::deque<Job> pending_;
     std::deque<Completion> results_;
     std::stop_source lyricRequest_,coverRequest_,browseRequest_;
-    std::jthread thread_; // Must join before the queues are destroyed.
+    lyrics::FolderIndex lyricIndex_;
+    Queue general_,lyrics_; // Joined before the index and completion queue are destroyed.
 };

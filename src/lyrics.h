@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -50,6 +51,7 @@ struct Sheet {
     std::vector<Line> lines;
     bool timed{};
     std::filesystem::path source; // empty for embedded lyrics
+    bool trackRelative{}; // manual file or a CUE track's own lyrics
     int current(int64_t time) const;
     bool hasWordTiming() const;
     Quality quality() const;
@@ -58,7 +60,20 @@ constexpr int maxDelay=60000;
 bool isAss(const std::filesystem::path& file);
 bool supported(const std::filesystem::path& file);
 Sheet parse(std::wstring_view text);
-Sheet load(const std::filesystem::path& audio,const std::filesystem::path& manual={},std::stop_token stop={});
+// Owned by the lyrics worker. Each selected root is indexed on its first
+// lookup, and checked for additions, renames and removals on later lookups.
+class FolderIndex {
+public:
+    FolderIndex();
+    ~FolderIndex();
+    void configure(std::span<const std::filesystem::path> folders,bool refresh=false);
+    Sheet find(const std::filesystem::path& audio,std::wstring_view trackTitle,std::stop_token stop);
+private:
+    struct Root;
+    std::vector<std::unique_ptr<Root>> roots_;
+};
+Sheet load(const std::filesystem::path& audio,const std::filesystem::path& manual={},std::stop_token stop={},
+           FolderIndex* folders=nullptr,std::wstring_view trackTitle={});
 
 namespace detail {
 inline constexpr size_t maxBytes=2*1024*1024, maxLines=20000, maxLine=4096;

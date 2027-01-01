@@ -42,6 +42,79 @@ static void testList(const fs::path& dir) {
     makeWave(dir / L"sub" / L"test.WAV");
     std::ofstream(dir / "ignore.txt");
     Playlist q;
+    {
+        Playlist filtered;
+        Paths all;
+        for (auto ext:ImportFilter::extensions) all.emplace_back(dir/(L"file"+std::wstring(ext)));
+        expect(!filtered.formats.blocked && filtered.append(all)>=0 &&
+               filtered.size()==int(all.size())-1 && !isAudio(all.back()),"allow all supported audio by default");
+        for (size_t i=0;i<all.size();++i) {
+            filtered.clear();
+            filtered.formats.blocked=ImportFilter::all^(1u<<i);
+            const auto index=filtered.append(all);
+            if (all[i].extension()==L".cue") expect(index==-1 && !filtered.size(),"a cue sheet alone is not audio");
+            else expect(index==0 && filtered.size()==1 && filtered.items[0].path==all[i],"independent extension filter");
+        }
+        Library albums;
+        auto from=albums.create(L"from").id;
+        auto to=albums.create(L"to").id;
+        albums.find(from)->append({first});
+        albums.find(to)->formats.blocked=ImportFilter::type(L"file.WAV");
+        expect(!albums.move({from,0},{to,0}).group && albums.find(from)->size()==1 &&
+               !albums.find(to)->size(),"rejected move preserves the source");
+        albums.find(to)->formats.blocked=0;
+        expect(albums.move({from,0},{to,0}).group==to,"accept move after enabling format");
+        auto& list=*albums.find(to);
+        const fs::path mp3=dir/L"filtered.mp3",last=dir/L"last.wav";
+        list.append({mp3,last});
+        list.addFolder(dir,false);
+        list.setFormats({ImportFilter::type(L"absent.ogg")});
+        expect(!list.hasFilteredFiles(),"an unused format rule has no album indicator");
+        list.setFormats({ImportFilter::type(mp3)});
+        expect(list.hasFilteredFiles(),"hidden songs set the album indicator");
+        list.remove(0);
+        Snapshot snapshot;
+        snapshot.scanned.push_back({dir,false});
+        for (const auto& path:{first,mp3,last}) snapshot.files[path]={1,99};
+        list.reconcile(snapshot);
+        expect(list.fileCounts()[5]==1 && list.fileCounts()[0]==1 && list.size()==1,
+               "manual removals stay excluded from file counts");
+        list.setFormats({});
+        expect(!list.hasFilteredFiles() && list.size()==2 && list.items[0].path==mp3 && list.items[1].path==last,
+               "manual order after removing a visible song before a hidden song");
+        list.setFormats({ImportFilter::type(mp3)});
+        snapshot.files.erase(mp3);
+        list.reconcile(snapshot);
+        expect(!list.hasFilteredFiles(),"deleting the last hidden file clears the indicator");
+        snapshot.files[mp3]={2,33};
+        list.reconcile(snapshot);
+        expect(list.size()==1 && list.hasFilteredFiles(),"blocked files first discovered by a scan show the indicator");
+        snapshot.files.erase(mp3);
+        snapshot.sheets.insert(dir/L"unused.cue");
+        list.reconcile(snapshot);
+        expect(!list.hasFilteredFiles(),"an unused but enabled CUE is not a filtered file");
+        list.setFormats({ImportFilter::sheet});
+        expect(list.hasFilteredFiles(),"a filtered external CUE also counts");
+        list.setFormats({});
+        expect(list.size()==1 && !list.fileCounts()[0],"deleted hidden files are not restored");
+    }
+    {
+        Playlist ordered;
+        const auto one=dir/L"01.wav",two=dir/L"02.flac",three=dir/L"03.wav",four=dir/L"04.wav";
+        ordered.append({three,two,one});
+        ordered.select(2);
+        ordered.setFormats({ImportFilter::type(two)});
+        ordered.setFormats({});
+        expect(ordered.size()==3 && ordered.items[1].path==two && ordered.current==2,
+               "restoring a hidden track keeps the original order and selection");
+        ordered.setFormats({ImportFilter::type(two)});
+        ordered.sortBy({SortField::chapter,true});
+        ordered.append({four});
+        ordered.setFormats({});
+        expect(ordered.size()==4 && ordered.items[0].path==four && ordered.items[2].path==two &&
+               ordered.current==1 && ordered.items[1].path==three,
+               "restoring a hidden track honors a new order and newly added tracks");
+    }
     expect(isAudio(L"track.FLaC") && isAudio(L"music.aIfF") && isAudio(L".track.Mp3") &&
            !isAudio(L".mp3") && !isAudio(dir/L".FLAC") && !isAudio(dir/L"broken.wav.txt"),
            "audio suffixes and extensionless dotfiles");

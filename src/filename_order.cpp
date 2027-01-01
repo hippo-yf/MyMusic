@@ -122,6 +122,7 @@ bool textLess(const std::wstring& a,const std::wstring& b) {
 }
 
 int Playlist::sortBy(TrackSort order,int target) {
+    canRestoreOrder_=false;
     const bool sameRule=sorting==order && !manualOrder;
     sorting=order;
     manualOrder=false;
@@ -149,8 +150,14 @@ int Playlist::sortBy(TrackSort order,int target) {
     case SortField::chapter: {
         std::vector<Key> keys;
         keys.reserve(items.size());
-        for (const auto& t:items) keys.push_back(filenameKey(t.displayName()));
-        arrange([&](int a,int b){return keys[a]<keys[b];},[&](int i){return keys[i].primary.empty();});
+        for (const auto& t:items) keys.push_back(filenameKey(t.part?std::to_wstring(t.trackNumber()):t.displayName()));
+        arrange([&](int a,int b){
+            const auto& x=items[a].part;
+            const auto& y=items[b].part;
+            if (bool(x)!=bool(y)) return bool(x);
+            if (x && !samePath(x->sheet,y->sheet)) return PathLess{}(x->sheet,y->sheet);
+            return keys[a]<keys[b];
+        },[&](int i){return keys[i].primary.empty();});
         break;
     }
     case SortField::bytes:

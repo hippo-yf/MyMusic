@@ -29,6 +29,8 @@ struct Player::Media {
     std::condition_variable_any wake;
     unsigned sampleRate{},channels{},mixRate{};
     double duration{};
+    AudioRange range;
+    uint64_t boundaryFrame{};
     uint64_t decoded{},submitted{},generation{},queueRevision{};
     bool playing{},lastBlock{},analyzeSpectrum{true};
     double speed{1};
@@ -121,7 +123,7 @@ struct Player::Media {
     }
 
     void stream(std::stop_token stop,const std::wstring& path,double volume,HWND hwnd,WPARAM id) {
-        PcmReader file(path,stop);
+        PcmSlice file(path,stop,range);
         if (stop.stop_requested()) return;
         sampleRate=file.rate();
         channels=file.channels();
@@ -223,6 +225,10 @@ struct Player::Media {
             const bool visible=analyzeSpectrum;
             const auto queued=input.QueuedSampleCount();
             const auto cursor=position(queued);
+            if (playing && boundaryFrame && cursor>=boundaryFrame) {
+                boundaryFrame=0;
+                PostMessageW(hwnd,Player::boundary,id,static_cast<LPARAM>(serial));
+            }
             const auto ahead=decoded-cursor;
             const bool preserve=stretching();
             const auto retain=preserve?std::min<uint64_t>(stretch.history(),cursor-stretchStart):0;
@@ -332,6 +338,7 @@ struct Player::Media {
             else {
                 const auto refill=canSubmit?queued-target+1:queued;
                 double untilRefill=refill/graphRate();
+                if (boundaryFrame>cursor) untilRefill=std::min(untilRefill,(boundaryFrame-cursor)/rate);
                 if (!lastBlock) untilRefill=std::min(untilRefill,(ahead-(capacity-framesPerBlock))/rate);
                 const int delay=static_cast<int>(std::clamp(1000.*untilRefill/sampleRate-3.,5.,90.));
                 wake.wait_for(lock,stop,std::chrono::milliseconds(delay),changed);
@@ -401,7 +408,7 @@ void Player::close(bool waitForRelease) noexcept {
     if (waitForRelease) worker_.reset();
 }
 
-HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum) noexcept {
+HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum,AudioRange range) noexcept {
     close(false);
     try {
         if (GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES)
@@ -409,6 +416,7 @@ HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum
         if (!worker_) worker_=std::make_unique<Worker>();
         media_=std::make_shared<Media>();
         media_->analyzeSpectrum=analyzeSpectrum;
+        media_->range=range;
         worker_->submit({media_,path,volume,window_,request_});
         return S_OK;
     } catch (...) {
@@ -416,6 +424,18 @@ HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum
         close();
         return hr;
     }
+}
+
+void Player::setBoundary(double seconds) {
+    if (!media_ || !media_->ready) return;
+    std::lock_guard lock(media_->mutex);
+    media_->boundaryFrame=seconds>0?std::llround(seconds*media_->sampleRate):0;
+}
+
+bool Player::acceptsBoundary(WPARAM request,LPARAM generation) const {
+    if (!accepts(request)) return false;
+    std::lock_guard lock(media_->mutex);
+    return static_cast<LPARAM>(media_->generation)==generation;
 }
 
 void Player::enableSpectrum(bool enabled) {

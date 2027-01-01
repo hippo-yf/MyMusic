@@ -19,6 +19,7 @@ Rect optionBox(Rect r,int i,const Popup& popup) {
     return {r.left+6,r.top+6+i*step,r.right-6,r.top+6+(i+1)*step};
 }
 Control lyricControl(Action action) {
+    if (action==Action::lyricMode) return Control::lyricMode;
     if (action==Action::lyricSize) return Control::lyricSize;
     if (action==Action::lyricSpacing) return Control::lyricSpacing;
     if (action==Action::mistDensity) return Control::mistDensity;
@@ -109,6 +110,7 @@ void App::positionPopup() {
                 height=std::clamp(room,12+27*rows,12+30*rows);
                 y+=y<h/2?gap:-height-gap;
             }
+            height=std::min(height,h-20);
         } else if (y+height>h-10) y-=height+8;
         x=std::clamp(x,10.f,std::max(10.f,w-width-10));
         y=std::clamp(y,10.f,std::max(10.f,h-height-10));
@@ -117,16 +119,28 @@ void App::positionPopup() {
     }
     float width=panel_==Panel::picker?764.f:panel_==Panel::info?312.f:422.f;
     float height=panel_==Panel::picker?548.f:panel_==Panel::info?312.f:panel_==Panel::edit?176.f:205.f;
+    if (panel_==Panel::picker && picker_.managing()) {width=620;height=416;}
+    if (panel_==Panel::formats) {width=552;height=442;}
     if (panel_==Panel::about) {width=262;height=update_ || linkFailed_?230.f:202.f;}
     const bool recovery=panel_==Panel::confirm && popup_.action==Action::discardExit;
     if (recovery) height=242;
     if (floating_.window) r={0,0,width,height};
     else {
         width=std::min(width,w-(w<500?16:44));
-        if (panel_==Panel::picker) height=std::min(height,h-32);
+        if (panel_==Panel::picker || panel_==Panel::formats) height=std::min(height,h-32);
         r=box(w/2,h/2,width,height);
     }
     const bool slim=width<280;
+    // Both the panel width and the counts can change during a folder scan.
+    if (panel_==Panel::confirm && (popup_.action==Action::empty || popup_.action==Action::erase)) {
+        if (const auto album=lib_.find(popup_.row.group)) {
+            popup_.message=L"将移除 "+std::to_wstring(album->size())+L" 首";
+            if (!album->filteredOut.empty()) {
+                popup_.message+=width<380?L"可见曲目\n以及 ":L"可见曲目和 ";
+                popup_.message+=std::to_wstring(album->filteredOut.size())+L" 首隐藏曲目";
+            }
+        }
+    }
     ui_.panelClose=box(r.right-27,r.top+27,32,32);
     ui_.acceptBtn=slim?Rect{r.cx()+4,r.bottom-57,r.right-12,r.bottom-22}:box(r.right-72,r.bottom-40,98,35);
     if (panel_==Panel::about) {
@@ -172,7 +186,17 @@ void App::positionPopup() {
             ui_.checkBox={r.left+22,r.bottom-56,r.left+215,r.bottom-22};
             ui_.currentBtn=box(r.right-296,r.bottom-40,122,35);
         }
-        if (picker_.lyricsOnly) {
+        if (picker_.managing()) {
+            ui_.editBox=ui_.upBtn=ui_.places=ui_.checkBox={};
+            ui_.browser={r.left+16,r.top+101,r.right-16,r.bottom-100};
+            ui_.currentBtn=box(r.right-84,r.top+74,126,34);
+            if (width<380) {
+                ui_.currentBtn=box(r.cx(),r.top+89,r.width()-32,32);
+                ui_.browser.top=r.top+112;
+            }
+        } else if (picker_.adding()) {
+            ui_.checkBox={};
+        } else if (picker_.singleFile()) {
             ui_.checkBox=ui_.currentBtn={};
             ui_.browser.bottom=r.bottom-100;
         }
@@ -254,11 +278,15 @@ void App::menu(Hit button,Point pos) {
         for (size_t i=0;i<sortNames.size();++i)
             options.push_back({sortNames[i],Action::sortAlbum,i==static_cast<size_t>(list->sorting.field)});
     } else if (row.track>=0) {
-        if (auto list=lib_.find(row.group);list && list->valid(row.track))
+        if (auto list=lib_.find(row.group);list && list->valid(row.track)) {
             popup_.trackPath=list->items[row.track].path;
+            popup_.trackNumber=list->items[row.track].trackNumber();
+        }
         options={{L"播放",Action::start},{L"音频信息",Action::details},{L"从专辑移除",Action::remove,false,true}};
     } else if (row.group) {
+        const auto list=lib_.find(row.group);
         options={{L"从头播放专辑",Action::start},{L"添加单曲或文件夹",Action::add},
+                 {L"文件过滤…",Action::filterFormats,list && list->formats.blocked!=0},
                  {L"刷新专辑",Action::refreshAlbum},{L"重命名",Action::rename},
                  {L"清空专辑",Action::empty,false,true},{L"删除专辑",Action::erase,false,true}};
     } else options={{L"添加音乐或文件夹",Action::add},{L"新建专辑",Action::create}};
@@ -278,6 +306,7 @@ Hit App::popupHit(Point point) {
             if (popup_.action==Action::sortAlbum && static_cast<SortField>(i)!=SortField::random)
                 return {point.x<sortButton(row,true).left-2?sortAsc:sortDesc,i};
             if (const auto setting=lyricControl(popup_.options[i].action);setting!=none) {
+                if (setting==lyricMode) return {lyricMode,point.x<row.cx()?-1:1};
                 for (int change=-1;change<=1;++change) {
                     if (!lyricButton(row,change).contains(point)) continue;
                     if (setting==lyricTiming && !timingEnabled(lyrics_.timed,lyricDelay_,change)) return {panelBody};
@@ -301,6 +330,7 @@ Hit App::popupHit(Point point) {
         return {panelBody};
     }
     if (ui_.cancelBtn.contains(point)) return {cancel};
+    if (panel_==Panel::formats) return formatHit(point);
     if (panel_==Panel::confirm && popup_.action==Action::discardExit) {
         if (!statePath_.empty() && ui_.retryBtn.contains(point)) return {retrySave};
         if (ui_.saveCopyBtn.contains(point)) return {saveCopy};
@@ -309,6 +339,7 @@ Hit App::popupHit(Point point) {
     if ((panel_==Panel::picker || (panel_==Panel::confirm && popup_.action==Action::folderChoice))
         && ui_.checkBox.contains(point)) return {recursive};
     if (panel_==Panel::picker) {
+        if (picker_.managing()) return lyricFolderHit(point);
         if (ui_.upBtn.contains(point)) return {browseUp};
         if (ui_.currentBtn.contains(point)) return {browseCurrent};
         if (ui_.editBox.contains(point)) return {browsePath};
@@ -341,12 +372,12 @@ void App::runOption(int index,bool descending) {
     if (row.track>=0) {
         auto group=lib_.find(row.group);
         if (!group) return;
-        auto it=std::find_if(group->items.begin(),group->items.end(),[&](const Track& t){return samePath(t.path,popup_.trackPath);});
+        auto it=std::find_if(group->items.begin(),group->items.end(),[&](const Track& t){return popup_.matches(t);});
         if (it==group->items.end()) return;
         row.track=static_cast<int>(it-group->items.begin());
     }
     switch (action) {
-    case Action::chooseLyrics: case Action::automaticLyrics: case Action::reloadLyrics:
+    case Action::chooseLyrics: case Action::automaticLyrics: case Action::reloadLyrics: case Action::lyricFolders:
         lyricAction(action);break;
     case Action::togglePin: click({Control::pin});break;
     case Action::togglePlaylist: togglePlaylist();break;
@@ -355,6 +386,12 @@ void App::runOption(int index,bool descending) {
     case Action::maximize: click({Control::maximize});break;
     case Action::close: click({Control::close});break;
     case Action::changeMode:
+        if (lib_.mode!=static_cast<Mode>(index) && player_.active() && lib_.current() && lib_.current()->part) {
+            const auto position=opening_?pendingSeek_:playbackState().seconds;
+            lib_.setMode(static_cast<Mode>(index));
+            openCurrent(playing(),position);
+            break;
+        }
         lib_.setMode(static_cast<Mode>(index));
         scheduleLevels();
         if (!player_.active() && !playback_.seconds && lib_.current() &&
@@ -372,6 +409,16 @@ void App::runOption(int index,bool descending) {
         break;
     case Action::details: showDetails(row); break;
     case Action::refreshAlbum: refreshGroup(row.group); break;
+    case Action::filterFormats:
+        if (auto list=lib_.find(row.group)) {
+            popup_={};
+            popup_.row.group=list->id;
+            popup_.formats=list->formats;
+            popup_.formatCounts=list->fileCounts();
+            popup_.title=L"文件过滤  ·  "+list->name;
+            openPanel(Panel::formats);
+        }
+        break;
     case Action::sortAlbum:
     case Action::sortNumbers:
         if (auto list=lib_.find(row.group)) {
@@ -394,6 +441,10 @@ void App::runOption(int index,bool descending) {
 }
 
 void App::cancelPopup() {
+    if (panel_==Panel::picker && picker_.adding()) {
+        showLyricFolders(std::move(picker_.lyricFolders));
+        return;
+    }
     const bool back=(panel_==Panel::edit || panel_==Panel::confirm) && popup_.presetDialog();
     openPanel(back?Panel::eq:Panel::none);
     if (back) popup_={};
@@ -406,6 +457,29 @@ void App::acceptPopup() {
     }
     if (panel_==Panel::picker) {choosePaths();return;}
     int id=popup_.row.group;
+    if (panel_==Panel::formats) {
+        const auto formats=popup_.formats;
+        openPanel(Panel::none);
+        auto list=lib_.find(id);
+        if (!list) {toast(L"目标专辑已不存在");return;}
+        if (list->formats.blocked!=formats.blocked) {
+            const bool resume=playing();
+            const auto changes=list->setFormats(formats);
+            const bool advance=changes.selectedFiltered && id==lib_.activeId;
+            if (advance) {
+                stop();
+                if (!list->size()) activatePlaylist(0);
+            }
+            if (list->hasSources()) monitor_.setFormats(id,formats);
+            if (changes || (id==lib_.defaultId && !list->hasSources())) rebuild(false);
+            if (advance) {
+                if (resume && list->size()) openCurrent(true);
+                else updateCover();
+            }
+            SetTimer(window_,cacheTimer,900,nullptr);
+        }
+        return;
+    }
     if (panel_==Panel::edit) {
         auto name=editorText();
         if (name.empty()) {SetFocus(edit_);return;}
@@ -431,13 +505,14 @@ void App::acceptPopup() {
         updateCover();
     }
     if (popup_.action==Action::clear) {
+        pendingImports_.clear();
         adding_.clear();
-        pendingPlay_.clear();
         refreshing_.clear();
         lib_.clear();
     } else {
+        if (id==lib_.defaultId) singlesClearedThrough_=importSerial_;
+        std::erase_if(pendingImports_,[&](const auto& entry){return entry.second==id;});
         adding_.erase(id);
-        pendingPlay_.erase(id);
         refreshing_.erase(id);
         if (popup_.action==Action::erase) lib_.remove(id);
         else if (auto list=lib_.find(id)) list->clear();
@@ -463,8 +538,9 @@ void App::popupClick(Hit hit) {
         break;
     }
     case choice: runOption(hit.index);break;
+    case formatChoice: toggleFormat(hit.index);break;
     case sortAsc: case sortDesc: runOption(hit.index,hit.control==sortDesc);break;
-    case lyricSize: case lyricSpacing: case lyricTiming: case mistDensity: case mistSpeed:
+    case lyricSize: case lyricSpacing: case lyricTiming: case lyricMode: case mistDensity: case mistSpeed:
         if (hit.control==lyricTiming && !hit.index) break; // Double-click resets the offset.
         adjustLyricSetting(hit.control,hit.index);
         break;
@@ -472,6 +548,9 @@ void App::popupClick(Hit hit) {
     case retrySave: closePlayer();break;
     case saveCopy: saveCopyAndClose();break;
     case accept: acceptPopup();break;
+    case addLyricFolder: openPicker(0,Picker::Mode::addFolder);break;
+    case lyricFolderRow: case lyricFolderUp: case lyricFolderDown: case removeLyricFolder:
+        changeLyricFolder(hit);break;
     case recursive: picker_.recursive=!picker_.recursive;break;
     case browsePath: startEditor(picker_.folder.empty()?L"此电脑":picker_.folder.native());break;
     case browseUp: navigate(picker_.folder==picker_.folder.root_path()?std::filesystem::path{}:picker_.folder.parent_path());break;
@@ -489,6 +568,7 @@ void App::popupClick(Hit hit) {
 
 void App::popupKey(UINT code) {
     if (code==VK_ESCAPE) {cancelPopup();return;}
+    if (panel_==Panel::formats) {formatKey(code);return;}
     if (panel_==Panel::info && GetKeyState(VK_CONTROL)<0) {
         if (code=='A') {
             info_.anchor=0;
@@ -530,9 +610,20 @@ void App::popupKey(UINT code) {
         }
         if (code==VK_RETURN && popup_.highlight>=0) runOption(popup_.highlight,popup_.descending);
     } else if (panel_==Panel::picker) {
+        if (picker_.managing()) {
+            const int index=picker_.cursor;
+            if (code==VK_INSERT || code==VK_ADD) popupClick({Control::addLyricFolder});
+            else if (code==VK_DELETE) changeLyricFolder({Control::removeLyricFolder,index});
+            else if (code==VK_UP || code==VK_DOWN) {
+                if (GetKeyState(VK_CONTROL)<0)
+                    changeLyricFolder({code==VK_UP?Control::lyricFolderUp:Control::lyricFolderDown,index});
+                else changeLyricFolder({Control::lyricFolderRow,index+(code==VK_UP?-1:1)});
+            } else if (code==VK_RETURN) choosePaths();
+            return;
+        }
         if (code==VK_BACK) popupClick({Control::browseUp});
         if (code=='L' && GetKeyState(VK_CONTROL)<0) popupClick({Control::browsePath});
-        if (code=='A' && GetKeyState(VK_CONTROL)<0 && !picker_.folder.empty() && !picker_.lyricsOnly)
+        if (code=='A' && GetKeyState(VK_CONTROL)<0 && !picker_.folder.empty() && !picker_.singleFile())
             for (int i=0;i<static_cast<int>(picker_.entries.size());++i) picker_.selected.insert(i);
         if ((code==VK_UP || code==VK_DOWN) && !picker_.entries.empty()) {
             int i=std::clamp(picker_.cursor+(code==VK_DOWN?1:-1),0,static_cast<int>(picker_.entries.size())-1);
@@ -603,6 +694,20 @@ void App::drawPopup() {
             }
             bool hot=hover_==Hit{Control::choice,i} || (hover_.control!=Control::choice && popup_.highlight==i);
             if (const auto setting=lyricControl(opt.action);setting!=Control::none) {
+                if (setting==Control::lyricMode) {
+                    const float width=b.width()*.5f;
+                    const float height=std::min(30.f,b.height()-2);
+                    g_.fill(box(b.cx(),b.cy(),b.width()-4,height),hot?t.hover:t.light,8);
+                    for (int side:{-1,1}) {
+                        const auto slot=box(b.cx()+side*(width-2)*.5f,b.cy(),width-6,height-4);
+                        const bool active=lib_.session.lyricsByLine==(side>0);
+                        const bool over=hover_==Hit{setting,side};
+                        if (active) g_.fill(slot,over?t.hot:t.accent,6);
+                        g_.text(side>0?L"逐行优先":L"逐字优先",slot,13,active?onAccent():over?t.accent:t.ink,
+                                active?650:500,center);
+                    }
+                    continue;
+                }
                 if (hot) g_.fill(b,t.hover,8);
                 const bool density=setting==Control::mistDensity,speed=setting==Control::mistSpeed;
                 const bool spacing=setting==Control::lyricSpacing,timing=setting==Control::lyricTiming;
@@ -644,7 +749,7 @@ void App::drawPopup() {
     bool picker=panel_==Panel::picker;
     bool folder=panel_==Panel::confirm && popup_.action==Action::folderChoice;
     const bool recovery=panel_==Panel::confirm && popup_.action==Action::discardExit;
-    if (picker || panel_==Panel::edit) {
+    if ((picker && !picker_.managing()) || panel_==Panel::edit) {
         g_.fill(ui_.editBox,t.hover,8);
         if (edit_) g_.outline(ui_.editBox,t.accent,8);
     }
@@ -686,10 +791,13 @@ void App::drawPopup() {
         return;
     }
     if (picker) drawPicker();
+    if (panel_==Panel::formats) drawFormats();
     if (panel_==Panel::info) {
         drawInfo();
     } else if (panel_==Panel::confirm) {
-        g_.text(popup_.message,{r.left+24,r.top+56,r.right-24,r.top+86},14,t.ink);
+        const bool twoLines=popup_.message.find(L'\n')!=std::wstring::npos;
+        g_.text(popup_.message,{r.left+titleInset,r.top+(twoLines?46:56),r.right-titleInset,r.top+(twoLines?91:86)},
+                slim?13.f:14.f,t.ink);
         if (recovery) {
             g_.text(L"选择“不保存并退出”将丢失本次更改。",{r.left+16,r.top+86,r.right-16,r.top+110},13,t.secondary);
             auto choice=[&](Rect b,Control c,const wchar_t* text,bool enabled) {
@@ -701,14 +809,20 @@ void App::drawPopup() {
         } else if (!folder) {
             const auto hint=popup_.action==Action::deletePreset?
                 (slim?L"保留音效，预设无法恢复。":L"当前音效会保留，删除后无法恢复此预设。"):L"磁盘上的音频文件会保留。";
+            if (popup_.action==Action::empty || popup_.action==Action::erase) {
+                const auto album=lib_.find(popup_.row.group);
+                if (album && !album->folders.empty())
+                    g_.text(L"将解除文件夹关联。",{r.left+24,r.top+116,r.right-24,r.top+141},13,t.secondary);
+            }
             g_.text(hint,{r.left+24,r.top+91,r.right-24,r.top+118},13,t.secondary);
         }
     }
-    if (folder || (picker && !picker_.lyricsOnly))
+    if (folder || (picker && picker_.mode==Picker::Mode::music))
         drawCheckBox(L"包含子文件夹",picker_.recursive,hover_.control==Control::recursive);
     auto ok=ui_.acceptBtn;
     auto danger=panel_==Panel::confirm && !folder;
-    auto text=recovery?L"不保存并退出":picker?L"确认选择":folder?L"导入":danger?
+    auto text=recovery?L"不保存并退出":panel_==Panel::formats?L"保存":
+        picker?(picker_.managing()?L"保存":picker_.adding()?L"添加":L"确认选择"):folder?L"导入":danger?
         (popup_.action==Action::erase || popup_.action==Action::deletePreset?L"删除":L"清空"):
         popup_.action==Action::newPreset?L"保存":L"确定";
     bool hot=hover_.control==Control::accept;

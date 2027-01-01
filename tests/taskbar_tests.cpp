@@ -1,8 +1,9 @@
 // CTest runs offscreen. Only --desktop may display a window and move the pointer.
 #include "app.h"
-#include <dwmapi.h>
+#include "window_frame.h"
 #include <shellapi.h>
 #include <winrt/base.h>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -91,11 +92,50 @@ public:
     }
     void run(HWND taskbar,const MONITORINFO& screen) {
         const auto hwnd=app.window_;
-        MARGINS margins{0,0,1,0};
-        DwmExtendFrameIntoClientArea(hwnd,&margins);
+        const auto setup=configurePlayerFrame(hwnd);
+        require(SUCCEEDED(setup.extension),"keep the original DWM frame extension");
+#ifdef DWMWA_COLOR_NONE
+        // Both preferences are write-only. Probe for the Windows 11
+        // frame attributes before checking the results of the two setters.
+        UINT thickness{};
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,&thickness,sizeof(thickness)))) {
+            require(SUCCEEDED(setup.corners),"DWM must accept native rounded player corners");
+            require(SUCCEEDED(setup.border),"DWM must accept a hidden player border");
+        }
+#endif
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&app));
         SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSIZE|SWP_NOMOVE);
         app.start({});
+        if (!taskbar) {
+            RECT client{};
+            GetClientRect(hwnd,&client);
+            auto hit=[&](LONG x,LONG y) {
+                POINT p{x,y};
+                ClientToScreen(hwnd,&p);
+                return SendMessageW(hwnd,WM_NCHITTEST,0,MAKELPARAM(p.x,p.y));
+            };
+            const LONG right=client.right-1,bottom=client.bottom-1;
+            require((GetWindowLongPtrW(hwnd,GWL_STYLE)&WS_THICKFRAME) &&
+                    hit(1,bottom/2)==HTLEFT && hit(right,bottom/2)==HTRIGHT &&
+                    hit(right/2,1)==HTTOP && hit(right/2,bottom)==HTBOTTOM &&
+                    hit(1,1)==HTTOPLEFT && hit(right,1)==HTTOPRIGHT &&
+                    hit(1,bottom)==HTBOTTOMLEFT && hit(right,bottom)==HTBOTTOMRIGHT,
+                    "borderless player must resize from all edges and corners");
+            const auto& ui=app.ui_;
+            const auto gap=(ui[Control::about].right+ui[Control::theme].left)/2;
+            require(hit(std::lround(gap*app.scale_),std::lround(ui[Control::theme].cy()*app.scale_))==HTCAPTION,
+                    "borderless player must retain a draggable title area");
+            RECT mini{},restored{};
+            app.toggleMini();
+            require(app.isMini() && GetClientRect(hwnd,&mini) &&
+                    mini.right==std::lround(Layout::miniWidth*app.scale_) &&
+                    mini.bottom==std::lround(Layout::miniHeight*app.scale_),
+                    "the native player frame must leave the full mini layout available");
+            app.toggleMini();
+            require(!app.isMini() && GetClientRect(hwnd,&restored) && EqualRect(&client,&restored) &&
+                    !(GetWindowLongPtrW(hwnd,GWL_STYLE)&WS_CAPTION),
+                    "returning from mini must preserve the client area without a system caption");
+        }
         if (taskbar) {
             previous=GetForegroundWindow();
             require(GetCursorPos(&original),"cannot read cursor position");
