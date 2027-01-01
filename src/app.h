@@ -16,7 +16,7 @@ enum class Control {
     none, sound, mute, volume, matchVolume, splitter, coverGrip, seek, spectrumToggle, lyricToggle, visualizer, mode, previous, play, next, speed,
     search, searchClear, searchBox, add, newGroup, clearAll, about, theme, appearance, equalizer, details, playlist, pin, mini, minimize, maximize, close,
     listTab, lyricsTab,
-    lyricMenu, lyric, scrollbar, locateTrack, row, remove, group, groupPlay, groupSort, groupMore, groupAdd,
+    lyricMenu, lyric, scrollbar, locateTrack, locateNow, row, remove, group, groupPlay, groupSort, groupMore, groupAdd,
     panelBody, dismiss, rateSlider, ratePreset, keepPitch, spectrumSlider, spectrumHeight, spectrumWidth, spectrumPreset, spectrumStyle, spectrumShape,
     band, eqCount, eqFrequency, eqSliders, eqCurve, eqInterpolation, eqFilter, eqPoint, eqInsert, eqLeft, eqRight,
     eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
@@ -245,7 +245,8 @@ struct Layout {
     const Rect& operator[](Control c) const { return bounds[static_cast<size_t>(c)]; }
     // The playing header stays in the album order. Only its screen position
     // sticks to the top edge once it would otherwise be scrolled out.
-    int playingRow=-1, frozenRow=-1;
+    int playingRow=-1, frozenRow=-1, playingTrackRow=-1;
+    bool hasPlayingTrack=false;
     bool stackedHeaders{};
     Rect trackNumber{};
     float scrollLimit(int count) const;
@@ -579,6 +580,7 @@ private:
     float headerOpacity_{1};
     static bool headerControl(Control id);
     float lyricHeaderOpacity() const;
+    float headerCollapse() const;
     void revealLyricHeader();
     void stopLyricHeader();
     void fadeLyricHeader(ULONGLONG now);

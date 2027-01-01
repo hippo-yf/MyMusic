@@ -300,7 +300,7 @@ void App::click(Hit button) {
     case Control::playlist: togglePlaylist(); break;
     case Control::listTab: showLyricsPane(false); break;
     case Control::lyricsTab: showLyricsPane(true); break;
-    case Control::locateTrack: locateCurrentTrack(); break;
+    case Control::locateTrack: case Control::locateNow: locateCurrentTrack(); break;
     case Control::lyric: clickLyrics(); break;
     case Control::lyricMenu: lyricOptions(); break;
     case Control::mini: toggleMini(); break;
