@@ -1,4 +1,6 @@
 #include "imports.h"
+#include "archive.h"
+#include "pcm_reader.h"
 #include "ape_reader.h"
 #include "dsd_reader.h"
 #include "id3.h"
@@ -140,6 +142,23 @@ void Imports::browse(std::filesystem::path folder, std::function<void(std::vecto
                 drive[0]=static_cast<wchar_t>(L'A'+i);
                 entries.push_back({drive,drive,true});
             }
+        } else if (auto disk=archives::container(folder);!disk.empty() && !foldersOnly) {
+            auto index=archives::list(disk,request.get_token());
+            error=!index;
+            FolderSource prefix{folder,true};
+            std::set<std::filesystem::path,PathLess> dirs;
+            if (index) for (const auto& [relative,member]:index->files) {
+                if (request.stop_requested() || stop.stop_requested()) return {};
+                auto path=disk/relative;
+                if (!prefix.contains(path)) continue;
+                const std::wstring_view rest=std::wstring_view(path.native()).substr(folder.native().size()+1);
+                const auto end=rest.find(L'\\');
+                if (end!=rest.npos) {
+                    auto [it,inserted]=dirs.emplace(rest.substr(0,end));
+                    if (inserted) entries.push_back({folder/(*it),it->native(),true});
+                } else if (lyricsOnly?lyrics::supported(path):formats.allows(path))
+                    entries.push_back({path,std::wstring(rest),false});
+            }
         } else {
             // The directory listing already includes attributes. Avoid a
             // separate filesystem query per entry, especially on network shares.
@@ -156,13 +175,16 @@ void Imports::browse(std::filesystem::path folder, std::function<void(std::vecto
                     const std::wstring_view name=data.cFileName;
                     if (name==L"." || name==L".." ||
                         (data.dwFileAttributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM))) continue;
-                    const bool dir=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
                     auto path=folder/data.cFileName;
+                    const bool dir=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0 ||
+                        (!foldersOnly && archives::supported(path));
                     if (dir || (!foldersOnly && (lyricsOnly?lyrics::supported(path):formats.allows(path))))
                         entries.push_back({std::move(path),data.cFileName,dir});
                 } while (FindNextFileW(listing.handle,&data));
                 error=GetLastError()!=ERROR_NO_MORE_FILES;
             }
+        }
+        if (!folder.empty()) {
             if (request.stop_requested() || stop.stop_requested()) return {};
             std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b) {
                 if (a.folder!=b.folder) return a.folder;
@@ -184,14 +206,14 @@ void Imports::details(std::filesystem::path path, FileStamp cached, std::functio
         // Old playlists already have the other tags and seek durations.
         info.albumOnly=stamp.modified && stamp==cached;
         if (ape::isFile(path)) {
-            auto data=ape::metadata(path);
+            auto data=ape::metadata(path,stop);
             info.info={stamp.bytes,data.bitrate,data.rate,data.channels,data.bits};
             info.seconds=data.seconds;
             info.title=std::move(data.title);
             info.artist=std::move(data.artist);
             info.album=std::move(data.album);
         } else if (dsd::isFile(path)) {
-            media_file::File file(path);
+            media_file::File file(path,stop);
             dsd::Info source;
             if (SUCCEEDED(dsd::inspect(file,source,stop))) {
                 info.info={stamp.bytes,source.rate*2,source.rate,2,1};
@@ -200,6 +222,24 @@ void Imports::details(std::filesystem::path path, FileStamp cached, std::functio
                 info.title=std::move(tags.title);
                 info.artist=std::move(tags.artist);
                 info.album=std::move(tags.album);
+            }
+        } else if (archives::inside(path)) {
+            // Windows shell property handlers need a real path. Hold the
+            // shared bytes across the tag and decoder probes.
+            media_file::File file(path,stop);
+            if (file) {
+                auto tags=id3::text(file,0,file.size,stop);
+                info.title=std::move(tags.title);
+                info.artist=std::move(tags.artist);
+                info.album=std::move(tags.album);
+                if (!info.albumOnly && !stop.stop_requested()) try {
+                    PcmReader reader(path,stop);
+                    info.seconds=reader.duration();
+                    info.info.channels=reader.channels();
+                    info.info.sampleRate=reader.rate();
+                    if (info.seconds>0) info.info.bitrate=static_cast<unsigned long>(
+                        std::min<double>(ULONG_MAX,stamp.bytes*8.0/info.seconds));
+                } catch (const winrt::hresult_error&) {}
             }
         } else {
             winrt::com_ptr<IShellItem2> item;
@@ -267,7 +307,7 @@ CoverResult readCover(const std::filesystem::path& path,const std::filesystem::p
     if (path.empty() || stop.stop_requested()) return {{},{},true};
     auto picture=covers::embedded(path,stop);
     if (stop.stop_requested()) return {};
-    if (picture.jpeg.empty()) picture.jpeg=systemCover(path,stop,picture.failed);
+    if (picture.jpeg.empty() && !archives::inside(path)) picture.jpeg=systemCover(path,stop,picture.failed);
     if (stop.stop_requested()) return {};
     if (!picture.jpeg.empty()) {
         auto stored=covers::store(playlist,picture.jpeg);

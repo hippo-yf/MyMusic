@@ -453,7 +453,7 @@ void App::drawList() {
     }
     if (empty) {
         g_.emptyArt(list.cx(),ui_.emptyY-18,t.accent,t.light);
-        g_.text(!adding_.empty() ? L"正在查找音频…" : L"拖入音乐或文件夹",
+        g_.text(!adding_.empty() ? L"正在查找音频…" : L"拖入音乐、文件夹或压缩包",
                 box(list.cx(),ui_.emptyY+58,list.width(),32),16,t.secondary,500,center);
         return;
     }

@@ -153,6 +153,8 @@ struct Snapshot {
     int id{};
     bool manual{};
     int inaccessible{};
+    bool archiveLibraryMissing{},skippedMembers{};
+    std::set<std::filesystem::path,PathLess> unreadableArchives;
     std::vector<FolderSource> scanned;
     std::map<std::filesystem::path,SourceName,PathLess> names;
     std::set<std::filesystem::path,PathLess> deleted;

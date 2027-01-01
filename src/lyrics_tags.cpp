@@ -1,4 +1,5 @@
 #include "lyrics.h"
+#include "archive.h"
 #include "media_tags.h"
 #include "id3.h"
 #include <windows.h>
@@ -139,7 +140,7 @@ Sheet embedded(const std::filesystem::path& audio,std::stop_token stop) {
         }
         return r.done();
     });
-    if (!r.result.timed && status.allowShell && !r.done()) r.shell(audio);
+    if (!r.result.timed && status.allowShell && !r.done() && !archives::inside(audio)) r.shell(audio);
     return std::move(r.result);
 }
 }

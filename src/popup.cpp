@@ -285,11 +285,11 @@ void App::menu(Hit button,Point pos) {
         options={{L"播放",Action::start},{L"音频信息",Action::details},{L"从专辑移除",Action::remove,false,true}};
     } else if (row.group) {
         const auto list=lib_.find(row.group);
-        options={{L"从头播放专辑",Action::start},{L"添加单曲或文件夹",Action::add},
+        options={{L"从头播放专辑",Action::start},{L"添加单曲、文件夹或压缩包",Action::add},
                  {L"文件过滤…",Action::filterFormats,list && list->formats.blocked!=0},
                  {L"刷新专辑",Action::refreshAlbum},{L"重命名",Action::rename},
                  {L"清空专辑",Action::empty,false,true},{L"删除专辑",Action::erase,false,true}};
-    } else options={{L"添加音乐或文件夹",Action::add},{L"新建专辑",Action::create}};
+    } else options={{L"添加音乐、文件夹或压缩包",Action::add},{L"新建专辑",Action::create}};
     if (auto list=lib_.find(row.group);list && list->manualOrder && button.control!=Control::groupSort)
         options.insert(options.begin()+2,{L"恢复数字排序",Action::sortNumbers});
     if (button.control==Control::groupMore) pos.x-=204;
@@ -735,7 +735,8 @@ void App::drawPopup() {
             }
             if (hot || opt.checked) g_.fill(b,hot?t.hover:t.light,8);
             auto color=opt.danger?t.error():opt.checked?t.accent:t.ink;
-            g_.text(opt.label,{b.left+14,b.top,b.right-29,b.bottom},14,color,opt.checked?600:400);
+            const float inset=opt.action==Action::add?14.f:29.f;
+            g_.text(opt.label,{b.left+14,b.top,b.right-inset,b.bottom},14,color,opt.checked?600:400);
             if (opt.action==Action::refreshAlbum) g_.icon(Icon::refresh,b.right-18,b.cy(),16,t.secondary);
             if (opt.checked) g_.path({{b.right-24,b.cy()},{b.right-20,b.cy()+4},{b.right-12,b.cy()-5}},color,2);
         }

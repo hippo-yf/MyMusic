@@ -21,11 +21,12 @@ if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $releas
 }
 # Never zip the working bin directory. The user's playlist, caches and backups
 # stay local. An empty marker opts into portable storage on first launch.
-$files = @('MyMusic.exe','LICENSE','README.md','docs/guide.md','docs/performance.md','docs/MonkeyAudio-LICENSE.txt',
+$files = @('MyMusic.exe','7z.dll','LICENSE','README.md','docs/guide.md','docs/performance.md','docs/MonkeyAudio-LICENSE.txt','docs/7-Zip.txt',
            'artwork/mymusic.png','artwork/封面2.png','artwork/screenshot.png',
            'artwork/mini.png','artwork/equalizer.png','artwork/themes.png')
 foreach ($file in $files) {
-    if ($file -ne 'MyMusic.exe' -and (Get-FileHash -LiteralPath (Join-Path $root $file)).Hash -ne
+    $source = if ($file -eq '7z.dll') { 'third_party/7zip/7z.dll' } else { $file }
+    if ($file -ne 'MyMusic.exe' -and (Get-FileHash -LiteralPath (Join-Path $root $source)).Hash -ne
         (Get-FileHash -LiteralPath (Join-Path $bin $file)).Hash) { throw "Outdated file in bin: $file" }
 }
 $archive = Join-Path $root "MyMusic-$version-Windows-x64-Portable.zip"

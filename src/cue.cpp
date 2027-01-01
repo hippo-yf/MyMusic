@@ -1,4 +1,5 @@
 #include "cue.h"
+#include "archive.h"
 #include "library.h"
 #include "lyrics.h"
 #include "ape_reader.h"
@@ -56,19 +57,22 @@ fs::path resolve(const fs::path& sheet,Text value) {
     if (value.empty() || value.size()>32767 || value.find(L'\0')!=Text::npos) return {};
     // A sheet is metadata, not authorization to access a remote share.
     fs::path name(value);
+    const auto archive=archives::container(sheet);
+    if (!archive.empty() && name.has_root_path()) name=name.filename();
     if (name.has_root_name() && name.root_name()!=sheet.root_name()) name=name.filename();
     auto file=(sheet.parent_path()/name).lexically_normal();
-    std::error_code ec;
-    if (isAudio(file) && fs::is_regular_file(file,ec)) return file;
+    // A FILE reference inside an archive may not leave its container.
+    if (!archive.empty() && !FolderSource{archive,true}.contains(file)) return {};
+    if (isAudio(file) && archives::regular(file)) return file;
     // Rippers often leave "album.wav" in the sheet after lossless compression.
     if (name.has_parent_path()) {
         file=sheet.parent_path()/name.filename();
-        if (isAudio(file) && fs::is_regular_file(file,ec)) return file;
+        if (isAudio(file) && archives::regular(file)) return file;
     }
     fs::path candidate;
     for (auto ext:ImportFilter::extensions) {
         file.replace_extension(ext);
-        if (!isAudio(file) || !fs::is_regular_file(file,ec)) continue;
+        if (!isAudio(file) || !archives::regular(file)) continue;
         if (!candidate.empty()) return {};
         candidate=file;
     }
@@ -176,9 +180,9 @@ Songs flacSheet(const fs::path& path,Bytes b,unsigned rate,uint64_t samples) {
 
 Songs read(const fs::path& path,std::stop_token stop) try {
     if (stop.stop_requested()) return {};
-    if (ape::isFile(path)) return parse(ape::cueSheet(path),path,true,stop);
+    if (ape::isFile(path)) return parse(ape::cueSheet(path,stop),path,true,stop);
     if (!isSheet(path) && !mayContainSheet(path)) return {};
-    media_file::File file(path);
+    media_file::File file(path,stop);
     std::string prefix;
     auto get=[&](uint64_t pos,size_t len) {
         if (pos>file.size || len>file.size-pos || !len || len>lyrics::detail::maxBytes || stop.stop_requested())
@@ -186,7 +190,7 @@ Songs read(const fs::path& path,std::stop_token stop) try {
         if (pos+len<=prefix.size()) return prefix.substr(pos,len);
         std::string s(len,0);
         DWORD got{};
-        if (!media_file::readAt(file.handle.get(),pos,s.data(),DWORD(len),got) || got!=len) s.clear();
+        if (!media_file::readAt(file,pos,s.data(),DWORD(len),got) || got!=len) s.clear();
         return s;
     };
     if (isSheet(path)) return parse(lyrics::detail::decode(get(0,file.size)),path,false,stop);

@@ -24,12 +24,12 @@ using media_file::readAt;
 
 // Refill only when the next header crosses a window boundary.
 class Window {
-    HANDLE file_;
+    const File& file_;
     uint64_t size_,begin_{};
     DWORD used_{};
     std::unique_ptr<BYTE[]> data_=std::make_unique_for_overwrite<BYTE[]>(blockSize);
 public:
-    Window(HANDLE file,uint64_t size):file_(file),size_(size) {}
+    Window(const File& file,uint64_t size):file_(file),size_(size) {}
     const BYTE* get(uint64_t pos,unsigned count) {
         if (count>blockSize || pos>size_ || size_-pos<count) return nullptr;
         if (pos<begin_ || pos+count>begin_+used_) {
@@ -59,12 +59,12 @@ uint64_t skipId3(Window& bytes) {
 // decoder also needs a STREAMINFO block before the first frame in the view.
 class FrameStream final : public Microsoft::WRL::RuntimeClass<
         Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,IStream> {
-    winrt::file_handle file_;
+    File file_;
     Header header_;
     uint64_t begin_,length_,prefix_,pos_{};
     std::mutex lock_;
 public:
-    FrameStream(winrt::file_handle file,uint64_t size,uint64_t start,const Header& header)
+    FrameStream(File file,uint64_t size,uint64_t start,const Header& header)
         :file_(std::move(file)),header_(header),begin_(start),length_(size-start),
          prefix_(header[0]?header.size():0) {
         length_+=prefix_;
@@ -84,7 +84,7 @@ public:
             const auto offset=begin_+(pos_-prefix_);
             DWORD got=0;
             const auto bytes=static_cast<DWORD>(std::min<uint64_t>(count-copied,length_-pos_));
-            if (!readAt(file_.get(),offset,static_cast<BYTE*>(dest)+copied,bytes,got))
+            if (!readAt(file_,offset,static_cast<BYTE*>(dest)+copied,bytes,got))
                 return HRESULT_FROM_WIN32(GetLastError());
             pos_+=got;
             copied+=got;
@@ -120,6 +120,19 @@ public:
     HRESULT STDMETHODCALLTYPE Clone(IStream**) override {return E_NOTIMPL;}
 };
 
+ComPtr<IMFByteStream> mediaStream(const std::filesystem::path& path,File file,uint64_t offset,const Header& header) {
+    if (!file) winrt::throw_last_error();
+    const auto size=file.size;
+    auto stream=Microsoft::WRL::Make<FrameStream>(std::move(file),size,offset,header);
+    if (!stream) winrt::throw_hresult(E_OUTOFMEMORY);
+    ComPtr<IMFByteStream> bytes;
+    check_hresult(MFCreateMFByteStreamOnStream(stream.Get(),&bytes));
+    ComPtr<IMFAttributes> attrs;
+    check_hresult(bytes.As(&attrs));
+    check_hresult(attrs->SetString(MF_BYTESTREAM_ORIGIN_NAME,path.c_str()));
+    return bytes;
+}
+
 // A FLAC sync word alone may occur in compressed data. Validate its coded
 // frame/sample number and all optional fields against the header CRC-8.
 uint64_t flacSample(const BYTE* p,unsigned block) {
@@ -146,13 +159,17 @@ uint64_t flacSample(const BYTE* p,unsigned block) {
 }
 }
 
+void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFByteStream** result) {
+    *result=mediaStream(path,File(path,stop),0,{}).Detach();
+}
+
 double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate) {
     // Web Media Extensions can timestamp the final page relative to the
     // requested position. Find its real start from two adjacent granules.
     // Each page fits in one 64 KiB window, regardless of track length.
     if (!rate || duration<=0) return 0;
     File file(path);
-    Window bytes(file.handle.get(),file.size);
+    Window bytes(file,file.size);
     struct Page {uint64_t granule; uint32_t serial,sequence;};
     uint64_t end=file.size;
     auto previous=[&](Page& page,bool last) {
@@ -191,7 +208,7 @@ std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& pa
     const auto ext=path.extension();
     const bool adts=_wcsicmp(ext.c_str(),L".aac")==0;
     if ((!adts && _wcsicmp(ext.c_str(),L".flac")) || stop.stop_requested()) return {};
-    File file(path);
+    File file(path,stop);
     if (!file.size) return {};
     // Reuse the most recent ADTS scan for metadata, metering and playback.
     // No file handle or audio data survives in this cache.
@@ -206,14 +223,14 @@ std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& pa
     index->size_=file.size;
     index->modified_=file.modified;
     if (adts) {
-        if (!index->readAdts(file.handle.get(),stop)) return {};
+        if (!index->readAdts(file,stop)) return {};
         std::lock_guard guard(mutex);
         last=index;
-    } else if (!index->readFlac(file.handle.get(),stop)) return {};
+    } else if (!index->readFlac(file,stop)) return {};
     return index;
 }
 
-bool SeekIndex::readAdts(HANDLE file,std::stop_token stop) {
+bool SeekIndex::readAdts(const File& file,std::stop_token stop) {
     constexpr unsigned rates[]={96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};
     Window bytes(file,size_);
     uint64_t pos=skipId3(bytes);
@@ -246,7 +263,7 @@ bool SeekIndex::readAdts(HANDLE file,std::stop_token stop) {
     return samples_>0;
 }
 
-bool SeekIndex::readFlac(HANDLE file,std::stop_token stop) {
+bool SeekIndex::readFlac(const File& file,std::stop_token stop) {
     Window bytes(file,size_);
     auto pos=skipId3(bytes);
     auto p=bytes.get(pos,42);
@@ -268,7 +285,7 @@ bool SeekIndex::readFlac(HANDLE file,std::stop_token stop) {
 
 // Search compressed bytes, then use a verified frame number, never a byte
 // ratio, as the origin of the PCM clock. No whole-track FLAC scan is needed.
-SeekIndex::Point SeekIndex::findFlac(HANDLE file,uint64_t target) const {
+SeekIndex::Point SeekIndex::findFlac(const File& file,uint64_t target) const {
     Window bytes(file,size_);
     Point lo{0,audioStart_};
     auto hi=size_;
@@ -301,7 +318,7 @@ uint64_t SeekIndex::openAt(uint64_t target,unsigned rate,IMFSourceReader** reade
     auto sample=target/scale;
     Point start{};
     if (header[0]) {
-        start=findFlac(file.handle.get(),sample-std::min<uint64_t>(sample,rate_/4));
+        start=findFlac(file,sample-std::min<uint64_t>(sample,rate_/4));
         // Omit tags, obsolete seek tables and the original whole-file MD5.
         header[4]=0x80;
         auto left=samples_-start.sample;
@@ -316,13 +333,7 @@ uint64_t SeekIndex::openAt(uint64_t target,unsigned rate,IMFSourceReader** reade
             [](uint64_t wanted,const Point& point){return wanted<point.sample;});
         start=*std::prev(next);
     }
-    auto stream=Microsoft::WRL::Make<FrameStream>(std::move(file.handle),size_,start.offset,header);
-    if (!stream) winrt::throw_hresult(E_OUTOFMEMORY);
-    ComPtr<IMFByteStream> bytes;
-    check_hresult(MFCreateMFByteStreamOnStream(stream.Get(),&bytes));
-    ComPtr<IMFAttributes> attrs;
-    check_hresult(bytes.As(&attrs));
-    check_hresult(attrs->SetString(MF_BYTESTREAM_ORIGIN_NAME,path_.c_str()));
+    auto bytes=mediaStream(path_,std::move(file),start.offset,header);
     check_hresult(MFCreateSourceReaderFromByteStream(bytes.Get(),nullptr,reader));
     return target-start.sample*scale;
 }

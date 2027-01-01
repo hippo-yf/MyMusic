@@ -13,7 +13,7 @@ struct Fetch {
         budget-=size;
         std::string data(size,0);
         DWORD got{};
-        if (!media_file::readAt(file.handle.get(),at,data.data(),DWORD(size),got) || got!=size) return {};
+        if (!media_file::readAt(file,at,data.data(),DWORD(size),got) || got!=size) return {};
         return data;
     }
 };

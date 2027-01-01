@@ -38,7 +38,7 @@ struct Reader {
         --reads;
         std::string s(size,'\0');
         DWORD got{};
-        if (!media_file::readAt(in.handle.get(),at,s.data(),DWORD(size),got) || got!=size) {
+        if (!media_file::readAt(in,at,s.data(),DWORD(size),got) || got!=size) {
             failed=true;
             return {};
         }
@@ -213,9 +213,9 @@ struct Reader {
 
 Status scan(const std::filesystem::path& path,std::stop_token stop,Target target,const Visitor& visit) {
     if (stop.stop_requested()) return {true};
-    Reader r{media_file::File(path),stop,target==Target::artwork,visit};
+    Reader r{media_file::File(path,stop),stop,target==Target::artwork,visit};
     const Offset end=r.in.size;
-    if (!r.in.handle || end<12) return {true};
+    if (!r.in || end<12) return {true};
     auto head=r.read(0,12);
     if (head.starts_with("ID3")) {
         r.id3(0,end);

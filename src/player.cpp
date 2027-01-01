@@ -1,4 +1,5 @@
 #include "player.h"
+#include "archive.h"
 #include "effect.h"
 #include "fir.h"
 #include "pcm_reader.h"
@@ -411,8 +412,10 @@ void Player::close(bool waitForRelease) noexcept {
 HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum,AudioRange range) noexcept {
     close(false);
     try {
-        if (GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES)
-            return HRESULT_FROM_WIN32(GetLastError());
+        if (GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES) {
+            const auto error=GetLastError();
+            if (!archives::inside(path)) return HRESULT_FROM_WIN32(error);
+        }
         if (!worker_) worker_=std::make_unique<Worker>();
         media_=std::make_shared<Media>();
         media_->analyzeSpectrum=analyzeSpectrum;

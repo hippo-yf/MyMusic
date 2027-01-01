@@ -1,4 +1,5 @@
 #include "app.h"
+#include "archive.h"
 #include <algorithm>
 #include <shobjidl.h>
 #include <winrt/base.h>
@@ -295,12 +296,18 @@ void App::warmCache(bool reset) {
         warming_=false;
     }
     // Keep the queue short so an explicitly selected song can always jump ahead.
+    std::filesystem::path lastArchive;
     while (pendingTags_<6 && warmGroup_<lib_.groups.size()) {
         auto& list=lib_.groups[warmGroup_];
         if (warmTrack_>=list.items.size()) {++warmGroup_;warmTrack_=0;continue;}
         size_t index=warmTrack_++;
         auto& track=list.items[index];
         if (track.requested || !list.needsDetails(track)) continue;
+        // Archive listings already have size and date. Decompress only on
+        // selection or when the requested ordering needs the audio tags.
+        const auto field=list.sorting.field;
+        if ((list.manualOrder || field<SortField::artist || field>SortField::duration) &&
+            archives::inside(track.path,&lastArchive)) continue;
         warming_=true;
         requestDetails(list.id,static_cast<int>(index));
     }
@@ -460,8 +467,12 @@ void App::changed() {
             refreshSurface(floating_.window!=nullptr);
         }
         watch|=result.renamed;
+        const auto notice=data.archiveLibraryMissing?L"无法读取压缩包，请检查程序旁的 7z.dll":
+            !data.unreadableArchives.empty()?L"部分压缩包无法读取，已保留关联":
+            data.skippedMembers?L"已跳过加密或过大的文件":L"";
         if (adding_.erase(list->id)) {
-            if (data.inaccessible) toast(L"部分路径暂时无法访问，已保留关联");
+            if (*notice) toast(notice);
+            else if (data.inaccessible) toast(L"部分路径暂时无法访问，已保留关联");
             else if (!list->size()) toast(list->formats.blocked?L"文件夹已关联，没有符合过滤条件的音频":
                                                                   L"文件夹已关联，暂未找到音频");
             else if (!result.added) toast(L"文件夹已关联，没有新增曲目");
@@ -476,7 +487,8 @@ void App::changed() {
             watch|=!data.deleted.empty();
             auto message=L"新增 "+std::to_wstring(result.added)+L"  ·  更新 "+std::to_wstring(result.updated)+
                          L"  ·  移除 "+std::to_wstring(result.removed);
-            if (data.inaccessible) message+=L"  ·  部分路径离线";
+            if (*notice) message+=std::wstring(L"  ·  ")+notice;
+            else if (data.inaccessible) message+=L"  ·  部分路径离线";
             toast(std::move(message));
         }
         if (!result) continue;

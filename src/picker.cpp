@@ -1,4 +1,5 @@
 #include "app.h"
+#include "archive.h"
 #include <shlobj.h>
 #include <algorithm>
 #include <cmath>
@@ -39,7 +40,7 @@ void App::openPicker(int destination,Picker::Mode mode) {
     if (group && !group->folders.empty())
         picker_.places.push_back({group->folders.back().root,L"最近加入",true});
     popup_={};
-    popup_.title=group?L"添加到「"+group->name+L"」":L"选择音乐或文件夹";
+    popup_.title=group?L"添加到「"+group->name+L"」":L"选择音乐、文件夹或压缩包";
     if (group && group->formats.blocked) popup_.title+=L"  ·  已按格式过滤";
     auto folder=lib_.session.directory;
     if (picker_.adding()) {
@@ -47,6 +48,7 @@ void App::openPicker(int destination,Picker::Mode mode) {
         picker_.lyricFolders=std::move(draft);
         if (!picker_.lyricFolders.empty()) folder=picker_.lyricFolders.back().parent_path();
         else if (lib_.current()) folder=lib_.current()->path.parent_path();
+        if (auto disk=archives::container(folder);!disk.empty()) folder=disk.parent_path();
     } else if (picker_.singleFile()) {
         popup_.title=L"选择歌词文件";
         popup_.row.group=lib_.activeId;
@@ -68,8 +70,7 @@ void App::navigate(fs::path path) {
         path=path.lexically_normal();
         if (path!=path.root_path() && path.filename().empty()) path=path.parent_path();
         if (!picker_.adding() && (picker_.singleFile()?lyrics::supported(path):(isAudio(path) || cue::isSheet(path)))) {
-            std::error_code ec;
-            if (fs::is_regular_file(path,ec)) {
+            if (archives::regular(path)) {
                 if (picker_.singleFile()) {
                     openPanel(Panel::none);
                     if (!popup_.matchesCurrent(lib_)) toast(L"当前曲目已切换");
@@ -96,7 +97,8 @@ void App::navigate(fs::path path) {
         if (request!=browseId_ || panel_!=Panel::picker) return;
         picker_.loading=false;
         picker_.entries=std::move(entries);
-        if (error) picker_.warning=L"无法访问此目录，请检查路径或换一个目录。";
+        if (error) picker_.warning=archives::container(picker_.folder).empty()?
+            L"无法访问此目录，请检查路径或换一个目录。":L"无法读取压缩包，请检查文件、加密状态和 7z.dll。";
         else if (picker_.mode==Picker::Mode::music) lib_.session.directory=picker_.folder;
         hover_=cursorHit();
         refreshSurface(floating_.window!=nullptr);
@@ -147,7 +149,7 @@ void App::choosePaths(bool currentFolder) {
     if (currentFolder && !picker_.folder.empty()) paths.push_back(picker_.folder);
     else for (auto index:picker_.selected) paths.push_back(picker_.entries[index].path);
     if (paths.empty()) {
-        picker_.warning=picker_.adding()?L"请选择文件夹，或点击“选当前目录”":L"请先选择音乐或文件夹";
+        picker_.warning=picker_.adding()?L"请选择文件夹，或点击“选当前目录”":L"请先选择音乐、文件夹或压缩包";
         refresh();
         return;
     }
@@ -172,7 +174,7 @@ void App::choosePaths(bool currentFolder) {
     }
     for (auto& p:paths) {
         std::error_code ec;
-        if (!fs::exists(p,ec)) {picker_.warning=L"选择的文件或目录已不可用";refresh();return;}
+        if (!archives::inside(p) && !fs::exists(p,ec)) {picker_.warning=L"选择的文件或目录已不可用";refresh();return;}
     }
     int destination=picker_.destination;
     lib_.recursive=picker_.recursive;
@@ -349,8 +351,8 @@ void App::drawPicker() {
     else if (p.adding()) summary=p.selected.empty()?L"可多选文件夹，自动包含所有子文件夹":
         L"已选 "+std::to_wstring(p.selected.size())+L" 个文件夹，包含子文件夹";
     else if (p.singleFile()) summary=p.selected.empty()?L"ASS · LRC · ELRC · YRC · SRT · TXT":p.entries[*p.selected.begin()].name;
-    else if (p.selected.empty()) summary=p.destination>0?L"所选单曲和文件夹都会加入这张专辑。":
-        L"单曲加入"+defaultAlbumLabel()+(b.width()<280?L"，文件夹新建专辑。":L"，每个文件夹新建一张专辑。");
+    else if (p.selected.empty()) summary=p.destination>0?L"所选内容都会加入这张专辑。":
+        L"单曲加入"+defaultAlbumLabel()+(b.width()<280?L"，目录新建专辑。":L"，每个文件夹或压缩包新建一张专辑。");
     else {
         int folders=0;
         for (auto i:p.selected) if (p.entries[i].folder) ++folders;
