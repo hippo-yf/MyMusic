@@ -1,8 +1,11 @@
 #include "ape_reader.h"
+#include "archive.h"
+#include "media_file.h"
 #include "cover_cache.h"
 #include <All.h>
 #include <MACLib.h>
 #include <IAPETag.h>
+#include <IAPEIO.h>
 #include <winrt/base.h>
 #include <mferror.h>
 #include <algorithm>
@@ -11,11 +14,49 @@
 
 namespace ape {
 namespace {
-using File=std::unique_ptr<APE::IAPEDecompress>;
+using File=std::shared_ptr<APE::IAPEDecompress>;
 using Info=APE::IAPEInfo;
-File open(const std::filesystem::path& path) {
+// MACLib keeps the caller's IO object alive by reference, including while
+// seeking to the end of an audio image to read the APEv2 tag.
+class MemberIO final : public APE::IAPEIO {
+    using Offset=APE::int64;
+    media_file::File file;
+    Offset position{};
+public:
+    MemberIO(const std::filesystem::path& path,std::stop_token stop):file(path,stop) {
+        if (!file.memory) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
+    }
+    int Read(void* data,Offset count,Offset* read) override {
+        if (count<0) return APE_ERROR_UNDEFINED;
+        auto n=std::min(count,GetSize()-position);
+        if (n) std::memcpy(data,file.memory.get()+position,static_cast<size_t>(n));
+        position+=n;
+        if (read) *read=n;
+        return APE_ERROR_SUCCESS;
+    }
+    int Seek(Offset delta,APE::SeekMethod method) override {
+        const auto base=method==APE::SeekFileEnd?GetSize():method==APE::SeekFileCurrent?position:0;
+        if (delta < -base || delta>GetSize()-base) return APE_ERROR_UNDEFINED;
+        position=base+delta;
+        return APE_ERROR_SUCCESS;
+    }
+    Offset GetPosition() override {return position;}
+    Offset GetSize() override {return static_cast<Offset>(file.size);}
+    int Close() override {return APE_ERROR_SUCCESS;}
+    int Open(const APE::str_utfn*,bool) override {return APE_ERROR_UNDEFINED;}
+    int Create(const APE::str_utfn*) override {return APE_ERROR_UNDEFINED;}
+    int Write(const void*,Offset,Offset*) override {return APE_ERROR_UNDEFINED;}
+    int Delete() override {return APE_ERROR_UNDEFINED;}
+    int SetEOF() override {return APE_ERROR_UNDEFINED;}
+    unsigned char* GetBuffer(int*) override {return nullptr;}
+};
+File open(const std::filesystem::path& path,std::stop_token stop={}) {
     int error{};
-    File file(CreateIAPEDecompress(path.c_str(),&error,true,false,false));
+    File file;
+    if (archives::inside(path)) {
+        auto input=std::make_shared<MemberIO>(path,stop);
+        file.reset(CreateIAPEDecompressEx(input.get(),&error),[input](auto* p){delete p;});
+    } else file.reset(CreateIAPEDecompress(path.c_str(),&error,true,false,false));
     if (!file || error) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
     return file;
 }
@@ -32,8 +73,8 @@ std::wstring text(APE::IAPETag* tag,const wchar_t* name) {
 
 bool isFile(const std::filesystem::path& path) {return !_wcsicmp(path.extension().c_str(),L".ape");}
 
-Metadata metadata(const std::filesystem::path& path) try {
-    auto file=open(path);
+Metadata metadata(const std::filesystem::path& path,std::stop_token stop) try {
+    auto file=open(path,stop);
     auto tag=file->GetTag();
     Metadata result;
     result.title=text(tag,L"Title");
@@ -47,13 +88,13 @@ Metadata metadata(const std::filesystem::path& path) try {
     return result;
 } catch (...) {return {};}
 
-std::wstring cueSheet(const std::filesystem::path& path) try {
-    auto file=open(path);
+std::wstring cueSheet(const std::filesystem::path& path,std::stop_token stop) try {
+    auto file=open(path,stop);
     return text(file->GetTag(),L"CUESHEET");
 } catch (...) {return {};}
 
 std::vector<unsigned char> picture(const std::filesystem::path& path,std::stop_token stop) {
-    auto file=open(path);
+    auto file=open(path,stop);
     auto tag=file->GetTag();
     if (!tag) return {};
     for (const auto name:{L"Cover Art (Front)",L"Cover Art (Other)",L"Cover Art (Back)",L"Cover Art"}) {
@@ -71,7 +112,7 @@ std::vector<unsigned char> picture(const std::filesystem::path& path,std::stop_t
     return {};
 }
 
-Decoder::Decoder(const std::filesystem::path& path):file_(open(path)) {
+Decoder::Decoder(const std::filesystem::path& path,std::stop_token stop):file_(open(path,stop)) {
     rate_=unsigned(file_->GetInfo(Info::APE_INFO_SAMPLE_RATE));
     bits_=unsigned(file_->GetInfo(Info::APE_INFO_BITS_PER_SAMPLE));
     channels_=unsigned(file_->GetInfo(Info::APE_INFO_CHANNELS));

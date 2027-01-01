@@ -533,13 +533,13 @@ Sheet parseAss(Text text) {
     return sheet;
 }
 
-Sheet readFile(const fs::path& file) {
-    media_file::File in(file);
+Sheet readFile(const fs::path& file,std::stop_token stop) {
+    media_file::File in(file,stop);
     if (!in.size || in.size>maxBytes) return {};
     std::string bytes(size_t(in.size),'\0');
     DWORD got{};
-    if (!media_file::readAt(in.handle.get(),0,bytes.data(),DWORD(in.size),got) || got!=in.size) return {};
-    in.handle.close();
+    if (!media_file::readAt(in,0,bytes.data(),DWORD(in.size),got) || got!=in.size) return {};
+    in.close();
     const auto text=decode(bytes);
     // A malformed ASS file must not win automatic matching as plain text.
     auto sheet=isAss(file)?parseAss(text):parse(text);
@@ -723,7 +723,7 @@ struct FolderIndex::Root {
         auto quality=Quality::empty;
         for (const auto& file:paths) {
             if (stop.stop_requested()) return {};
-            auto sheet=readFile(file);
+            auto sheet=readFile(file,stop);
             const auto rank=sheet.quality();
             if (rank==Quality::styledWords) return sheet;
             if (rank>quality) {quality=rank;best=std::move(sheet);}
@@ -760,7 +760,7 @@ Sheet FolderIndex::find(const fs::path& audio,Text trackTitle,std::stop_token st
 Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,FolderIndex* folders,Text trackTitle) {
     if (audio.empty() || stop.stop_requested()) return {};
     if (!manual.empty() && supported(manual)) {
-        auto sheet=readFile(manual);
+        auto sheet=readFile(manual,stop);
         if (!sheet.lines.empty()) {sheet.trackRelative=true;return sheet;}
     }
     if (folders && !stop.stop_requested()) {
@@ -773,7 +773,7 @@ Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,Fol
         if (stop.stop_requested()) return {};
         const auto path=fs::path(audio).replace_extension(ext);
         if (path==manual) continue;
-        auto sheet=readFile(path);
+        auto sheet=readFile(path,stop);
         const auto rank=sheet.quality();
         // Keep the earlier extension (ASS first) on equal-quality matches.
         if (rank==Quality::styledWords) return sheet;

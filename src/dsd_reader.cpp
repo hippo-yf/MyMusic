@@ -25,7 +25,7 @@ constexpr auto reversed=[] {
 bool fetch(const media_file::File& file,uint64_t pos,void* dest,DWORD size) {
     DWORD got{};
     return pos<=file.size && size<=file.size-pos &&
-        media_file::readAt(file.handle.get(),pos,dest,size,got) && got==size;
+        media_file::readAt(file,pos,dest,size,got) && got==size;
 }
 uint32_t le32(const uint8_t* p) {
     uint32_t v;
@@ -153,8 +153,8 @@ id3::Text tags(const media_file::File& file,const Info& info,std::stop_token sto
     return result;
 }
 
-Source::Source(const std::filesystem::path& path,std::stop_token stop):file_(path) {
-    if (!file_.handle) winrt::throw_last_error();
+Source::Source(const std::filesystem::path& path,std::stop_token stop):file_(path,stop) {
+    if (!file_) winrt::throw_last_error();
     winrt::check_hresult(inspect(file_,info_,stop));
 }
 

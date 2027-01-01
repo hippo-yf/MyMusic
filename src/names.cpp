@@ -1,4 +1,5 @@
 #include "monitor.h"
+#include "archive.h"
 #include <algorithm>
 
 namespace fs=std::filesystem;
@@ -19,6 +20,7 @@ void Monitor::Directory::read(const fs::path& dir,std::stop_token stop) {
             auto& record=*reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(p);
             bool folder=(record.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)!=0;
             fs::path name(std::wstring_view(record.FileName,record.FileNameLength/sizeof(wchar_t)));
+            folder|=archives::supported(name);
             if ((folder && name!=L"." && name!=L"..") || (!folder && isAudio(name))) {
                 FileStamp stamp{};
                 if (!folder && !(record.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
@@ -48,15 +50,24 @@ SourceName Monitor::Directory::resolve(const fs::path& original,uint64_t known,b
 }
 
 void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,Snapshot::FileMap& withoutSheet,std::stop_token stop) {
+    std::map<fs::path,fs::path,PathLess> renamedArchives;
     auto resolve=[&](const fs::path& path,uint64_t& key,bool folder,FileStamp& stamp) {
         if (path==path.root_path()) return path;
-        auto entry=directories.find(path.parent_path());
+        // A selected subfolder or single member shares the Windows file
+        // identity of its container. Preserve its suffix across a rename.
+        const auto disk=archives::container(path);
+        const auto& physical=disk.empty()?path:disk;
+        auto entry=directories.find(physical.parent_path());
+        if (entry==directories.end()) return path;
         auto& parent=entry->second;
         if (!parent.loaded) {
             parent.read(entry->first,stop);
             parent.loaded=true;
         }
-        auto actual=parent.resolve(path,key,folder,stamp);
+        auto actual=parent.resolve(physical,key,folder || !disk.empty(),stamp);
+        if (!disk.empty() && actual.path!=disk) renamedArchives.emplace(disk,actual.path);
+        if (physical.native().size()<path.native().size())
+            actual.path/=path.native().substr(physical.native().size()+1);
         if (!--parent.remaining) directories.erase(entry);
         if (actual.path!=path || actual.fileId!=key) data.names.emplace(path,actual);
         key=actual.fileId;
@@ -74,7 +85,14 @@ void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,Snapshot::Fi
         if (stamp.modified && !data.manual) data.files.emplace(std::move(actual),stamp);
         else data.checkSingle(actual);
     }
-    data.sheets.insert(sheets.begin(),sheets.end());
+    for (const auto& sheet:sheets) {
+        const auto disk=archives::container(sheet);
+        if (auto it=renamedArchives.find(disk);it!=renamedArchives.end()) {
+            auto path=it->second/sheet.native().substr(disk.native().size()+1);
+            data.sheets.insert(path);
+            data.names.emplace(sheet,SourceName{path});
+        } else data.sheets.insert(sheet);
+    }
     data.readCues(stop,&withoutSheet,formats);
 }
 
@@ -93,7 +111,7 @@ void Playlist::refreshNames(const Snapshot& snapshot,Changes& changes) {
         changes.identity=true;
     }
     if (folderName && !folders.empty()) {
-        auto label=folders.front().root.filename().wstring();
+        auto label=archives::folderName(folders.front().root);
         if (!label.empty() && label!=name) {
             name=std::move(label);
             changes.renamed=true;
@@ -125,7 +143,9 @@ void Playlist::refreshNames(const Snapshot& snapshot,Changes& changes) {
         if (!track.part && !track.title.empty() && track.title==track.nameView()) track.useFilename();
         if (track.part) {
             auto part=std::make_shared<cue::Part>(*track.part);
-            part->sheet=samePath(part->sheet,track.path)?path:rebase(part->sheet);
+            auto sheet=snapshot.names.find(part->sheet);
+            part->sheet=sheet!=snapshot.names.end()?sheet->second.path:
+                samePath(part->sheet,track.path)?path:rebase(part->sheet);
             track.part=std::move(part);
         }
         track.path=std::move(path);

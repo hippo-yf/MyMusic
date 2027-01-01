@@ -8,6 +8,9 @@
 #include <vector>
 
 struct IMFSourceReader;
+struct IMFByteStream;
+namespace media_file {struct File;}
+void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFByteStream** result);
 
 // Upper bound (seconds) for starting a decoder before the final Ogg page.
 double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate);
@@ -34,7 +37,7 @@ private:
     std::array<unsigned char,42> header_{};
     std::vector<Point> points_;
 
-    bool readAdts(HANDLE file,std::stop_token stop);
-    bool readFlac(HANDLE file,std::stop_token stop);
-    Point findFlac(HANDLE file,uint64_t target) const;
+    bool readAdts(const media_file::File& file,std::stop_token stop);
+    bool readFlac(const media_file::File& file,std::stop_token stop);
+    Point findFlac(const media_file::File& file,uint64_t target) const;
 };

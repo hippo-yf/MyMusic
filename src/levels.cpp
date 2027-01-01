@@ -1,4 +1,5 @@
 #include "levels.h"
+#include "library.h"
 #include "pcm_reader.h"
 #include <algorithm>
 #include <array>
@@ -86,9 +87,7 @@ AudioLevel measureFile(const std::filesystem::path& path,std::stop_token stop,Au
         const auto channels=reader.channels();
         const auto rate=reader.rate();
         const double seconds=reader.duration();
-        std::error_code ec;
-        const auto bytes=std::filesystem::file_size(path,ec);
-        const bool sampled=seconds>longTrack || (!ec && bytes>=largeFile);
+        const bool sampled=seconds>longTrack || fileStamp(path).bytes>=largeFile;
 
         // Include both ends. Short high-bitrate files get shorter, disjoint
         // segments. Unknown duration gets one bounded prefix instead.

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "archive.h"
 #include "pcm_reader.h"
 #include "dsd_reader.h"
 #include <shellapi.h>
@@ -123,9 +124,8 @@ void App::add(Paths paths, int destination, ImportSource source) {
     if (paths.empty()) return;
     Paths songs, folders;
     for (const auto& path : paths) {
-        std::error_code ec;
-        if (fs::is_directory(path,ec)) folders.push_back(path);
-        else if ((isAudio(path) || cue::isSheet(path)) && fs::is_regular_file(path,ec))
+        if (archives::directory(path)) folders.push_back(path);
+        else if ((isAudio(path) || cue::isSheet(path)) && archives::regular(path))
             songs.push_back(path.lexically_normal());
     }
     if (folders.empty() && songs.empty()) { toast(L"没有找到支持的音频文件"); return; }
@@ -136,9 +136,12 @@ void App::add(Paths paths, int destination, ImportSource source) {
         if (mini_) toggleMini();
         popup_={};
         popup_.action=Action::folderChoice;
-        popup_.title=L"添加文件夹";
+        const auto packages=std::count_if(folders.begin(),folders.end(),archives::supported);
+        const std::wstring kind=!packages?L"文件夹":
+            static_cast<size_t>(packages)==folders.size()?L"压缩包":L"文件夹或压缩包";
+        popup_.title=L"添加"+kind;
         popup_.message=group?L"加入专辑「"+group->name+L"」":
-            L"新单曲加入"+defaultAlbumLabel()+L"，每个文件夹新建一张专辑。";
+            (songs.empty()?std::wstring{}:L"新单曲加入"+defaultAlbumLabel()+L"，")+L"每个"+kind+L"新建一张专辑。";
         popup_.dropped=std::move(paths);
         popup_.row.group=destination;
         picker_.recursive=lib_.recursive;
@@ -265,7 +268,7 @@ void App::finishAdd(Paths songs,Paths folders,int destination,ImportSource sourc
         folder=folder.lexically_normal();
         if (folder!=folder.root_path() && folder.filename().empty()) folder=folder.parent_path();
         if (!seen.insert(folder).second) continue;
-        auto name=folder.filename().wstring();
+        auto name=archives::folderName(folder);
         if (name.empty()) name=folder.root_name().wstring();
         auto& collection=group?*group:lib_.create(name.empty()?L"音乐文件夹":name);
         if (!group) collection.folderName=true;
@@ -467,7 +470,8 @@ void App::openCurrent(bool autoplay, double position,int skipsLeft) {
         }
     } else layout(); // Keep the numerator's hit area in sync as its digit count changes.
     if (filter_.expanded(*group)) reveal(rowIndex({group->id,group->current}));
-    if (lib_.match.enabled || item->level.measured()) item->updateStamp(fileStamp(item->path));
+    if ((lib_.match.enabled || item->level.measured()) && !archives::inside(item->path))
+        item->updateStamp(fileStamp(item->path));
     item->levelFailed=false;
     updateCover();
     playOnOpen_ = autoplay;

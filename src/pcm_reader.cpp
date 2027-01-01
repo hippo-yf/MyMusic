@@ -1,4 +1,5 @@
 #include "pcm_reader.h"
+#include "archive.h"
 #include "ape_reader.h"
 #include "dsd_decoder.h"
 #include "seek_index.h"
@@ -25,15 +26,29 @@ namespace {
 constexpr LONGLONG second=10000000;
 constexpr DWORD audio=static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
 
+HRESULT openSource(const std::filesystem::path& path,IMFSourceReader** reader,std::stop_token stop={}) {
+    if (!archives::inside(path)) return MFCreateSourceReaderFromURL(path.c_str(),nullptr,reader);
+    ComPtr<IMFByteStream> bytes;
+    openMediaStream(path,stop,&bytes);
+    return MFCreateSourceReaderFromByteStream(bytes.Get(),nullptr,reader);
+}
+
 // The URL reader does not enable packaged byte-stream handlers by default.
 // Opt in only for Ogg audio that the normal reader could not open.
-ComPtr<IMFSourceReader> openOgg(const std::filesystem::path& path) {
+ComPtr<IMFSourceReader> openOgg(const std::filesystem::path& path,std::stop_token stop={}) {
     ComPtr<IMFSourceResolver> resolver;
     check_hresult(MFCreateSourceResolver(&resolver));
     MF_OBJECT_TYPE kind=MF_OBJECT_INVALID;
     ComPtr<IUnknown> object;
-    check_hresult(resolver->CreateObjectFromURL(path.c_str(),
-        MF_RESOLUTION_MEDIASOURCE|MF_RESOLUTION_ENABLE_STORE_PLUGINS,nullptr,&kind,&object));
+    constexpr auto flags=MF_RESOLUTION_MEDIASOURCE|MF_RESOLUTION_ENABLE_STORE_PLUGINS;
+    if (archives::inside(path)) {
+        ComPtr<IMFByteStream> bytes;
+        openMediaStream(path,stop,&bytes);
+        ComPtr<IMFAttributes> attrs;
+        check_hresult(bytes.As(&attrs));
+        check_hresult(attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE,L"audio/ogg"));
+        check_hresult(resolver->CreateObjectFromByteStream(bytes.Get(),path.c_str(),flags,nullptr,&kind,&object));
+    } else check_hresult(resolver->CreateObjectFromURL(path.c_str(),flags,nullptr,&kind,&object));
     if (kind!=MF_OBJECT_MEDIASOURCE || !object) winrt::throw_hresult(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     ComPtr<IMFMediaSource> source;
     check_hresult(object.As(&source));
@@ -123,7 +138,7 @@ struct PcmReader::Decoder {
 
 PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop) {
     if (ape::isFile(path)) {
-        ape_=std::make_unique<ape::Decoder>(path);
+        ape_=std::make_unique<ape::Decoder>(path,stop);
         rate_=ape_->rate();
         channels_=ape_->channels();
         duration_=ape_->duration();
@@ -139,9 +154,9 @@ PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop) {
     decoder_=std::make_unique<Decoder>();
     auto& d=*decoder_;
     auto& reader=d.reader;
-    const auto hr=MFCreateSourceReaderFromURL(path.c_str(),nullptr,&reader);
+    const auto hr=openSource(path,&reader,stop);
     if (hr==MF_E_UNSUPPORTED_BYTESTREAM_TYPE && isOggAudio(path)) {
-        reader=openOgg(path);
+        reader=openOgg(path,stop);
         d.ogg=true;
         d.path=path;
     } else check_hresult(hr);
@@ -205,7 +220,7 @@ void PcmReader::seek(double seconds) {
             // file, never relative to a previously opened range.
             if (d.sliced) {
                 ComPtr<IMFSourceReader> full;
-                check_hresult(MFCreateSourceReaderFromURL(d.path.c_str(),nullptr,&full));
+                check_hresult(openSource(d.path,&full));
                 d.replaceReader(std::move(full),rate_,channels_);
                 d.sliced=false;
             }

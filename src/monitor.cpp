@@ -1,4 +1,5 @@
 #include "monitor.h"
+#include "archive.h"
 #include <chrono>
 
 namespace fs=std::filesystem;
@@ -138,7 +139,16 @@ void Monitor::run(std::stop_token stop) {
             watches.clear();
             for (const auto& s:sources) {
                 dirty.insert(s.id);
+                auto watchFile=[&](const fs::path& path) {
+                    auto& w=watches[path.parent_path()];
+                    w.tracksFiles=true;
+                    w.groups.insert(s.id);
+                };
                 for (const auto& f:s.folders) {
+                    if (auto disk=archives::container(f.root);!disk.empty()) {
+                        watchFile(disk);
+                        continue;
+                    }
                     auto& w=watches[f.root];
                     w.tracksFiles=true;
                     w.recursive|=f.recursive;
@@ -146,16 +156,12 @@ void Monitor::run(std::stop_token stop) {
                     if (f.root!=f.root.root_path())
                         watches[f.root.parent_path()].groups.insert(s.id);
                 }
-                for (const auto& item:s.singles) {
-                    auto& w=watches[item.path.parent_path()];
-                    w.tracksFiles=true;
-                    w.groups.insert(s.id);
-                }
-                for (const auto& sheet:s.sheets) {
-                    auto& w=watches[sheet.parent_path()];
-                    w.tracksFiles=true;
-                    w.groups.insert(s.id);
-                }
+                auto watchTrack=[&](const fs::path& path) {
+                    auto disk=archives::container(path);
+                    watchFile(disk.empty()?path:disk);
+                };
+                for (const auto& item:s.singles) watchTrack(item.path);
+                for (const auto& sheet:s.sheets) watchTrack(sheet);
             }
         }
         if (rebuild) std::erase_if(withoutSheets,[&](const auto& item){return !dirty.contains(item.first);});
@@ -200,10 +206,13 @@ void Monitor::run(std::stop_token stop) {
         DirectoryMap directories;
         for (const auto& source:sources) {
             if (!dirty.contains(source.id)) continue;
-            for (const auto& folder:source.folders)
-                if (folder.root!=folder.root.root_path()) ++directories[folder.root.parent_path()].remaining;
-            for (const auto& file:source.singles)
-                if (file.path!=file.path.root_path()) ++directories[file.path.parent_path()].remaining;
+            auto count=[&](const fs::path& path) {
+                if (path==path.root_path()) return;
+                auto disk=archives::container(path);
+                ++directories[(disk.empty()?path:disk).parent_path()].remaining;
+            };
+            for (const auto& folder:source.folders) count(folder.root);
+            for (const auto& file:source.singles) count(file.path);
         }
         for (auto& source:sources) {
             if (!dirty.contains(source.id)) continue;

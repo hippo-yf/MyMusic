@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.6.0 LANGUAGES CXX RC)
+project(MyMusic VERSION 1.6.1 LANGUAGES CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -13,13 +13,20 @@ add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WIN
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc;/MP>")
 
 add_subdirectory(third_party/monkeys_audio)
+set(archive_dll "${CMAKE_CURRENT_SOURCE_DIR}/third_party/7zip/7z.dll")
+add_custom_target(archive_runtime
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:music_core>"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${archive_dll}" "$<TARGET_FILE_DIR:music_core>/7z.dll"
+    VERBATIM)
 add_library(music_core STATIC src/player.cpp src/sound.cpp src/spectrum.cpp src/library.cpp src/playlist_binary.cpp src/cover_cache.cpp src/cover_image.cpp src/filename_order.cpp src/playlist_move.cpp src/levels.cpp src/pcm_reader.cpp src/seek_index.cpp src/names.cpp)
+add_dependencies(music_core archive_runtime)
+target_sources(music_core PRIVATE src/archive.cpp src/media_file.cpp)
 target_link_libraries(music_core PRIVATE maclib)
 target_sources(music_core PRIVATE src/ape_reader.cpp src/cue.cpp)
 target_sources(music_core PRIVATE src/time_stretch.cpp src/lyrics.cpp src/lyrics_tags.cpp src/iir.cpp src/fir.cpp)
 target_sources(music_core PRIVATE src/dsd_reader.cpp src/dsd_decoder.cpp src/id3.cpp src/media_tags.cpp src/cover_tags.cpp)
 target_include_directories(music_core PUBLIC src)
-target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
+target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 oleaut32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
 
 add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp src/search.cpp src/audio_info.cpp
     src/hotkeys.cpp src/ui_fonts.cpp
@@ -121,6 +128,9 @@ if(BUILD_TESTING)
     add_executable(cue_tests tests/cue_tests.cpp)
     target_link_libraries(cue_tests PRIVATE music_ui maclib)
     add_test(NAME cue_ape COMMAND cue_tests)
+    add_executable(archive_tests tests/archive_tests.cpp)
+    target_link_libraries(archive_tests PRIVATE music_ui maclib)
+    add_test(NAME archives COMMAND archive_tests)
     add_executable(session_tests tests/session_tests.cpp)
     target_link_libraries(session_tests PRIVATE music_ui)
     add_test(NAME collections_audio COMMAND session_tests)

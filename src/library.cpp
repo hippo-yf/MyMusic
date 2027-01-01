@@ -1,4 +1,5 @@
 #include "library.h"
+#include "archive.h"
 #include <windows.h>
 #include "cover_cache.h"
 #include "lyrics.h"
@@ -72,6 +73,7 @@ bool samePath(const fs::path& a,const fs::path& b) {
 }
 
 FileStamp fileStamp(const fs::path& path) {
+    if (archives::inside(path)) return archives::stat(path);
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&data)) return {};
     return stampFrom(data);
@@ -137,6 +139,30 @@ bool isAudio(const fs::path& path) {
 // A directory listing already supplies sizes and last-write times. Do not
 // open each song to validate unchanged metadata on startup or after a rename.
 void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token stop) {
+    auto scanArchive=[&](const fs::path& disk,const fs::path& folder) {
+        archives::Error error{};
+        auto index=archives::list(disk,stop,manual,&error);
+        if (!index) {
+            unreadableArchives.insert(disk);
+            archiveLibraryMissing|=error==archives::Error::library;
+            return false;
+        }
+        skippedMembers|=index->encrypted || index->oversize;
+        FolderSource range{folder,recursive};
+        for (const auto& [name,entry]:index->files) {
+            if (stop.stop_requested()) return false;
+            auto path=disk/name;
+            if (!range.contains(path)) continue;
+            if (isAudio(name)) files.emplace(std::move(path),FileStamp{index->stamp.modified,entry.bytes});
+            else if (cue::isSheet(name)) sheets.insert(std::move(path));
+        }
+        return true;
+    };
+    if (auto disk=archives::container(root);!disk.empty()) {
+        if (scanArchive(disk,root)) scanned.push_back({root,recursive});
+        else ++inaccessible;
+        return;
+    }
     struct Search {
         HANDLE handle;
         ~Search() { if (handle!=INVALID_HANDLE_VALUE) FindClose(handle); }
@@ -164,6 +190,9 @@ void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token st
                 auto path=folder/data.cFileName;
                 if (isAudio(path)) files.emplace(std::move(path),stampFrom(data));
                 else if (cue::isSheet(path)) sheets.insert(std::move(path));
+                else if (recursive && archives::supported(path) &&
+                         !(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) && !scanArchive(path,path))
+                    ++inaccessible;
             }
         } while (FindNextFileW(search.handle,&data));
         if (GetLastError()!=ERROR_NO_MORE_FILES) online=false;
@@ -175,6 +204,14 @@ void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token st
 }
 
 void Snapshot::checkSingle(const fs::path& path) {
+    if (archives::inside(path)) {
+        bool readable{};
+        const auto stamp=archives::stat(path,&readable);
+        if (!readable) ++inaccessible;
+        if (manual && readable && !stamp.modified) deleted.insert(path);
+        else files.emplace(path,stamp);
+        return;
+    }
     WIN32_FILE_ATTRIBUTE_DATA data{};
     const bool found=GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&data)!=FALSE;
     const auto reason=found?ERROR_SUCCESS:GetLastError();
@@ -196,8 +233,7 @@ Paths collectAudio(const Paths& input, bool recursive, std::stop_token stop) {
     Paths files;
     for (const auto& path : input) {
         if (stop.stop_requested()) break;
-        std::error_code ec;
-        if (fs::is_regular_file(path, ec)) {
+        if (!archives::supported(path) && archives::regular(path)) {
             if (isAudio(path)) files.push_back(path);
             continue;
         }
@@ -227,9 +263,13 @@ void Snapshot::readCues(std::stop_token stop,FileMap* withoutSheet,ImportFilter 
                 tracks.push_back(std::move(song));
         }
     }
+    fs::path lastArchive;
     for (const auto& [path,stamp]:files) {
         if (stop.stop_requested()) return;
-        if (!stamp.modified || !cue::mayContainSheet(path) || parts.contains(path)) continue;
+        // An embedded-index probe would decompress every FLAC/APE in the
+        // archive. Only read the small external sheets during a folder scan.
+        if (!stamp.modified || !cue::mayContainSheet(path) || parts.contains(path) ||
+            archives::inside(path,&lastArchive)) continue;
         if (filter.blocked && !filter.allows(path)) continue;
         if (withoutSheet) {
             auto found=withoutSheet->find(path);
@@ -638,6 +678,9 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
     std::set<const cue::Song*> present;
     std::set<const fs::path*> expanding;
     auto deleted=[&](const fs::path& path) {
+        // A bad package must not block removals elsewhere in a healthy folder.
+        if (!snapshot.unreadableArchives.empty() && snapshot.unreadableArchives.contains(archives::container(path)))
+            return false;
         return snapshot.deleted.contains(path) || std::any_of(snapshot.scanned.begin(),snapshot.scanned.end(),
             [&](const auto& source){return source.contains(path);});
     };

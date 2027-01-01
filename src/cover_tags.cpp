@@ -123,8 +123,8 @@ Picture adjacent(const std::filesystem::path& audio,std::stop_token stop) {
         for (const auto* ext:{L".jpg",L".jpeg",L".png",L".webp"}) {
             if (stop.stop_requested()) return {};
             const auto path=dir/(std::wstring(name)+ext);
-            media_file::File file(path);
-            if (!file.handle) {
+            media_file::File file(path,stop);
+            if (!file) {
                 const auto error=GetLastError();
                 if (error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND) result.failed=true;
                 continue;
@@ -133,7 +133,7 @@ Picture adjacent(const std::filesystem::path& audio,std::stop_token stop) {
             if (!file.size || file.size>maxImage) continue;
             ImageBytes bytes(static_cast<size_t>(file.size));
             DWORD got{};
-            if (!media_file::readAt(file.handle.get(),0,bytes.data(),DWORD(bytes.size()),got) ||
+            if (!media_file::readAt(file,0,bytes.data(),DWORD(bytes.size()),got) ||
                 got!=bytes.size() || stop.stop_requested()) continue;
             if (auto jpeg=thumbnail(bytes);!jpeg.empty()) return {std::move(jpeg)};
         }

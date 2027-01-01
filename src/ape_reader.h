@@ -14,13 +14,13 @@ struct Metadata {
     unsigned rate{},bits{},channels{},bitrate{};
     double seconds{};
 };
-Metadata metadata(const std::filesystem::path& path);
+Metadata metadata(const std::filesystem::path& path,std::stop_token stop={});
 std::vector<unsigned char> picture(const std::filesystem::path& path,std::stop_token stop);
-std::wstring cueSheet(const std::filesystem::path& path);
+std::wstring cueSheet(const std::filesystem::path& path,std::stop_token stop={});
 
 class Decoder {
 public:
-    explicit Decoder(const std::filesystem::path& path);
+    explicit Decoder(const std::filesystem::path& path,std::stop_token stop={});
     ~Decoder();
     unsigned rate() const {return rate_;}
     unsigned channels() const {return channels_;}
@@ -29,7 +29,7 @@ public:
     size_t read(std::span<float> out,std::stop_token stop);
     void seek(double seconds);
 private:
-    std::unique_ptr<APE::IAPEDecompress> file_;
+    std::shared_ptr<APE::IAPEDecompress> file_;
     unsigned rate_{},channels_{},bits_{};
     bool floating_{};
     int64_t position_{},total_{};
