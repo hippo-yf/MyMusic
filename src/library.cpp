@@ -1,5 +1,6 @@
 #include "library.h"
 #include "archive.h"
+#include "seek_index.h"
 #include <windows.h>
 #include "cover_cache.h"
 #include "lyrics.h"
@@ -153,7 +154,7 @@ void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token st
             if (stop.stop_requested()) return false;
             auto path=disk/name;
             if (!range.contains(path)) continue;
-            if (isAudio(name)) files.emplace(std::move(path),FileStamp{index->stamp.modified,entry.bytes});
+            if (isAudio(name)) files.emplace(std::move(path),FileStamp{index->modified,entry.bytes});
             else if (cue::isSheet(name)) sheets.insert(std::move(path));
         }
         return true;
@@ -190,8 +191,8 @@ void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token st
                 auto path=folder/data.cFileName;
                 if (isAudio(path)) files.emplace(std::move(path),stampFrom(data));
                 else if (cue::isSheet(path)) sheets.insert(std::move(path));
-                else if (recursive && archives::supported(path) &&
-                         !(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) && !scanArchive(path,path))
+                else if (recursive && !(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) &&
+                         archives::supported(path) && archives::firstPart(path).empty() && !scanArchive(path,path))
                     ++inaccessible;
             }
         } while (FindNextFileW(search.handle,&data));
@@ -605,14 +606,60 @@ void Library::activate(int id) {
     activeId=id;
 }
 
+void Library::releaseAlbumData(int id) {
+    // Only compare against cached paths. Do not stat every track on the UI
+    // thread, particularly when an album lives on an unplugged drive.
+    const auto seek=SeekIndex::cachedPath();
+    bool releaseSeek=false;
+    const auto roots=archives::cachedRoots();
+    std::map<fs::path,FolderSource,PathLess> prefixes;
+    for (const auto& root:roots) prefixes.emplace(root.native()+L"\\",FolderSource{root,true});
+    std::set<fs::path,PathLess> removed;
+    auto collect=[&](Playlist& group,bool deleting) {
+        auto reference=[&](const fs::path& root) {
+            if (deleting) removed.insert(root);
+            else removed.erase(root);
+        };
+        for (const auto& source:group.folders) {
+            for (const auto& [_,archive]:prefixes)
+                if (samePath(source.root,archive.root) || archive.contains(source.root) ||
+                    (source.recursive && source.contains(archive.root))) reference(archive.root);
+        }
+        group.visitStored([&](const Track& track) {
+            if (deleting && !track.coverKey().empty()) removedCovers_.insert(track.coverKey());
+            if (!seek.empty() && samePath(track.path,seek)) releaseSeek=deleting;
+            auto it=prefixes.upper_bound(track.path);
+            if (it!=prefixes.begin()) {
+                const auto& archive=std::prev(it)->second;
+                if (archive.contains(track.path)) reference(archive.root);
+            }
+        });
+    };
+    for (auto& group:groups) if (!id || group.id==id) collect(group,true);
+    if (id) for (auto& group:groups)
+        if (group.id!=id && (releaseSeek || !removed.empty())) collect(group,false);
+    if (releaseSeek) SeekIndex::discard(seek);
+    for (const auto& root:removed) archives::discard(root);
+}
+
 void Library::remove(int id) {
+    if (!id || !find(id)) return;
+    releaseAlbumData(id);
     if (activeId==id) activate(0);
     if (defaultId==id) defaultId=0;
     std::erase_if(groups, [id](const auto& g) { return g.id == id; });
     if (targetId==id) targetId=groups.empty()?0:groups.front().id;
 }
 
+void Library::clearAlbum(int id) {
+    if (auto group=find(id)) {
+        releaseAlbumData(id);
+        group->clear();
+    }
+}
+
 void Library::clear() {
+    releaseAlbumData(0);
     initialEqSource_.reset();
     groups.clear();
     activeId = targetId = defaultId = 0;
@@ -1139,7 +1186,7 @@ bool Library::save(const fs::path& file,bool keepRecovery) {
     if (file.empty() || (!protectedFile_.empty() && samePath(file,protectedFile_))) return false;
     // Revalidate the exact destination before suppressing a redundant
     // autosave. A missing, replaced, migrated or different file needs a write.
-    if (!savedBlocks_.empty() && !hasInline_ && legacyFile_.empty() && coverStamp_.modified &&
+    if (removedCovers_.empty() && !savedBlocks_.empty() && !hasInline_ && legacyFile_.empty() && coverStamp_.modified &&
         samePath(file,coverFile_) && fileStamp(file)==coverStamp_ &&
         playlist_file::unchanged(*this,savedBlocks_)) return true;
     std::error_code ec;
@@ -1184,6 +1231,17 @@ bool Library::save(const fs::path& file,bool keepRecovery) {
         }
         if (upgrade || !samePath(file,coverFile_)) loadedEncoding_.reset();
         artwork.commit();
+        // Delete only after a successful replace. A failed save, export to
+        // another folder or a re-added shared reference must keep its cover.
+        if (!removedCovers_.empty()) {
+            if (!coverFile_.empty() && samePath(file,coverFile_)) {
+                for (auto& group:groups) group.visitStored([&](const Track& t) {
+                    if (!t.coverKey().empty()) removedCovers_.erase(t.coverKey());
+                });
+                covers::discard(file,removedCovers_);
+            }
+            removedCovers_.clear();
+        }
         savedBlocks_=std::move(blocks);
         hasInline_=false;
         coverFile_=file;

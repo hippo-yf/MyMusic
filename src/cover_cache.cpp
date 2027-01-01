@@ -58,6 +58,24 @@ ImageBytes load(const fs::path& playlist,const std::string& key) {
     return bytes;
 }
 
+void discard(const fs::path& playlist,const std::set<std::string>& keys) {
+    if (playlist.empty() || keys.empty()) return;
+    const auto cache=playlist.parent_path()/L"cache";
+    for (const auto& dir:{cache,cache/L"covers"}) {
+        const auto attr=GetFileAttributesW(dir.c_str());
+        if (attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_DIRECTORY) ||
+            (attr&FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    }
+    for (const auto& key:keys) {
+        if (!validKey(key)) continue;
+        const auto file=location(playlist,key);
+        const auto attr=GetFileAttributesW(file.c_str());
+        if (attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) continue;
+        // A foreign or replaced file is not ours to remove.
+        if (!load(playlist,key).empty()) DeleteFileW(file.c_str());
+    }
+}
+
 std::string store(const fs::path& playlist,const ImageBytes& jpeg) {
     auto key=digest(jpeg);
     if (playlist.empty() || key.empty()) return {};

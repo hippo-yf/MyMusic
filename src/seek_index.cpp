@@ -163,12 +163,12 @@ void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFB
     *result=mediaStream(path,File(path,stop),0,{}).Detach();
 }
 
-double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate) {
+double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate,std::stop_token stop) {
     // Web Media Extensions can timestamp the final page relative to the
     // requested position. Find its real start from two adjacent granules.
     // Each page fits in one 64 KiB window, regardless of track length.
     if (!rate || duration<=0) return 0;
-    File file(path);
+    File file(path,stop);
     Window bytes(file,file.size);
     struct Page {uint64_t granule; uint32_t serial,sequence;};
     uint64_t end=file.size;
@@ -204,6 +204,19 @@ double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned r
     return std::max(0.,duration-tail);
 }
 
+namespace {
+std::mutex seekMutex;
+std::shared_ptr<const SeekIndex> last;
+}
+std::filesystem::path SeekIndex::cachedPath() {
+    std::lock_guard guard(seekMutex);
+    return last?last->path_:std::filesystem::path{};
+}
+void SeekIndex::discard(const std::filesystem::path& path) {
+    std::lock_guard guard(seekMutex);
+    if (last && last->path_==path) last.reset();
+}
+
 std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& path,std::stop_token stop) {
     const auto ext=path.extension();
     const bool adts=_wcsicmp(ext.c_str(),L".aac")==0;
@@ -212,10 +225,8 @@ std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& pa
     if (!file.size) return {};
     // Reuse the most recent ADTS scan for metadata, metering and playback.
     // No file handle or audio data survives in this cache.
-    static std::mutex mutex;
-    static std::shared_ptr<const SeekIndex> last;
     if (adts && file.modified) {
-        std::lock_guard guard(mutex);
+        std::lock_guard guard(seekMutex);
         if (last && last->path_==path && last->size_==file.size && last->modified_==file.modified) return last;
     }
     auto index=std::make_shared<SeekIndex>();
@@ -224,7 +235,7 @@ std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& pa
     index->modified_=file.modified;
     if (adts) {
         if (!index->readAdts(file,stop)) return {};
-        std::lock_guard guard(mutex);
+        std::lock_guard guard(seekMutex);
         last=index;
     } else if (!index->readFlac(file,stop)) return {};
     return index;
@@ -309,9 +320,9 @@ SeekIndex::Point SeekIndex::findFlac(const File& file,uint64_t target) const {
     return lo;
 }
 
-uint64_t SeekIndex::openAt(uint64_t target,unsigned rate,IMFSourceReader** reader) const {
+uint64_t SeekIndex::openAt(uint64_t target,unsigned rate,IMFSourceReader** reader,std::stop_token stop) const {
     if (!reader || !supports(rate)) winrt::throw_hresult(E_INVALIDARG);
-    File file(path_);
+    File file(path_,stop);
     if (file.size!=size_ || file.modified!=modified_) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
     auto header=header_;
     auto scale=rate/rate_;

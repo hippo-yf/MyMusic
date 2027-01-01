@@ -177,7 +177,7 @@ void Imports::browse(std::filesystem::path folder, std::function<void(std::vecto
                         (data.dwFileAttributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM))) continue;
                     auto path=folder/data.cFileName;
                     const bool dir=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0 ||
-                        (!foldersOnly && archives::supported(path));
+                        (!foldersOnly && archives::supported(path) && archives::firstPart(path).empty());
                     if (dir || (!foldersOnly && (lyricsOnly?lyrics::supported(path):formats.allows(path))))
                         entries.push_back({std::move(path),data.cFileName,dir});
                 } while (FindNextFileW(listing.handle,&data));

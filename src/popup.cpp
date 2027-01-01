@@ -515,8 +515,9 @@ void App::acceptPopup() {
         adding_.erase(id);
         refreshing_.erase(id);
         if (popup_.action==Action::erase) lib_.remove(id);
-        else if (auto list=lib_.find(id)) list->clear();
+        else lib_.clearAlbum(id);
     }
+    SetTimer(window_,cacheTimer,900,nullptr);
     rebuild();
 }
 

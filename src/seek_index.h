@@ -13,12 +13,14 @@ namespace media_file {struct File;}
 void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFByteStream** result);
 
 // Upper bound (seconds) for starting a decoder before the final Ogg page.
-double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate);
+double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate,std::stop_token stop={});
 
 // Native ADTS and FLAC sources can report the requested timestamp even
 // when the first decoded frame is elsewhere. Keep compressed offsets only.
 class SeekIndex {
 public:
+    static std::filesystem::path cachedPath();
+    static void discard(const std::filesystem::path& path);
     static std::shared_ptr<const SeekIndex> open(const std::filesystem::path& path,
                                                  std::stop_token stop={});
     double duration() const {return static_cast<double>(samples_)/rate_;}
@@ -27,7 +29,7 @@ public:
     }
     // Start a Windows reader before the target and return the PCM frames
     // to discard at its actual output rate, including decoder warm-up.
-    uint64_t openAt(uint64_t target,unsigned rate,IMFSourceReader** reader) const;
+    uint64_t openAt(uint64_t target,unsigned rate,IMFSourceReader** reader,std::stop_token stop) const;
 
 private:
     struct Point {uint64_t sample,offset;};

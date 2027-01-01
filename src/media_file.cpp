@@ -4,8 +4,8 @@
 media_file::File::File(const std::filesystem::path& path,std::stop_token stop) {
     if (archives::inside(path)) {
         FileStamp stamp;
-        memory=archives::read(path,stamp,stop);
-        if (memory) {
+        archive=archives::open(path,stamp,stop);
+        if (archive) {
             size=stamp.bytes;
             modified=stamp.modified;
         } else SetLastError(stop.stop_requested()?ERROR_CANCELLED:
@@ -19,4 +19,12 @@ media_file::File::File(const std::filesystem::path& path,std::stop_token stop) {
         size=uint64_t(info.nFileSizeHigh)<<32 | info.nFileSizeLow;
         modified=uint64_t(info.ftLastWriteTime.dwHighDateTime)<<32 | info.ftLastWriteTime.dwLowDateTime;
     }
+}
+
+bool media_file::readAt(const File& file,uint64_t offset,void* data,DWORD count,DWORD& got) {
+    if (file.archive) return archives::readAt(*file.archive,offset,data,count,got);
+    OVERLAPPED at{};
+    at.Offset=static_cast<DWORD>(offset);
+    at.OffsetHigh=static_cast<DWORD>(offset>>32);
+    return ReadFile(file.handle.get(),data,count,&got,&at)!=FALSE;
 }

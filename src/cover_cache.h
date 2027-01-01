@@ -17,6 +17,7 @@ Picture embedded(const std::filesystem::path& path,std::stop_token stop={});
 Picture adjacent(const std::filesystem::path& audio,std::stop_token stop={});
 std::string store(const std::filesystem::path& playlist,const ImageBytes& jpeg);
 ImageBytes load(const std::filesystem::path& playlist,const std::string& key);
+void discard(const std::filesystem::path& playlist,const std::set<std::string>& keys);
 
 // Only older playlists contain inline images. Keep their ranges valid until
 // the new playlist and all referenced files have been installed.

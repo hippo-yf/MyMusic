@@ -24,12 +24,14 @@ class MemberIO final : public APE::IAPEIO {
     Offset position{};
 public:
     MemberIO(const std::filesystem::path& path,std::stop_token stop):file(path,stop) {
-        if (!file.memory) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
+        if (!file.archive) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
     }
     int Read(void* data,Offset count,Offset* read) override {
         if (count<0) return APE_ERROR_UNDEFINED;
         auto n=std::min(count,GetSize()-position);
-        if (n) std::memcpy(data,file.memory.get()+position,static_cast<size_t>(n));
+        DWORD got{};
+        if (n && (n>MAXDWORD || !media_file::readAt(file,position,data,DWORD(n),got) || got!=n))
+            return APE_ERROR_UNDEFINED;
         position+=n;
         if (read) *read=n;
         return APE_ERROR_SUCCESS;
