@@ -159,16 +159,16 @@ uint64_t flacSample(const BYTE* p,unsigned block) {
 }
 }
 
-void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFByteStream** result) {
-    *result=mediaStream(path,File(path,stop),0,{}).Detach();
+void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFByteStream** result,const media_file::Remote& remote) {
+    *result=mediaStream(remote?std::filesystem::path(L"remote"+path.extension().native()):path,File(path,stop,remote),0,{}).Detach();
 }
 
-double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate,std::stop_token stop) {
+double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate,std::stop_token stop,const media_file::Remote& remote) {
     // Web Media Extensions can timestamp the final page relative to the
     // requested position. Find its real start from two adjacent granules.
     // Each page fits in one 64 KiB window, regardless of track length.
     if (!rate || duration<=0) return 0;
-    File file(path,stop);
+    File file(path,stop,remote);
     Window bytes(file,file.size);
     struct Page {uint64_t granule; uint32_t serial,sequence;};
     uint64_t end=file.size;
@@ -217,11 +217,11 @@ void SeekIndex::discard(const std::filesystem::path& path) {
     if (last && last->path_==path) last.reset();
 }
 
-std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& path,std::stop_token stop) {
+std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote) {
     const auto ext=path.extension();
     const bool adts=_wcsicmp(ext.c_str(),L".aac")==0;
-    if ((!adts && _wcsicmp(ext.c_str(),L".flac")) || stop.stop_requested()) return {};
-    File file(path,stop);
+    if ((remote && adts) || (!adts && _wcsicmp(ext.c_str(),L".flac")) || stop.stop_requested()) return {};
+    File file(path,stop,remote);
     if (!file.size) return {};
     // Reuse the most recent ADTS scan for metadata, metering and playback.
     // No file handle or audio data survives in this cache.
@@ -231,6 +231,7 @@ std::shared_ptr<const SeekIndex> SeekIndex::open(const std::filesystem::path& pa
     }
     auto index=std::make_shared<SeekIndex>();
     index->path_=path;
+    index->remote_=remote;
     index->size_=file.size;
     index->modified_=file.modified;
     if (adts) {
@@ -322,7 +323,7 @@ SeekIndex::Point SeekIndex::findFlac(const File& file,uint64_t target) const {
 
 uint64_t SeekIndex::openAt(uint64_t target,unsigned rate,IMFSourceReader** reader,std::stop_token stop) const {
     if (!reader || !supports(rate)) winrt::throw_hresult(E_INVALIDARG);
-    File file(path_,stop);
+    File file(path_,stop,remote_);
     if (file.size!=size_ || file.modified!=modified_) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
     auto header=header_;
     auto scale=rate/rate_;
@@ -344,7 +345,7 @@ uint64_t SeekIndex::openAt(uint64_t target,unsigned rate,IMFSourceReader** reade
             [](uint64_t wanted,const Point& point){return wanted<point.sample;});
         start=*std::prev(next);
     }
-    auto bytes=mediaStream(path_,std::move(file),start.offset,header);
+    auto bytes=mediaStream(remote_?std::filesystem::path(L"remote.flac"):path_,std::move(file),start.offset,header);
     check_hresult(MFCreateSourceReaderFromByteStream(bytes.Get(),nullptr,reader));
     return target-start.sample*scale;
 }

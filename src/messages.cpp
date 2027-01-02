@@ -213,7 +213,17 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         // reinterpret the second click at the same list coordinates.
         if (!onFloating && ui_.list.contains(point()) &&
             (floating_.window || panel_==Panel::none || !ui_.panel.contains(point()))) return 0;
+        if (picker_.catalog && target.control==Control::browseInto) return 0;
         if (target.control==Control::browseEntry) {
+            if (picker_.catalog) {
+                // A navigation click can have changed the directory under the pointer.
+                auto& v=*picker_.catalog;
+                if (!v.selected.contains(target.index) || point().x<ui_.browser.left+33) return 0;
+                if (v.page.rows[target.index].target!=navidrome::Kind::song)
+                    catalogClick({Control::browseInto,target.index});
+                else {pickerSelect(target.index,false,false);choosePaths();}
+                return 0;
+            }
             auto& entry=picker_.entries[target.index];
             if (entry.folder) navigate(entry.path);
             else {picker_.selected={target.index};choosePaths();}
@@ -546,6 +556,10 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case editEsc:
     case editEnter:
         if (lParam && reinterpret_cast<HWND>(lParam)!=edit_) return 0;
+        if (panel_==Panel::picker && picker_.catalog) {
+            catalogKey(message==editEsc?VK_ESCAPE:wParam==VK_TAB?VK_TAB:VK_RETURN);
+            return 0;
+        }
         if (panel_==Panel::fonts) {
             if (message==editEsc) click({Control::fontClear});
             else SetFocus(panelHost());

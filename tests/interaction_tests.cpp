@@ -668,6 +668,100 @@ public:
         changed(renamed);
         monitor.follow(Library{});
     }
+    void catalogSettings() {
+        require(navidrome::validAddress(L"https://example.org:8443/music/") &&
+                !navidrome::validAddress(L"https://user@music.example/") &&
+                !navidrome::validAddress(L"https://example.org/?apiKey=x") &&
+                !navidrome::validAddress(L"file://test"),"server base URL validation");
+        app.lib_.session.directory=app.statePath_.parent_path();
+        app.openPicker(a);
+        wait([&]{return !app.picker_.loading;});
+        const auto local=app.picker_.folder;
+        app.click({C::navOpen});
+        auto& view=*app.picker_.catalog;
+        require(view.settings && app.edit_ && view.field==CatalogView::address,"connection editor");
+        SetWindowTextW(app.edit_,L"https://example.org/music/");
+        app.popupKey(VK_TAB);
+        require(app.edit_ && view.field==CatalogView::user,"edit username");
+        SetWindowTextW(app.edit_,L"本机");
+        app.popupKey(VK_RETURN);
+        require(app.edit_ && SendMessageW(app.edit_,EM_GETPASSWORDCHAR,0,0),"masked password field");
+        SetWindowTextW(app.edit_,L" test&+ \" ");
+        app.click({C::navRemember});
+        require(view.connection.user==L"本机" && view.connection.secret==L" test&+ \" " &&
+                view.remember && !view.loading,"editing fields does not connect");
+        const auto profile=app.catalogProfile();
+        navidrome::Connection saved;
+        require(navidrome::save(profile,view.connection) && navidrome::load(profile,saved) &&
+                saved.user==view.connection.user && saved.secret==view.connection.secret &&
+                saved.url==L"https://example.org/music/","encrypted connection round trip");
+        app.click({C::navField,CatalogView::address});
+        SetWindowTextW(app.edit_,L"invalid");
+        app.click({C::navConnect});
+        require(!view.loading && view.connection.secret.empty() && !view.notice.empty(),
+                "changing servers clears secret and an invalid address does not connect");
+        // Exercise the same click and keyboard paths without any network request.
+        view.settings=false;
+        view.location.library=L"test";
+        auto& picker=app.picker_;
+        auto exercise=[&](const std::set<int>& selected) {
+            auto clickRow=[&](int i,bool check=false,UINT modifiers=0) {
+                TestKeyboard keys(modifiers);
+                app.cursor_={ui.browser.left+(check?16.f:88.f),ui.browser.top+(i+.5f)*Picker::rowHeight};
+                const auto hit=app.popupHit(app.cursor_);
+                require(hit==Hit{C::browseEntry,i},"same checkbox and label hit target");
+                app.click(hit);
+            };
+            clickRow(0);
+            clickRow(2,true);
+            require(selected==std::set<int>{0,2},"checkbox toggles without clearing");
+            clickRow(0,true);
+            require(selected==std::set<int>{2},"uncheck a single row");
+            clickRow(1);
+            clickRow(3,false,MOD_CONTROL);
+            require(selected==std::set<int>{1,3},"Ctrl selection");
+            clickRow(5,false,MOD_SHIFT);
+            require(selected==std::set<int>{3,4,5},"Shift uses last anchor");
+            clickRow(0);
+            {
+                TestKeyboard shift(MOD_SHIFT);
+                app.popupKey(VK_DOWN);
+            }
+            require(selected==std::set<int>{0,1},"Shift + Down extends selection");
+            {
+                TestKeyboard ctrl(MOD_CONTROL);
+                app.popupKey('A');
+                app.popupKey('A');
+            }
+            require(selected.size()==6,"Ctrl + A selects all even on repeat");
+            clickRow(1);
+            require(selected==std::set<int>{1},"plain click replaces selection");
+        };
+        using Kind=navidrome::Kind;
+        for (auto [location,kind]:{std::pair{Kind::libraries,Kind::albums},std::pair{Kind::artists,Kind::artist},
+                                   std::pair{Kind::artist,Kind::album},std::pair{Kind::albums,Kind::album},
+                                   std::pair{Kind::songs,Kind::song},std::pair{Kind::album,Kind::song}}) {
+            view.location.kind=location;
+            view.location.library=location==Kind::libraries?L"":L"test";
+            view.page.rows.assign(6,navidrome::Entry{kind});
+            exercise(view.selected);
+            const auto arrow=app.popupHit({ui.browser.right-32,ui.browser.top+14});
+            require(arrow==Hit{kind==Kind::song?C::browseEntry:C::browseInto,0},"chevrons open all collections");
+            require(app.popupHit({ui.acceptBtn.cx(),ui.acceptBtn.cy()})==Hit{C::accept},"confirm at every level");
+            app.click({C::navSelect});
+            require(view.selected.size()==6,"select this page");
+            app.click({C::navSelect});
+            require(view.selected.empty(),"clear this page");
+        }
+        app.click({C::navLocal});
+        require(!app.picker_.catalog && app.picker_.folder==local &&
+                app.picker_.destination==a && lib.find(a)->size()==3 && picker.selected.empty(),"album picker unchanged");
+        picker.entries.assign(6,BrowserEntry{{},L"local",true});
+        exercise(picker.selected);
+        picker.entries.assign(6,BrowserEntry{{},L"track.mp3",false});
+        exercise(picker.selected);
+        app.openPanel(Panel::none);
+    }
     void sharedCovers() {
         using namespace cover_fixture;
         const auto dir=app.statePath_.parent_path();
@@ -1047,6 +1141,11 @@ int main() {
         };
         createWindow();
         ViewTest(hwnd,dir).trayBehavior();
+        DestroyWindow(hwnd);
+        createWindow();
+        const auto catalogDir=dir/L"catalog";
+        require(fs::create_directory(catalogDir),"isolated catalog directory");
+        ViewTest(hwnd,catalogDir).catalogSettings();
         DestroyWindow(hwnd);
         createWindow();
         ViewTest(hwnd,dir).playbackHotkeys();

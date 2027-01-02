@@ -162,7 +162,8 @@ public:
         require(app.playing() && !app.opening_ && lib.current()->path==playingPath &&
                 app.player_.state().seconds>=.95 && lib.currentPreset() && lib.gains==curve,
                 "save and reapply EQ without restarting song");
-        auto extra=dir/L"唱片"/L"子目录"/L"第零集.wav";
+        // Alphabetical order puts 0010 before 01, numeric order would put it last.
+        auto extra=dir/L"唱片"/L"子目录"/L"0010.wav";
         makeWave(extra);
         auto cachedSize=[&](uintmax_t bytes){
             for (auto& t:lib.active()->items)
@@ -793,7 +794,8 @@ public:
         app.menu({Control::group,app.rowIndex({x})},at({x}));
         require(app.popup_.options.at(2).action==Action::sortNumbers,"menu offers automatic sorting");
         app.runOption(2);
-        require(!lib.find(x)->manualOrder,"menu re-enables automatic sorting");
+        require(!lib.find(x)->manualOrder && lib.find(x)->sorting==TrackSort{SortField::chapter},
+                "restore numeric order still chooses ascending chapter sorting");
         uninterrupted();
         for (bool desc:{true,false}) {
             app.click({Control::groupSort,app.rowIndex({x})});

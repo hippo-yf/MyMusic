@@ -450,7 +450,8 @@ void App::requestCover(bool reload,bool canRetry) {
         if (!image.empty()) {g_.changeCover(std::move(image));return;}
         item->coverKnown=false;
     }
-    if (item->coverKey().empty() && (access==TrackAccess::cacheOnly || (!reload && item->coverKnown))) {
+    auto connection=item->remote() && player_.active()?playbackConnection_:nullptr;
+    if (!connection && item->coverKey().empty() && (access==TrackAccess::cacheOnly || (!reload && item->coverKnown))) {
         g_.changeCover({});
         return;
     }
@@ -485,7 +486,7 @@ void App::requestCover(bool reload,bool canRetry) {
         if (showing && result.jpeg.empty()) return;
         g_.changeCover(std::move(result.jpeg),cached?std::string_view(current->coverKey()):std::string_view{});
         refreshSurface(false);
-    });
+    },std::move(connection));
 }
 
 void App::refreshGroup(int id) {
@@ -526,7 +527,7 @@ void App::changed() {
             });
         }
         if (data.manual) {
-            for (auto& track:list->items) if (track.tagsFailed || track.access!=TrackAccess::full) {
+            for (auto& track:list->items) if (!track.remote() && (track.tagsFailed || track.access!=TrackAccess::full)) {
                 track.tagsFailed=false;
                 track.access=TrackAccess::full;
                 update=true;
@@ -555,7 +556,7 @@ void App::changed() {
         if (data.manual) {
             // Recheck the rest of the album on selection, not all at once.
             for (auto& item:list->items)
-                if (item.coverKey().empty() && !item.storedCover.length) item.coverKnown=false;
+                if (!item.remote() && item.coverKey().empty() && !item.storedCover.length) item.coverKnown=false;
             if (active && !visibleChange) {loadLyrics(); requestCover(true);}
             refreshing_.erase(list->id);
             watch|=!data.deleted.empty();

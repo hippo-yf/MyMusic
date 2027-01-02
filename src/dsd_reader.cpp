@@ -153,7 +153,7 @@ id3::Text tags(const media_file::File& file,const Info& info,std::stop_token sto
     return result;
 }
 
-Source::Source(const std::filesystem::path& path,std::stop_token stop):file_(path,stop) {
+Source::Source(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote):file_(path,stop,remote) {
     if (!file_) winrt::throw_last_error();
     winrt::check_hresult(inspect(file_,info_,stop));
 }

@@ -53,8 +53,8 @@ HWND App::textInput(HWND parent,const wchar_t* value,DWORD style) {
         return CreateWindowExW(0,type,value,style|WS_CHILD|ES_AUTOHSCROLL,0,0,1,1,
                                parent,nullptr,GetModuleHandleW(nullptr),nullptr);
     };
-    // The numeric equalizer field needs only the Latin family.
-    if (!(style&ES_CENTER)) {
+    // Keep the system's native password masking and clipboard restrictions.
+    if (!(style&(ES_CENTER|ES_PASSWORD))) {
         static const auto rich=LoadLibraryExW(L"msftedit.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (auto input=rich?create(MSFTEDIT_CLASS):nullptr) {
             SetWindowSubclass(input,plainInput,1,0);

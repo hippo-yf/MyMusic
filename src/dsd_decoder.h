@@ -5,7 +5,7 @@
 namespace dsd {
 class Decoder {
 public:
-    Decoder(const std::filesystem::path& path,std::stop_token stop);
+    Decoder(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote={});
     double duration() const {return source_.info().duration();}
     void seek(double seconds);
     bool atEnd() const {return position_==frames_;}

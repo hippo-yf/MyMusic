@@ -126,7 +126,7 @@ void App::openPanel(Panel requested) {
     if (eqGesture_) finishEqGesture(true);
     if (editingFrequency()) finishFrequency(false);
     if (edit_) closeEditor();
-    if (panel_==Panel::picker) {++browseId_;imports_.cancelBrowse();}
+    if (panel_==Panel::picker) {++browseId_;imports_.cancelBrowse();picker_.catalog.reset();}
     if (panel_==Panel::formats) {
         imports_.cancelSources();
         popup_.previewPending=popup_.savePending=false;

@@ -155,8 +155,8 @@ void App::loadLyrics(std::optional<fs::path> selected,bool refreshIndex) {
     lyricLoading_=!audio.empty();
     layout();
     // Imports cancels pending and queued completions on each new request.
-    imports_.loadLyrics(audio,file,lib_.session.lyricFolders,track && track->part?track->title:std::wstring{},refreshIndex,
-                        track && track->access!=TrackAccess::full && !selected && !refreshIndex,
+    imports_.loadLyrics(audio,file,lib_.session.lyricFolders,track && (track->part || track->remote())?track->title:std::wstring{},refreshIndex,
+                        track && (track->remote() || (track->access!=TrackAccess::full && !selected && !refreshIndex)),
                         [this,album,number,audio,file,explicitChoice=selected.has_value()](lyrics::Sheet sheet) {
         auto current=lib_.current();
         if (closing_ || !current || lib_.activeId!=album || current->trackNumber()!=number || current->path!=audio) return;
@@ -177,7 +177,7 @@ void App::loadLyrics(std::optional<fs::path> selected,bool refreshIndex) {
         hover_=cursorHit();
         syncPlaybackTimers(IsIconic(window_)!=FALSE);
         refreshSurface(false);
-    });
+    },track && track->remote() && player_.active()?playbackConnection_:nullptr);
 }
 
 double App::lyricOrigin() {

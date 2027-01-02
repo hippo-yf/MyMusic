@@ -23,7 +23,7 @@ id3::Text tags(const media_file::File& file,const Info& info,std::stop_token sto
 
 class Source {
 public:
-    Source(const std::filesystem::path& path,std::stop_token stop);
+    Source(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote={});
     const Info& info() const {return info_;}
     // Channel-separated, oldest bit first (MSB). Pad filter wings with DSD silence.
     void read(int64_t firstByte,std::span<uint8_t> left,std::span<uint8_t> right);

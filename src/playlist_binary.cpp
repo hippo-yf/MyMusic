@@ -1,5 +1,6 @@
 #include "playlist_binary.h"
 #include "archive.h"
+#include "navidrome.h"
 #include "lyrics.h"
 #include "cover_cache.h"
 #include <windows.h>
@@ -27,13 +28,16 @@ constexpr uint32_t blockSize=64*1024;
 constexpr DWORD algorithm=COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW;
 constexpr uint32_t schema=1,sidebarSchema=2,mistSchema=3,fontSchema=4,lyricModeSchema=5,cueSchema=6;
 constexpr uint32_t lyricFolderSchema=7,formatSchema=8,displaySchema=9,heightSchema=10,compactSchema=11,sourceSchema=12;
-constexpr uint32_t scanSchema=13;
+constexpr uint32_t scanSchema=13,remoteSchema=14,collectionSchema=15;
 constexpr uint32_t maxText=1024*1024, maxPath=32767, maxRecords=10000000;
 // Append new fields here. The original codes for duration (5) and shuffle
 // (6) must not change when items move in the sort menu.
 constexpr std::array storedSortFields{SortField::filename,SortField::chapter,SortField::bytes,
     SortField::modified,SortField::artist,SortField::duration,SortField::random,SortField::album};
 static_assert(storedSortFields.size()==sortNames.size());
+// An omitted rule has always meant ascending chapter numbers on disk.
+// Keep that encoding stable even when the default for new albums changes.
+constexpr TrackSort implicitOrder{SortField::chapter};
 struct Invalid {};
 void check(bool ok) { if (!ok) throw Invalid{}; }
 
@@ -287,15 +291,15 @@ void writeTrack(Output& out,const Track& t,const Track* prev,std::string_view ke
     // Resolve relative input only when writing, so restoring the same file
     // from another working directory never changes which song it refers to.
     std::error_code ec;
-    const auto absolute=t.path.is_absolute()?fs::path{}:fs::absolute(t.path,ec);
+    const auto absolute=t.path.is_absolute() || t.remote()?fs::path{}:fs::absolute(t.path,ec);
     const auto& file=absolute.empty()?t.path:absolute;
     const auto& path=file.native();
-    check(!ec && file.is_absolute() && path.size()<=maxPath && path.find(L'\0')==path.npos && isAudio(file));
-    const std::wstring_view last=prev && prev->path.is_absolute()?std::wstring_view(prev->path.native()):std::wstring_view{};
+    check(!ec && (t.remote()?navidrome::validReference(file):file.is_absolute()) && path.size()<=maxPath && path.find(L'\0')==path.npos && isAudio(file));
+    const std::wstring_view last=prev && (prev->path.is_absolute() || prev->remote())?std::wstring_view(prev->path.native()):std::wstring_view{};
     const auto prefix=last.empty()?0:std::mismatch(path.begin(),path.end(),last.begin(),last.end()).first-path.begin();
     const uint8_t flags=(t.cached?cached:0) | (!key.empty()?coverKnown:0) |
         (t.unavailable?unavailable:0) | (t.level.measured()?measured:0) | (t.level.sampled?sampled:0) |
-        (!t.part && ((t.filenameTitle && t.title.empty()) || (!t.title.empty() && t.title==t.nameView()))?stemTitle:0) |
+        (!t.part && !t.remote() && ((t.filenameTitle && t.title.empty()) || (!t.title.empty() && t.title==t.nameView()))?stemTitle:0) |
         (prev && t.artist==prev->artist?sameArtist:0) |
         (prev && key==prev->coverKey() && !prev->storedCover.length?sameKey:0);
     const auto* lastAlbum=prev?prev->album.get():nullptr;
@@ -330,7 +334,8 @@ void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
     const std::wstring_view last=prev?std::wstring_view(prev->path.native()):std::wstring_view{};
     check(prefix<=maxPath && prefix<=last.size() && (prev || !(flags&(sameArtist|sameKey))));
     t.path=in.path(last.substr(0,prefix));
-    check(t.path.is_absolute() && isAudio(t.path));
+    check((t.path.is_absolute() || (current.schema>=remoteSchema && !(flags&stemTitle) &&
+           navidrome::validReference(t.path))) && isAudio(t.path));
     if (flags&stemTitle) t.useFilename();
     else t.title=in.text();
     t.artist=(flags&sameArtist)?prev->artist:in.text();
@@ -404,7 +409,7 @@ void writeList(Output& out,Playlist& list,size_t presetCount,uint32_t version,
     for (uint32_t i=0;i<count;++i)
         if (at(i).lyricSettings) customized.push_back(i);
     const bool bookmark=list.id>0 && list.valid(list.current) && list.resumeSeconds.has_value();
-    const bool customOrder=list.sorting!=TrackSort{};
+    const bool customOrder=list.sorting!=implicitOrder;
     const uint8_t flags=int(list.expanded) | (list.manualOrder<<1) | (list.folderName<<2) |
                         (!customized.empty()<<3) | (bookmark<<4) | (customOrder<<5) |
                         (list.savedPlayback.has_value()<<6) | (list.eqSource.has_value()<<7);
@@ -493,6 +498,7 @@ void writeList(Output& out,Playlist& list,size_t presetCount,uint32_t version,
             out.fields(stamp.modified,stamp.bytes);
         }
     }
+    if (version>=collectionSchema) out.text(list.catalogKey,64);
 }
 int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
     uint8_t flags;
@@ -509,7 +515,7 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
         const auto order=in.value<uint8_t>();
         check(order/2<storedSortFields.size());
         list.sorting={storedSortFields[order/2],(order&1)!=0};
-    }
+    } else list.sorting=implicitOrder;
     if (flags&64) {
         auto& settings=list.savedPlayback.emplace();
         // MyMusic4 omits the per-album pitch byte when all saved albums have it off.
@@ -534,7 +540,10 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
     for (uint32_t i=0;i<count;++i) {
         auto& track=list.items.emplace_back();
         readTrack(in,track,i?&list.items[i-1]:nullptr,current);
-        if (archives::inside(track.path,&lastArchive)) {
+        if (track.remote()) {
+            track.access=TrackAccess::cacheOnly;
+            track.coverKnown=true;
+        } else if (archives::inside(track.path,&lastArchive)) {
             track.access=TrackAccess::cacheOnly;
             if (!current.archiveTags) track.cached=false;
             // Older lists recorded the package time on every member. Upgrade
@@ -562,7 +571,7 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
             cue::Part part;
             in.fields(index,part.number,part.range.start,part.range.end);
             part.sheet=in.path();
-            check(index<count && !list.items[index].part && validPart(part,list.items[index]));
+            check(index<count && !list.items[index].remote() && !list.items[index].part && validPart(part,list.items[index]));
             list.items[index].part=std::make_shared<cue::Part>(std::move(part));
         }
     }
@@ -613,6 +622,11 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
             check(stamp.modified && path.is_absolute() && cue::isSheet(path) &&
                   list.sheetStamps.emplace(std::move(path),stamp).second);
         }
+    }
+    if (current.schema>=collectionSchema) {
+        list.catalogKey=in.text(64);
+        check(list.catalogKey.empty() || (list.catalogKey.size()==64 &&
+              list.catalogKey.find_first_not_of(L"0123456789abcdef")==std::wstring::npos));
     }
     for (auto& item:list.items) if (!list.linked(item.path)) item.direct=true;
     // Both natural and drag-sorted lists are already in display order. Do
@@ -751,7 +765,8 @@ static bool hasArchiveTags(const Library& lib) {
 
 static bool serialize(Output& out,Library& lib) {
     const bool sidebar=lib.session.customSidebar();
-    const auto version=lib.hasScanCache()?scanSchema:lib.hasSourceOptions()?sourceSchema:
+    const auto version=lib.hasRemoteCollections()?collectionSchema:lib.hasRemote()?remoteSchema:
+                       lib.hasScanCache()?scanSchema:lib.hasSourceOptions()?sourceSchema:
                        lib.session.display.compactHeight()?compactSchema:lib.session.display.height?heightSchema:
                        lib.session.display!=PlaylistDisplay{}?displaySchema:
                        lib.hasFormatFilters()?formatSchema:!lib.session.lyricFolders.empty()?lyricFolderSchema:lib.hasCue()?cueSchema:
@@ -829,6 +844,7 @@ static bool serialize(Output& out,Library& lib) {
     out.count(lib.groups.size());
     // Preserve the MyMusic4 record layout, including its now empty loose queue.
     Playlist empty;
+    empty.sorting=implicitOrder;
     writeList(out,empty,lib.userPresets.size(),version);
     for (auto& group:lib.groups) {
         out.text(group.name);
@@ -857,7 +873,7 @@ bool write(std::ostream& file,Library& lib,covers::Writer& artwork,Fingerprints&
 bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     Input in(file,blocks);
     const auto version=in.value<uint32_t>();
-    check(version>=schema && version<=scanSchema);
+    check(version>=schema && version<=collectionSchema);
     const auto levels=in.value<unsigned>(),metadata=in.value<unsigned>();
     Revisions current{levels==AudioLevel::revision,metadata==seekRevision || metadata==archiveTagRevision,
                       metadata==archiveTagRevision,version};

@@ -1,4 +1,5 @@
 #pragma once
+#include "media_file.h"
 #include <windows.h>
 #include <array>
 #include <cstdint>
@@ -9,11 +10,10 @@
 
 struct IMFSourceReader;
 struct IMFByteStream;
-namespace media_file {struct File;}
-void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFByteStream** result);
+void openMediaStream(const std::filesystem::path& path,std::stop_token stop,IMFByteStream** result,const media_file::Remote& remote={});
 
 // Upper bound (seconds) for starting a decoder before the final Ogg page.
-double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate,std::stop_token stop={});
+double oggSeekLimit(const std::filesystem::path& path,double duration,unsigned rate,std::stop_token stop={},const media_file::Remote& remote={});
 
 // Native ADTS and FLAC sources can report the requested timestamp even
 // when the first decoded frame is elsewhere. Keep compressed offsets only.
@@ -22,7 +22,7 @@ public:
     static std::filesystem::path cachedPath();
     static void discard(const std::filesystem::path& path);
     static std::shared_ptr<const SeekIndex> open(const std::filesystem::path& path,
-                                                 std::stop_token stop={});
+                                                 std::stop_token stop={},const media_file::Remote& remote={});
     double duration() const {return static_cast<double>(samples_)/rate_;}
     bool supports(unsigned rate) const {
         return rate_ && (rate==rate_ || (header_[0]==0 && rate==2*rate_));
@@ -34,6 +34,7 @@ public:
 private:
     struct Point {uint64_t sample,offset;};
     std::filesystem::path path_;
+    media_file::Remote remote_;
     uint64_t size_{},modified_{},samples_{},audioStart_{};
     unsigned rate_{};
     std::array<unsigned char,42> header_{};

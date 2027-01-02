@@ -50,13 +50,16 @@ void Imports::run(Queue& queue,std::stop_token stop) {
             job = std::move(queue.pending.front());
             queue.pending.pop_front();
         }
-        auto result = job(stop);
-        if (!result) continue;
-        std::lock_guard guard(lock_);
-        results_.push_back(std::move(result));
-        if (results_.size() == 1) PostMessageW(window_, ready, 0, 0);
+        post(job(stop));
     }
     winrt::uninit_apartment();
+}
+
+void Imports::post(Completion result) {
+    if (!result) return;
+    std::lock_guard guard(lock_);
+    results_.push_back(std::move(result));
+    if (results_.size()==1) PostMessageW(window_,ready,0,0);
 }
 
 void Imports::deliver() {
@@ -108,13 +111,15 @@ void Imports::readSheets(Paths paths,ImportFilter filter,std::function<void(Path
 
 void Imports::loadLyrics(std::filesystem::path path,std::filesystem::path manual,Paths folders,
                          std::wstring trackTitle,bool refresh,bool externalOnly,
-                         std::function<void(lyrics::Sheet)> done) {
+                         std::function<void(lyrics::Sheet)> done,
+                         std::shared_ptr<const navidrome::Connection> connection) {
     lyricRequest_.request_stop();
-    const bool indexed=!folders.empty() || lyrics_.thread.joinable();
+    const bool indexed=connection || !folders.empty() || lyrics_.thread.joinable();
     if (path.empty() && !lyrics_.thread.joinable()) return;
     lyricRequest_=std::stop_source{};
     submit([this,path=std::move(path),manual=std::move(manual),done=std::move(done),request=lyricRequest_,
-            folders=std::move(folders),trackTitle=std::move(trackTitle),refresh,indexed,externalOnly]
+            folders=std::move(folders),trackTitle=std::move(trackTitle),refresh,indexed,externalOnly,
+            connection=std::move(connection)]
            (std::stop_token stop) mutable -> Completion {
         std::stop_callback cancel(stop,[&]{request.request_stop();});
         if (request.stop_requested()) return {};
@@ -123,6 +128,8 @@ void Imports::loadLyrics(std::filesystem::path path,std::filesystem::path manual
             if (indexed) lyricIndex_.configure(folders,refresh);
             if (path.empty()) return {};
             sheet=lyrics::load(path,manual,request.get_token(),folders.empty()?nullptr:&lyricIndex_,trackTitle,externalOnly);
+            if (connection && sheet.lines.empty() && !request.stop_requested())
+                sheet=navidrome::songLyrics(*connection,path,request.get_token());
         }
         catch (const std::exception&) { /* A bad tag must not interrupt playback. */ }
         return [done=std::move(done),request,sheet=std::move(sheet)]() mutable {
@@ -152,6 +159,10 @@ void Imports::previewSources(std::vector<AlbumSource> sources,ImportFilter filte
                 snapshot.scanFolder(source.path,source.recursive,token,filter);
             } else {
                 const auto& path=source.path;
+                if (navidrome::remote(path)) {
+                    if (auto type=ImportFilter::type(path)) ++preview.counts[std::countr_zero(type)];
+                    continue;
+                }
                 if (source.added) added.insert(path);
                 const auto disk=archives::container(path);
                 if (!disk.empty() && !snapshot.includeArchive(disk,filter)) continue;
@@ -204,6 +215,43 @@ void Imports::previewSources(std::vector<AlbumSource> sources,ImportFilter filte
             if (!request.stop_requested()) done(std::move(preview));
         };
     },false,&sources_);
+}
+
+void Imports::catalog(navidrome::Connection connection,navidrome::Location location,
+                      std::function<void(navidrome::Page)> done) {
+    cancelBrowse();
+    browseRequest_=std::stop_source{};
+    submit([connection=std::move(connection),location=std::move(location),done=std::move(done),
+            request=browseRequest_](std::stop_token stop) mutable -> Completion {
+        std::stop_callback cancel(stop,[&]{request.request_stop();});
+        if (request.stop_requested()) return {};
+        auto page=navidrome::browse(connection,location,request.get_token());
+        if (request.stop_requested()) return {};
+        return [page=std::move(page),done=std::move(done)]() mutable {done(std::move(page));};
+    },true,&catalog_);
+}
+
+void Imports::catalogCollections(navidrome::Connection connection,std::wstring library,std::vector<navidrome::Entry> selected,
+                            std::function<void(int,int)> progress,std::function<void(navidrome::CollectionBatch)> done) {
+    cancelBrowse();
+    browseRequest_=std::stop_source{};
+    submit([this,connection=std::move(connection),library=std::move(library),selected=std::move(selected),
+            progress=std::move(progress),done=std::move(done),request=browseRequest_](std::stop_token stop) mutable -> Completion {
+        std::stop_callback cancel(stop,[&]{request.request_stop();});
+        if (request.stop_requested()) return {};
+        ULONGLONG nextUpdate{};
+        auto batch=navidrome::readCollections(connection,library,selected,request.get_token(),[&](int count,int total) {
+            // Coalesce progress on fast servers. A whole library can have thousands of albums.
+            const auto now=GetTickCount64();
+            if ((count && now<nextUpdate) || request.stop_requested()) return;
+            nextUpdate=now+100;
+            post([progress,count,total,request]{if (!request.stop_requested()) progress(count,total);});
+        });
+        if (request.stop_requested()) return {};
+        return [batch=std::move(batch),done=std::move(done),request]() mutable {
+            if (!request.stop_requested()) done(std::move(batch));
+        };
+    },true,&catalog_);
 }
 
 void Imports::browse(std::filesystem::path folder, std::function<void(std::vector<BrowserEntry>,bool)> done,
@@ -427,19 +475,29 @@ void Imports::listCover(std::filesystem::path path,std::filesystem::path playlis
 }
 
 void Imports::cover(std::filesystem::path path,std::filesystem::path playlist,std::string cachedKey,
-                    TrackAccess access,std::function<void(CoverResult)> done) {
+                    TrackAccess access,std::function<void(CoverResult)> done,
+                    std::shared_ptr<const navidrome::Connection> connection) {
     cancelCover();
     coverRequest_=std::stop_source{};
+    auto* queue=connection?&remoteArt_:nullptr;
     submit([path=std::move(path),playlist=std::move(playlist),cachedKey=std::move(cachedKey),
-            done=std::move(done),request=coverRequest_,access](std::stop_token stop) mutable -> Completion {
+            done=std::move(done),request=coverRequest_,access,connection=std::move(connection)]
+           (std::stop_token stop) mutable -> Completion {
         std::stop_callback cancel(stop,[&]{request.request_stop();});
         if (request.stop_requested()) return {};
         CoverResult result;
-        try { result=readCover(path,playlist,std::move(cachedKey),request.get_token(),access); }
+        try {
+            result=readCover(path,playlist,std::move(cachedKey),request.get_token(),access);
+            if (connection && result.jpeg.empty() && !request.stop_requested()) {
+                result.jpeg=navidrome::coverArt(*connection,path,request.get_token());
+                result.failed=result.jpeg.empty();
+                if (!result.failed && !request.stop_requested()) result.key=covers::store(playlist,result.jpeg);
+            }
+        }
         catch (const std::exception&) {result.failed=true;}
         if (request.stop_requested()) return {};
         return [request,done=std::move(done),result=std::move(result)]() mutable {
             if (!request.stop_requested()) done(std::move(result));
         };
-    },true);
+    },true,queue);
 }

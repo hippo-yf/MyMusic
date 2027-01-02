@@ -1,5 +1,6 @@
 #include "pcm_reader.h"
 #include "archive.h"
+#include "navidrome.h"
 #include "ape_reader.h"
 #include "dsd_decoder.h"
 #include "seek_index.h"
@@ -26,28 +27,28 @@ namespace {
 constexpr LONGLONG second=10000000;
 constexpr DWORD audio=static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
 
-HRESULT openSource(const std::filesystem::path& path,IMFSourceReader** reader,std::stop_token stop={}) {
-    if (!archives::inside(path)) return MFCreateSourceReaderFromURL(path.c_str(),nullptr,reader);
+HRESULT openSource(const std::filesystem::path& path,IMFSourceReader** reader,std::stop_token stop,const media_file::Remote& remote) {
+    if (!remote && !archives::inside(path)) return MFCreateSourceReaderFromURL(path.c_str(),nullptr,reader);
     ComPtr<IMFByteStream> bytes;
-    openMediaStream(path,stop,&bytes);
+    openMediaStream(path,stop,&bytes,remote);
     return MFCreateSourceReaderFromByteStream(bytes.Get(),nullptr,reader);
 }
 
 // The URL reader does not enable packaged byte-stream handlers by default.
 // Opt in only for Ogg audio that the normal reader could not open.
-ComPtr<IMFSourceReader> openOgg(const std::filesystem::path& path,std::stop_token stop={}) {
+ComPtr<IMFSourceReader> openOgg(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote) {
     ComPtr<IMFSourceResolver> resolver;
     check_hresult(MFCreateSourceResolver(&resolver));
     MF_OBJECT_TYPE kind=MF_OBJECT_INVALID;
     ComPtr<IUnknown> object;
     constexpr auto flags=MF_RESOLUTION_MEDIASOURCE|MF_RESOLUTION_ENABLE_STORE_PLUGINS;
-    if (archives::inside(path)) {
+    if (remote || archives::inside(path)) {
         ComPtr<IMFByteStream> bytes;
-        openMediaStream(path,stop,&bytes);
+        openMediaStream(path,stop,&bytes,remote);
         ComPtr<IMFAttributes> attrs;
         check_hresult(bytes.As(&attrs));
         check_hresult(attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE,L"audio/ogg"));
-        check_hresult(resolver->CreateObjectFromByteStream(bytes.Get(),path.c_str(),flags,nullptr,&kind,&object));
+        check_hresult(resolver->CreateObjectFromByteStream(bytes.Get(),remote?L"remote.ogg":path.c_str(),flags,nullptr,&kind,&object));
     } else check_hresult(resolver->CreateObjectFromURL(path.c_str(),flags,nullptr,&kind,&object));
     if (kind!=MF_OBJECT_MEDIASOURCE || !object) winrt::throw_hresult(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     ComPtr<IMFMediaSource> source;
@@ -100,6 +101,7 @@ struct PcmReader::Decoder {
     std::shared_ptr<const SeekIndex> seekIndex;
     std::filesystem::path path;
     std::stop_token stop;
+    media_file::Remote remote;
     LONGLONG skipTo{};
     uint64_t discard{};
     LONGLONG oggOrigin{};
@@ -137,16 +139,17 @@ struct PcmReader::Decoder {
     }
 };
 
-PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop) {
+PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote) {
+    if (navidrome::remote(path) && !remote) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_NOT_CONNECTED));
     if (ape::isFile(path)) {
-        ape_=std::make_unique<ape::Decoder>(path,stop);
+        ape_=std::make_unique<ape::Decoder>(path,stop,remote);
         rate_=ape_->rate();
         channels_=ape_->channels();
         duration_=ape_->duration();
         return;
     }
     if (dsd::isFile(path)) {
-        dsd_=std::make_unique<dsd::Decoder>(path,stop);
+        dsd_=std::make_unique<dsd::Decoder>(path,stop,remote);
         duration_=dsd_->duration();
         rate_=dsd::pcmRate;
         channels_=2;
@@ -155,15 +158,16 @@ PcmReader::PcmReader(const std::filesystem::path& path,std::stop_token stop) {
     decoder_=std::make_unique<Decoder>();
     auto& d=*decoder_;
     d.stop=stop;
+    d.remote=remote;
     auto& reader=d.reader;
-    const auto hr=openSource(path,&reader,stop);
+    const auto hr=openSource(path,&reader,stop,remote);
     if (hr==MF_E_UNSUPPORTED_BYTESTREAM_TYPE && isOggAudio(path)) {
-        reader=openOgg(path,stop);
+        reader=openOgg(path,stop,remote);
         d.ogg=true;
         d.path=path;
     } else check_hresult(hr);
     configure(reader.Get(),d.floating,rate_,channels_);
-    d.seekIndex=SeekIndex::open(path,stop);
+    d.seekIndex=SeekIndex::open(path,stop,remote);
     if (d.seekIndex && d.seekIndex->supports(rate_)) {
         duration_=d.seekIndex->duration();
         d.path=path;
@@ -222,7 +226,7 @@ void PcmReader::seek(double seconds) {
             // file, never relative to a previously opened range.
             if (d.sliced) {
                 ComPtr<IMFSourceReader> full;
-                check_hresult(openSource(d.path,&full,d.stop));
+                check_hresult(openSource(d.path,&full,d.stop,d.remote));
                 d.replaceReader(std::move(full),rate_,channels_);
                 d.sliced=false;
             }
@@ -238,7 +242,7 @@ void PcmReader::seek(double seconds) {
         // can stamp the requested time onto PCM from the start of the page.
         const double preroll=std::max(.2,-static_cast<double>(d.oggOrigin)/second);
         if (d.oggLimit<0 && seconds>preroll && duration_>0)
-            d.oggLimit=oggSeekLimit(d.path,duration_,rate_,d.stop);
+            d.oggLimit=oggSeekLimit(d.path,duration_,rate_,d.stop,d.remote);
         const auto start=d.oggLimit<0?seconds:std::min(seconds,d.oggLimit);
         target.hVal.QuadPart=std::llround(std::max(0.,start-preroll)*second);
         if (target.hVal.QuadPart==0) {
@@ -247,7 +251,7 @@ void PcmReader::seek(double seconds) {
             if (d.oggOrigin>0) {
                 // Seeking to zero on a single-page Vorbis stream can skip
                 // the first short block. Start with a fresh source instead.
-                d.replaceReader(openOgg(d.path,d.stop),rate_,channels_);
+                d.replaceReader(openOgg(d.path,d.stop,d.remote),rate_,channels_);
                 return;
             }
         } else d.skipTo+=d.oggOrigin;
@@ -325,8 +329,8 @@ size_t PcmReader::read(std::span<float> out,std::stop_token stop) {
     return written-written%channels_;
 }
 
-PcmSlice::PcmSlice(const std::filesystem::path& path,std::stop_token stop,AudioRange range)
-    :source_(path,stop),duration_(source_.duration()) {
+PcmSlice::PcmSlice(const std::filesystem::path& path,std::stop_token stop,AudioRange range,const media_file::Remote& remote)
+    :source_(path,stop,remote),duration_(source_.duration()) {
     if (range==AudioRange{}) return;
     if (!std::isfinite(range.start) || !std::isfinite(range.end) || range.start<0 ||
         range.start>1.e10 || range.end>1.e10 || (range.end && range.end<=range.start) ||

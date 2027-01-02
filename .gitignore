@@ -11,6 +11,7 @@
 *.playlist
 *.playlist.*
 *.hotkeys
+*.navidrome
 *.tmp
 *.bak
 *.log

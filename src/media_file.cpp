@@ -1,7 +1,14 @@
 #include "media_file.h"
 #include "archive.h"
+#include "navidrome.h"
 
-media_file::File::File(const std::filesystem::path& path,std::stop_token stop) {
+media_file::File::File(const std::filesystem::path& path,std::stop_token stop,const Remote& remote) {
+    if (navidrome::remote(path)) {
+        archive=remote.reader;
+        size=remote.size;
+        if (!archive) SetLastError(ERROR_FILE_NOT_FOUND);
+        return;
+    }
     if (archives::inside(path)) {
         FileStamp stamp;
         archive=archives::open(path,stamp,stop);

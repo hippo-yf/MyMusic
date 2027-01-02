@@ -1,4 +1,5 @@
 #include "player.h"
+#include "navidrome.h"
 #include "archive.h"
 #include "effect.h"
 #include "fir.h"
@@ -31,6 +32,7 @@ struct Player::Media {
     unsigned sampleRate{},channels{},mixRate{};
     double duration{};
     AudioRange range;
+    bool streaming{};
     uint64_t boundaryFrame{};
     uint64_t decoded{},submitted{},generation{},queueRevision{};
     bool playing{},lastBlock{},analyzeSpectrum{true};
@@ -123,8 +125,9 @@ struct Player::Media {
         catch (const winrt::hresult_error&) {}
     }
 
-    void stream(std::stop_token stop,const std::wstring& path,double volume,HWND hwnd,WPARAM id) {
-        PcmSlice file(path,stop,range);
+    void stream(std::stop_token stop,const std::wstring& path,double volume,HWND hwnd,WPARAM id,
+                const navidrome::Connection* connection) {
+        PcmSlice file(path,stop,range,connection?navidrome::openStream(*connection,path,stop):media_file::Remote{});
         if (stop.stop_requested()) return;
         sampleRate=file.rate();
         channels=file.channels();
@@ -359,6 +362,7 @@ struct Player::Worker {
         double volume;
         HWND window;
         WPARAM id;
+        std::shared_ptr<const navidrome::Connection> connection;
     };
     std::mutex mutex;
     std::condition_variable_any wake;
@@ -383,7 +387,7 @@ struct Player::Worker {
             if (stop.stop_requested()) continue;
             try {
                 winrt::check_hresult(initialized);
-                job.media->stream(stop,job.path,job.volume,job.window,job.id);
+                job.media->stream(stop,job.path,job.volume,job.window,job.id,job.connection.get());
             } catch (...) {
                 if (!stop.stop_requested())
                     PostMessageW(job.window,failed,job.id,winrt::to_hresult().value);
@@ -401,6 +405,9 @@ void Player::close(bool waitForRelease) noexcept {
     // Silence the old graph immediately. Give up the UI reference before
     // waking the worker so the graph is normally released in its apartment.
     if (media_) {
+        // A remote read has no local file handle to release. Don't wait for
+        // the network on the UI thread when removing or stopping the song.
+        if (media_->streaming) waitForRelease=false;
         if (media_->ready && media_->playing) play(false);
         auto cancel=media_->cancel;
         media_.reset();
@@ -409,18 +416,22 @@ void Player::close(bool waitForRelease) noexcept {
     if (waitForRelease) worker_.reset();
 }
 
-HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum,AudioRange range) noexcept {
+HRESULT Player::open(const std::wstring& path,double volume,bool analyzeSpectrum,AudioRange range,
+                     std::shared_ptr<const navidrome::Connection> connection) noexcept {
     close(false);
     try {
-        if (GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES) {
+        if (navidrome::remote(path)) {
+            if (!connection) return HRESULT_FROM_WIN32(ERROR_NOT_CONNECTED);
+        } else if (GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES) {
             const auto error=GetLastError();
             if (!archives::inside(path)) return HRESULT_FROM_WIN32(error);
         }
         if (!worker_) worker_=std::make_unique<Worker>();
         media_=std::make_shared<Media>();
+        media_->streaming=bool(connection);
         media_->analyzeSpectrum=analyzeSpectrum;
         media_->range=range;
-        worker_->submit({media_,path,volume,window_,request_});
+        worker_->submit({media_,path,volume,window_,request_,std::move(connection)});
         return S_OK;
     } catch (...) {
         auto hr=winrt::to_hresult();

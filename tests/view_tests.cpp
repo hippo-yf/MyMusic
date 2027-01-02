@@ -1,4 +1,7 @@
 #include "app.h"
+#include "archive.h"
+#include "cover_cache.h"
+#include "pcm_reader.h"
 #include "cover_fixture.h"
 #include "test_keys.h"
 #include "eq_curve.h"
@@ -3324,7 +3327,9 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         app.click({groupSort,0});
         render(L"album-sort.png",856,584,Panel::commands,Session::defaultTheme);
         require(app.popup_.options.size()==8 && app.popup_.action==Action::sortAlbum &&
-                app.popup_.options[1].checked,"album sort menu defaults to chapter order");
+                app.popup_.options[0].checked && !app.popup_.descending && !album.manualOrder &&
+                album.sorting==TrackSort{SortField::filename} && sortLabel(album.sorting)==L"文件名（字母） · 顺序",
+                "album sort menu defaults to ascending alphabetical filenames");
         auto sortChoice=[&](int i,bool desc) {
             return app.hit({ui.panel.right-(desc?36.f:88.f),ui.panel.top+Popup::sortHeader+24+36.f*i});
         };
@@ -3382,7 +3387,8 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         require(!album.sorting.descending && lib.current()->path==track,"shuffle again by keyboard");
         app.click({groupSort,0});
         app.click(sortChoice(1,false));
-        require(album.sorting==TrackSort{} && !album.manualOrder,"choosing a rule clears the manual mark");
+        require(album.sorting==TrackSort{SortField::chapter} && !album.manualOrder,
+                "choosing numeric order clears the manual mark");
         album=original;
         app.rebuild(false);
     }
@@ -3991,6 +3997,705 @@ public:
     ViewTest(HWND hwnd,const WNDCLASSEXW& wc):app(hwnd,{wc.hIconSm,wc.hIcon}) {
         check_hresult(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)));
     }
+    void libraries(const std::filesystem::path& dir,const std::filesystem::path& temp) {
+        using enum Control;
+        navidrome::Connection connection;
+        require(navidrome::load(dir/L"MyMusic.navidrome",connection) &&
+                connection.url==L"http://127.0.0.1:4536","local multi-library fixture");
+        SetWindowLongPtrW(app.window_,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&app));
+        app.statePath_=temp/L"multi.playlist";
+        app.playbackConnection_=std::make_shared<navidrome::Connection>(connection);
+        app.lib_.volume=0;
+        app.lib_.session.directory=dir;
+        app.updateRows();
+        auto& picker=app.picker_;
+        auto wait=[&] {
+            const auto deadline=GetTickCount64()+15000;
+            while (picker.catalog?picker.catalog->loading:picker.loading) {
+                require(GetTickCount64()<deadline,"multi-library timeout");
+                app.imports_.deliver();
+                Sleep(2);
+            }
+            require(!picker.catalog || picker.catalog->page.error.empty(),"multi-library catalog");
+        };
+        auto roots=[&](int destination=0) {
+            app.openPicker(destination);
+            wait();
+            app.click({navOpen});
+            wait();
+            require(picker.catalog && picker.catalog->page.rows.size()==2,"two independent music folders");
+        };
+        auto check=[&](int i) {
+            app.cursor_={app.ui_.browser.left+16,app.ui_.browser.top+(i+.5f)*Picker::rowHeight};
+            const auto hit=app.popupHit(app.cursor_);
+            require(hit==Hit{browseEntry,i},"multi-library checkbox hit");
+            app.click(hit);
+        };
+        auto confirm=[&] {
+            app.click({accept});
+            wait();
+            require(!picker.catalog && !app.player_.active(),"collection confirmation without playback");
+        };
+        auto& lists=app.lib_.groups;
+        roots();
+        const auto folders=picker.catalog->page.rows;
+        check(1);
+        check(0);
+        require(picker.catalog->selectedCount()==2,"two libraries selected");
+        render(L"navidrome-libraries.png",856,604,Panel::picker,Session::defaultTheme);
+        confirm();
+        require(lists.size()==2 && lists[0].name==folders[0].title && lists[1].name==folders[1].title &&
+                lists[0].size()==20 && lists[1].size()==20 && lists[0].items[0].path!=lists[1].items[0].path,
+                "each checked library becomes a separate collection in display order");
+        for (int i=0;i<2;++i) {
+            roots();
+            app.click({browseInto,i});
+            wait();
+            app.click({navSection,2});
+            wait();
+            require(picker.catalog->page.rows.size()==1,"same artist in both libraries");
+            app.click({browseInto,0});
+            wait();
+            require(picker.catalog->page.rows.size()==1,"artist browser excludes the other library");
+            app.popupKey(VK_BACK);
+            wait();
+            check(0);
+            confirm();
+            require(lists.size()==size_t(3+i) && lists.back().size()==20 &&
+                    lists.back().items[0].path==lists[i].items[0].path,"artist import restricted to its library");
+        }
+        require(lists[2].name==lists[3].name && lists[2].catalogKey!=lists[3].catalogKey,
+                "same artist in different libraries keeps separate collections");
+        roots(lists[0].id);
+        app.click({navSelect});
+        confirm();
+        require(lists.size()==4 && lists[0].size()==40 && lists[1].size()==20,
+                "both libraries flatten into one existing collection without duplicates");
+        app.statePath_.clear();
+        SetWindowLongPtrW(app.window_,GWLP_USERDATA,0);
+        std::cout<<"Two libraries, shared artist, scoped browsing, separate imports and merge passed\n";
+    }
+    void collection(const std::filesystem::path& dir,const std::filesystem::path& temp) {
+        namespace fs=std::filesystem;
+        navidrome::Connection connection;
+        require(navidrome::load(dir/L"MyMusic.navidrome",connection) &&
+                connection.url==L"http://127.0.0.1:4535","local collection profile");
+        SetWindowLongPtrW(app.window_,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&app));
+        app.statePath_=temp/L"collection.playlist";
+        app.playbackConnection_=std::make_shared<navidrome::Connection>(connection);
+        app.lib_.volume=0;
+        app.lib_.match.enabled=false;
+        app.lib_.session.directory=dir/L"music";
+        app.lib_.session.showLyrics=true;
+        app.updateRows();
+        auto until=[&](auto complete,const char* what) {
+            const auto limit=GetTickCount64()+20000;
+            while (!complete()) {
+                require(GetTickCount64()<limit,what);
+                app.imports_.deliver();
+                MSG msg{};
+                while (PeekMessageW(&msg,app.window_,Player::opened,Player::failed,PM_REMOVE)) {
+                    if (msg.message==Player::failed && app.player_.accepts(msg.wParam))
+                        std::cerr<<"playback failed: "<<std::hex<<unsigned(msg.lParam)<<std::dec<<"\n";
+                    DispatchMessageW(&msg);
+                }
+                require(!app.error_,"playback error");
+                Sleep(2);
+            }
+        };
+        auto& picker=app.picker_;
+        auto browse=[&](Hit hit) {
+            app.click(hit);
+            until([&]{return picker.catalog && !picker.catalog->loading;},"collection catalog timeout");
+            require(picker.catalog->page.error.empty() && !picker.catalog->page.rows.empty(),"collection page");
+        };
+        app.openPicker(0);
+        until([&]{return !picker.loading;},"local picker timeout");
+        browse({Control::navOpen});
+        browse({Control::browseInto,0});
+        browse({Control::navSection,3});
+        require(!picker.catalog->page.more,"use a collection of at most one page");
+        size_t files=0,sidecars=0;
+        for (const auto& file:fs::recursive_directory_iterator(dir/L"music")) {
+            if (!file.is_regular_file()) continue;
+            if (isAudio(file.path())) ++files;
+            else if (!_wcsicmp(file.path().extension().c_str(),L".lrc")) ++sidecars;
+        }
+        require(picker.catalog->page.rows.size()==files,"server scan matches local files");
+        app.click({Control::navSelect});
+        app.click({Control::accept});
+        auto group=app.lib_.active();
+        require(group && group->size()==int(files) && app.lib_.activeId==app.lib_.defaultId &&
+                !group->manualOrder && group->sorting==TrackSort{SortField::filename} &&
+                app.player_.active(),"import complete collection and autoplay");
+        int longest=-1,other=-1;
+        std::vector<int> dsd;
+        for (int i=0;i<group->size();++i) {
+            auto& song=group->items[i];
+            require(song.remote() && song.info.bytes && song.duration>0,"complete remote metadata");
+            if (song.path.extension()==L".dsf") dsd.push_back(i);
+            else if (song.path.extension()==L".mp3") {
+                if (longest<0 || song.duration>group->items[longest].duration) longest=i;
+                if (song.info.sampleRate==48000) other=i;
+            }
+        }
+        require(longest>=0 && !dsd.empty(),"MP3 and DSF fixtures");
+        auto play=[&](int index,bool synced) {
+            const auto before=archives::cacheInfo();
+            app.playGroup(group->id,index);
+            until([&]{return !app.opening_ && app.player_.state().seconds>.05;},"start muted playback");
+            auto state=app.player_.state();
+            require(state.gain==0 && state.playing && state.canSeek && state.duration>5,"seekable full song");
+            until([&]{return !app.lyricLoading_ && app.g_.showingCover(app.lib_.current()->coverKey());},
+                  "current track art and lyrics");
+            require(app.lib_.current()==&group->items[index] && app.lyricTrack_==app.lib_.current()->path,
+                    "rapid switching keeps the correct metadata");
+            if (synced) require(app.lyrics_.timed && app.lyrics_.lines.size()>1 &&
+                                app.lyrics_.lines.back().ms>1000,"timed server lyrics in milliseconds");
+            const bool large=app.lib_.current()->path.extension()==L".dsf";
+            if (large) require(app.lyrics_.lines.empty(),"no stale lyrics on instrumental DSF");
+            for (double fraction:{.8,.15}) {
+                const double target=state.duration*fraction;
+                app.seek(target);
+                until([&]{auto now=app.player_.state();
+                    return now.playing && now.seconds>target+.08 && now.seconds<target+3;},
+                    "resume after forward and backward seek");
+            }
+            const auto after=archives::cacheInfo();
+            const auto size=app.lib_.current()->info.bytes;
+            require(after.bytes<=archives::cacheLimit && (!large || after.loaded-before.loaded<size/2),
+                    "bounded range reads for large files");
+            std::cout<<(large?"DSF":"MP3")<<" bytes="<<size<<" loaded="<<after.loaded-before.loaded
+                     <<" seconds="<<state.duration<<" lines="<<app.lyrics_.lines.size()<<std::endl;
+        };
+        play(longest,true);
+        const auto key=app.lib_.current()->coverKey();
+        const auto cached=covers::load(app.statePath_,key);
+        require(!cached.empty() && cached==app.g_.encoded_,"shared JPEG cache");
+        const auto manual=temp/L"test.lrc";
+        std::ofstream(manual)<<"[00:01.00]manual\n";
+        app.loadLyrics(manual);
+        until([&]{return !app.lyricLoading_;},"manual lyrics");
+        require(app.lyrics_.source==manual && app.lyrics_.lines.size()==1,"local override");
+        const auto local=temp/fs::path(app.lib_.current()->path.filename()).replace_extension(L".lrc");
+        std::ofstream(local)<<"[00:02.00]folder\n";
+        app.lib_.session.lyricFolders={temp};
+        app.loadLyrics(fs::path{});
+        until([&]{return !app.lyricLoading_;},"local folder lyrics");
+        require(app.lyrics_.source==local,"configured folders precede server lyrics");
+        app.lib_.session.lyricFolders.clear();
+        app.loadLyrics(fs::path{});
+        until([&]{return !app.lyricLoading_;},"automatic lyrics");
+        require(app.lyrics_.source.empty() && app.lyrics_.timed,"restore server lyrics");
+        app.toggleLyrics();
+        require(app.lyrics_.lines.empty() && !app.lyricLoading_,"hidden lyrics cancel the request");
+        app.toggleLyrics();
+        until([&]{return !app.lyricLoading_;},"reopened lyrics");
+        require(app.lyrics_.timed,"opening the lyrics area requests server lyrics");
+        if (other>=0 && other!=longest) play(other,false);
+        app.playGroup(group->id,longest);
+        for (int index:dsd) play(index,false);
+        app.stop();
+        app.playbackConnection_.reset();
+        group->select(longest);
+        app.updateCover();
+        until([&]{return !app.lyricLoading_ && app.g_.showingCover(key);},"offline cache restore");
+        require(app.lyrics_.lines.empty() && app.g_.encoded_==cached,"cached art without reopening stream");
+        require(app.lib_.save(app.statePath_),"save isolated collection");
+        Library restored;
+        require(restored.load(app.statePath_) && restored.current() && restored.current()->coverKey()==key,
+                "restore remote art after restart");
+        // Audit the whole fixture explicitly, outside the player. Normal
+        // browsing must not prefetch audio, lyrics or art for these rows.
+        size_t synced=0,images=0;
+        std::vector<float> block(PcmReader::blockBytes/sizeof(float));
+        for (const auto& song:group->items) {
+            if (navidrome::songLyrics(connection,song.path,{}).timed) ++synced;
+            if (!navidrome::coverArt(connection,song.path,{}).empty()) ++images;
+            auto source=navidrome::openStream(connection,song.path,{});
+            require(source.size==song.info.bytes,"original stream size");
+            PcmReader reader(song.path,{},source);
+            require(reader.read(block,{})>0,"decode first audio block");
+            reader.seek(reader.duration()*.8);
+            require(reader.read(block,{})>0,"decode after long seek");
+        }
+        std::cout<<"Collection: "<<files<<" streams, "<<dsd.size()<<" DSF, "<<synced
+                 <<" timed lyrics, "<<images<<" images"<<std::endl;
+        require(synced>=sidecars && images==files,"collection lyrics and artwork coverage");
+        app.playbackConnection_=std::make_shared<navidrome::Connection>(connection);
+        const auto destination=app.lib_.create(L"DSD").id;
+        ImportFilter formats;
+        formats.blocked=ImportFilter::type(L"file.mp3");
+        app.lib_.find(destination)->setFormats(formats);
+        app.rebuild();
+        auto addAll=[&](int target,bool artists) {
+            app.openPicker(target);
+            until([&]{return !picker.loading;},"open target picker");
+            browse({Control::navOpen});
+            if (artists) {
+                browse({Control::browseInto,0});
+                browse({Control::navSection,2});
+            }
+            const auto rows=picker.catalog->page.rows.size();
+            app.click({Control::navSelect});
+            require(picker.catalog->selectedCount()==rows,"select entire collection page");
+            app.click({Control::accept});
+            until([&]{return !picker.catalog || !picker.catalog->loading;},"batch add timed out");
+            require(!picker.catalog && !app.player_.active(),"collection import without playback");
+            return rows;
+        };
+        addAll(destination,false);
+        const auto* filtered=app.lib_.find(destination);
+        require(app.lib_.groups.size()==2 && filtered && filtered->size()==int(dsd.size()) &&
+                std::all_of(filtered->items.begin(),filtered->items.end(),[](const auto& t){
+                    return t.path.extension()==L".dsf";
+                }),"existing destination filters the library's tracks");
+        addAll(0,false);
+        require(app.lib_.groups.size()==3 && app.lib_.groups.back().size()==int(files) &&
+                !app.lib_.groups.back().manualOrder && app.lib_.groups.back().sorting==TrackSort{SortField::filename},
+                "a new collection uses the MyMusic filename order");
+        const auto artists=addAll(0,true);
+        require(app.lib_.groups.size()==3+artists,"one collection per checked artist");
+        std::set<fs::path> songs;
+        for (size_t i=3;i<app.lib_.groups.size();++i)
+            for (const auto& t:app.lib_.groups[i].items) songs.insert(t.path);
+        require(songs.size()==files,"selected artists span all fixture tracks");
+        std::cout<<"Verified "<<artists<<" artist collections and filtered library merge\n";
+        app.statePath_.clear();
+        SetWindowLongPtrW(app.window_,GWLP_USERDATA,0);
+    }
+    void catalog(const std::filesystem::path& dir,bool verifyAll,const std::filesystem::path& isolated) {
+        using enum Control;
+        using navidrome::Kind;
+        auto& picker=app.picker_;
+        auto& ui=app.ui_;
+        SetWindowLongPtrW(app.window_,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&app));
+        app.statePath_=dir/L"test.playlist";
+        app.lib_.session.directory=dir/L"server";
+        app.updateRows();
+        app.openPicker(0);
+        ULONGLONG applyTime{};
+        auto wait=[&] {
+            const auto deadline=GetTickCount64()+(picker.catalog && picker.catalog->importing>=0?180000:30000);
+            while (picker.catalog?picker.catalog->loading:picker.loading) {
+                require(GetTickCount64()<deadline,"catalog timeout");
+                const auto start=GetTickCount64();
+                app.imports_.deliver();
+                if (!picker.catalog) applyTime=GetTickCount64()-start;
+                Sleep(2);
+            }
+            if (picker.catalog && !picker.catalog->page.error.empty())
+                throw std::runtime_error(winrt::to_string(picker.catalog->page.error));
+        };
+        wait();
+        const auto local=picker.folder;
+        auto shot=[&](const wchar_t* path){render(path,856,604,Panel::picker,Session::defaultTheme);};
+        shot(L"navidrome-local.png");
+        auto button=app.catalogButton();
+        auto target=app.popupHit({button.cx(),button.cy()});
+        require(target.control==navOpen,"Navidrome in the add dialog");
+        app.click(target);
+        wait();
+        require(picker.catalog && !picker.catalog->settings,"test profile");
+        auto& v=*picker.catalog;
+        auto& rows=v.page.rows;
+        require(rows.size()==1 && rows.front().target==Kind::albums,"real library root");
+        auto checkRow=[&](int i) {
+            app.cursor_={ui.browser.left+17,ui.browser.top+(i+.5f)*Picker::rowHeight};
+            auto hit=app.popupHit(app.cursor_);
+            require(hit==Hit{browseEntry,i},"collection checkbox");
+            app.click(hit);
+        };
+        checkRow(0);
+        require(v.selectedCount()==1 && !v.loading,"library checkbox selects without browsing");
+        shot(L"navidrome-root.png");
+        auto openFirst=[&]{
+            const auto kind=picker.catalog->page.rows.front().target;
+            const float x=kind==Kind::song?ui.browser.left+88:ui.browser.right-32;
+            auto hit=app.popupHit({x,ui.browser.top+14});
+            require(hit==Hit{kind==Kind::song?browseEntry:browseInto,0},"first remote entry hit test");
+            app.cursor_={x,ui.browser.top+14};
+            app.click(hit);
+            wait();
+        };
+        app.popupKey(VK_RETURN);
+        wait();
+        require(rows.size()==navidrome::pageSize && v.page.more && v.page.total==5000 &&
+                rows[0].title==L"专辑 0001","first page of 5,000 albums");
+        shot(L"navidrome-albums.png");
+        const auto firstRow=app.popupHit({ui.browser.left+97,ui.browser.top+14});
+        require(firstRow==Hit{browseEntry,0},"album name selects like a folder");
+        app.click(firstRow);
+        require(v.selected==std::set<int>{0} && !v.loading && app.lib_.groups.empty(),"single click selects album only");
+        app.handle(WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(std::lround((ui.browser.left+97)*app.scale_),
+            std::lround((ui.browser.top+14)*app.scale_)));
+        wait();
+        require(v.location.kind==Kind::album && rows.size()==20 && v.selected.empty(),"double-click opens album");
+        app.popupKey(VK_BACK);
+        wait();
+        app.click(firstRow);
+        app.popupKey(VK_RETURN);
+        wait();
+        require(v.location.kind==Kind::album && v.selected.empty(),"Enter opens one album");
+        app.popupKey(VK_BACK);
+        wait();
+        app.click({navPage,2});
+        wait();
+        require(!v.page.more && rows.back().title==L"专辑 5000","last album page");
+        openFirst();
+        require(v.location.kind==Kind::album && rows.size()==20,"open an album");
+        shot(L"navidrome-album.png");
+        app.popupKey(VK_BACK);
+        wait();
+        require(v.location.offset==4800,"preserve page after navigating back");
+        app.click({navSection,2});
+        wait();
+        require(rows.size()==100 && rows[0].target==Kind::artist,"100 artists");
+        checkRow(0);
+        checkRow(2);
+        require(v.selected==std::set<int>{0,2} && !v.loading,"artist multi-select");
+        shot(L"navidrome-artists.png");
+        app.handle(WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(std::lround((ui.browser.left+97)*app.scale_),
+            std::lround((ui.browser.top+14)*app.scale_)));
+        wait();
+        require(rows.size()==50 && rows.front().target==Kind::album,"artist albums");
+        openFirst();
+        require(rows.size()==20 && rows.front().target==Kind::song,"artist album songs");
+        app.click({navSection,3});
+        wait();
+        require(rows.size()==navidrome::pageSize && v.page.more && v.page.total==100000,
+                "bounded page from 100,000 songs");
+        shot(L"navidrome-songs.png");
+        app.pickerSelect(3,false,false);
+        app.click({navPage,1});
+        wait();
+        require(v.selected.empty() && v.selectedCount()==1,"keep selection without retaining previous page");
+        app.pickerSelect(1,false,true);
+        app.click({navPage,-1});
+        wait();
+        require(v.selected==std::set<int>{3} && v.selectedCount()==2,"restore song check by ID");
+        app.click({navClearSelection});
+        require(v.selectedCount()==0,"clear all checked pages");
+        if (verifyAll) {
+            // Only the integration test tracks uniqueness across pages. The player
+            // retains one page regardless of the size of the music library.
+            std::vector<bool> found(100001);
+            int checked=0;
+            for (;;) {
+                require(rows.size()==navidrome::pageSize,"short song page");
+                for (const auto& song:rows) {
+                    require(song.title.starts_with(L"曲目 "),"test title");
+                    auto n=std::stoi(song.title.substr(3));
+                    require(n>0 && n<=100000 && !found[n],"missing or repeated song");
+                    found[n]=true;
+                    ++checked;
+                }
+                if (checked%10000==0) std::cout<<"Verified "<<checked<<" tracks"<<std::endl;
+                if (!v.page.more) break;
+                app.click({navPage,1});
+                wait();
+            }
+            require(checked==100000,"all songs accounted for");
+            app.click({navPage,-2});
+            wait();
+        }
+        app.click({navPage,0});
+        require(app.edit_,"page editor");
+        SetWindowTextW(app.edit_,L"500");
+        app.popupKey(VK_RETURN);
+        wait();
+        require(v.location.offset==99800 && !v.page.more && rows.size()==200,"last song page");
+        shot(L"navidrome-last.png");
+        app.click({navField,CatalogView::search});
+        SetWindowTextW(app.edit_,L"100000");
+        app.popupKey(VK_RETURN);
+        wait();
+        require(rows.size()==1 && rows.front().title==L"曲目 100000","server-side search");
+        shot(L"navidrome-search.png");
+        openFirst();
+        require(!app.player_.active() && app.lib_.groups.empty() && app.panel_==Panel::picker,
+                "selecting a row alone does not import or play");
+        app.click({navSection,3});
+        app.click({navSection,1});
+        wait();
+        require(v.page.total==5000 && rows[0].target==Kind::album,"superseded page discarded");
+        app.click({navSettings});
+        shot(L"navidrome-connection.png");
+        app.click({navField,CatalogView::secret});
+        require(app.edit_ && (GetWindowLongPtrW(app.edit_,GWL_STYLE)&ES_PASSWORD),"password is masked");
+        app.popupKey(VK_ESCAPE);
+        // Exercise opt-out on a disposable copy, never on the supplied server profile.
+        app.statePath_=isolated/L"unused.playlist";
+        require(navidrome::save(app.catalogProfile(),v.connection),"test profile copy");
+        app.click({navRemember});
+        app.click({navConnect});
+        wait();
+        require(!v.settings && !v.saved && !std::filesystem::exists(app.catalogProfile()),
+                "remember opt-out removes only the previous saved connection");
+        const auto connection=v.connection;
+        app.click({navLocal});
+        require(!picker.catalog && picker.folder==local && !app.lib_.groups.size(),"local directory restored");
+        app.openPanel(Panel::none);
+        app.lib_.volume=0;
+        auto albumList=[&](int destination=0) {
+            app.openPicker(destination);
+            wait();
+            app.click({navOpen});
+            wait();
+            openFirst();
+            require(picker.catalog->page.rows.front().target==Kind::album,"album browser");
+        };
+        auto firstAlbum=[&](int destination=0) {
+            albumList(destination);
+            openFirst();
+            require(picker.catalog->page.rows.size()==20,"first album tracks");
+        };
+        firstAlbum();
+        const auto entry=picker.catalog->page.rows.front();
+        const auto path=navidrome::reference(navidrome::origin(connection),entry);
+        require(entry.suffix==L"mp3" && entry.size>0 && entry.sampleRate==22050 &&
+                navidrome::validReference(path),"raw stream ID and metadata");
+        {
+            const auto source=navidrome::openStream(connection,path,{});
+            require(source.size==entry.size,"real Navidrome original size");
+            PcmReader audio(path,{},source);
+            std::vector<float> block(PcmReader::blockBytes/sizeof(float));
+            require(audio.rate()==22050 && audio.read(block,{})>0,"decode remote MP3");
+            audio.seek(.5);
+            require(audio.read(block,{})>0,"seek and decode from remote MP3");
+        }
+        const auto albumHit=app.popupHit({ui.currentBtn.cx(),ui.currentBtn.cy()});
+        require(albumHit==Hit{browseCurrent},"current album button hit");
+        app.click(albumHit);
+        require(app.panel_==Panel::none && !app.player_.active() && app.lib_.groups.size()==1 &&
+                app.lib_.groups.front().size()==20 && app.lib_.groups.front().items[0].path==path &&
+                app.lib_.groups.front().items[19].displayName()==L"曲目 000020","whole album, no autoplay");
+        const auto album=app.lib_.groups.front().id;
+        albumList();
+        app.click({browseEntry,0});
+        app.click({accept});
+        wait();
+        require(app.lib_.groups.size()==1 && app.lib_.groups.front().size()==20,"same album import deduplicated");
+        auto playing=[&] {
+            const auto until=GetTickCount64()+15000;
+            while (app.opening_ && GetTickCount64()<until) {
+                MSG msg{};
+                while (PeekMessageW(&msg,app.window_,Player::opened,Player::failed,PM_REMOVE)) {
+                    if (msg.message==Player::failed)
+                        std::cerr<<"playback failed: "<<std::hex<<unsigned(msg.lParam)<<std::dec<<"\n";
+                    DispatchMessageW(&msg);
+                }
+                Sleep(2);
+            }
+            const auto state=app.player_.state();
+            require(!app.opening_ && !app.error_ && state.playing && state.canSeek && state.duration>.5,
+                    "automatic playback of selected song");
+            app.seek(.5);
+            require(app.playback_.seconds==.5,"remote player seek");
+        };
+        firstAlbum();
+        openFirst();
+        app.notice_.clear();
+        shot(L"navidrome-selected.png");
+        const auto songHit=app.popupHit({ui.acceptBtn.cx(),ui.acceptBtn.cy()});
+        require(songHit==Hit{accept},"shared confirm selection button");
+        app.click(songHit);
+        playing();
+        require(app.lib_.groups.size()==2 && app.lib_.activeId==app.lib_.defaultId &&
+                app.lib_.current()->path==path && app.lib_.current()->info.bytes==entry.size,
+                "song added to default album, separate from whole album");
+        app.stop();
+        firstAlbum(album);
+        app.click({browseEntry,4});
+        app.popupKey(VK_RETURN);
+        playing();
+        require(app.lib_.activeId==album && app.lib_.active()->size()==20 && app.lib_.active()->current==4,
+                "target album duplicate starts existing track");
+        app.step(1);
+        playing();
+        require(app.lib_.active()->current==5,"next remote song");
+        app.step(-1);
+        playing();
+        require(app.lib_.active()->current==4,"previous remote song");
+        app.stop();
+        firstAlbum(album);
+        shot(L"navidrome-target.png");
+        app.click({browseEntry,2});
+        app.handle(WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(std::lround((ui.browser.left+115)*app.scale_),
+            std::lround((ui.browser.top+Picker::rowHeight*2.5f)*app.scale_)));
+        playing();
+        require(app.lib_.active()->current==2,"double click remote song");
+        app.stop();
+        firstAlbum(app.lib_.defaultId);
+        app.click({navSelect});
+        app.click({accept});
+        playing();
+        require(app.lib_.active()->size()==20 && app.lib_.current()->path==path,"select page with duplicates");
+        app.stop();
+        require(app.lib_.save(app.statePath_),"save remote album references");
+        Library restored;
+        require(restored.load(app.statePath_) && restored.groups.size()==2 && restored.current() &&
+                restored.current()->displayName()==entry.title && restored.current()->remote() &&
+                restored.current()->path==path && restored.current()->access==TrackAccess::cacheOnly,
+                "reopen playlist with remote title and account");
+        app.playbackConnection_.reset();
+        app.openCurrent(true);
+        require(app.error_ && !app.player_.active(),"forgotten connection cannot play");
+        require(navidrome::save(app.catalogProfile(),connection),"save isolated profile for reconnect");
+        app.playGroup(album,1);
+        playing();
+        app.stop();
+        albumList();
+        checkRow(1);
+        checkRow(2);
+        app.click({accept});
+        require(picker.catalog && picker.catalog->importing==0,"album batch requested");
+        app.click({cancel});
+        albumList();
+        require(app.lib_.groups.size()==2,"cancelled batch cannot add albums to another picker");
+        checkRow(1);
+        checkRow(2);
+        const auto validId=picker.catalog->page.rows[2].id;
+        picker.catalog->page.rows[2].id=L"absent-test-album";
+        app.click({accept});
+        wait();
+        require(picker.catalog && !picker.catalog->notice.empty() && picker.catalog->selected.size()==2 &&
+                app.lib_.groups.size()==2,"failed second lookup retains selection and imports nothing");
+        picker.catalog->page.rows[2].id=validId;
+        checkRow(2);
+        checkRow(2);
+        app.notice_.clear();
+        shot(L"navidrome-multiple.png");
+        app.popupKey(VK_RETURN);
+        wait();
+        require(!picker.catalog && app.lib_.groups.size()==4 && app.lib_.groups[2].name==L"专辑 0002" &&
+                app.lib_.groups[3].name==L"专辑 0003" && app.lib_.groups[2].size()==20 &&
+                app.lib_.groups[3].size()==20 && !app.player_.active(),"separate albums with no autoplay");
+        albumList(album);
+        checkRow(2);
+        checkRow(1);
+        app.click({accept});
+        wait();
+        require(!picker.catalog && app.lib_.groups.size()==4 && app.lib_.find(album)->size()==60 &&
+                app.lib_.find(album)->items[20].displayName()==L"曲目 000021" &&
+                app.lib_.find(album)->items[59].displayName()==L"曲目 000060" && !app.player_.active(),
+                "merge into destination in catalog order with no autoplay");
+        albumList();
+        checkRow(3);
+        app.click({navPage,1});
+        wait();
+        checkRow(0);
+        app.click({navPage,-1});
+        wait();
+        require(picker.catalog->selected==std::set<int>{3} && picker.catalog->selectedCount()==2,
+                "selection preserved on round trip between album pages");
+        app.notice_.clear();
+        shot(L"navidrome-across-pages.png");
+        app.click({accept});
+        wait();
+        require(!picker.catalog && app.lib_.groups.size()==6 && app.lib_.groups[4].name==L"专辑 0004" &&
+                app.lib_.groups[5].name==L"专辑 0201" && !app.player_.active(),"one confirmation imports both pages");
+        if (verifyAll) {
+            albumList();
+            app.click({navPage,2});
+            wait();
+            {
+                TestKeyboard ctrl(MOD_CONTROL);
+                app.popupKey('A');
+            }
+            require(picker.catalog->selectedCount()==navidrome::pageSize,"select only the last album page");
+            const auto start=GetTickCount64();
+            app.click({accept});
+            wait();
+            require(!picker.catalog && app.lib_.groups.size()==206 && !app.player_.active(),
+                    "whole page imports 200 albums without playing");
+            for (int i=0;i<200;++i) {
+                const auto& group=app.lib_.groups[6+i];
+                require(group.name==L"专辑 "+std::to_wstring(4801+i) && group.size()==20 &&
+                        group.items.front().displayName()==std::format(L"曲目 {:06}",96001+20*i),
+                        "batch album order, track count and first title");
+            }
+            std::cout<<"Imported 200 albums / 4000 songs in "<<GetTickCount64()-start<<" ms\n";
+        }
+        auto artistList=[&](int destination=0) {
+            albumList(destination);
+            app.click({navSection,2});
+            wait();
+            checkRow(1);
+            checkRow(0);
+        };
+        const auto before=app.lib_.groups.size();
+        artistList();
+        auto& selectedArtists=picker.catalog->page.rows;
+        const auto secondId=selectedArtists[1].id;
+        selectedArtists[1].id=L"absent-test-artist";
+        app.click({accept});
+        wait();
+        require(picker.catalog && !picker.catalog->notice.empty() && picker.catalog->selectedCount()==2 &&
+                app.lib_.groups.size()==before,"bad second artist leaves both selections and no partial result");
+        selectedArtists[1].id=secondId;
+        app.popupKey(VK_RETURN);
+        wait();
+        require(!picker.catalog && app.lib_.groups.size()==before+2 && !app.player_.active(),
+                "two checked artists create two collections without playback");
+        for (size_t i=0;i<2;++i) {
+            const auto& list=app.lib_.groups[before+i];
+            require(list.name==std::format(L"歌手 {:03}",i+1) && list.size()==1000 && !list.catalogKey.empty() &&
+                    std::all_of(list.items.begin(),list.items.end(),[&](const Track& t) {
+                        return t.artist==list.name && t.hasAlbum() && t.remote();
+                    }),"each artist keeps tracks and tags from all 50 albums in its own collection");
+        }
+        const int artistId=app.lib_.groups[before].id;
+        app.lib_.groups[before].name=L"本地改名";
+        require(app.lib_.save(app.statePath_),"save named collection identities");
+        Library saved;
+        require(saved.load(app.statePath_) && saved.groups[before].catalogKey==app.lib_.groups[before].catalogKey,
+                "collection identity survives playlist reload");
+        artistList();
+        app.click({accept});
+        wait();
+        require(!picker.catalog && app.lib_.groups.size()==before+2 && app.lib_.find(artistId)->size()==1000 &&
+                app.lib_.find(artistId)->name==L"本地改名","reimport reuses the renamed artist");
+        artistList(artistId);
+        app.notice_.clear();
+        shot(L"navidrome-artist-target.png");
+        app.click({accept});
+        wait();
+        require(!picker.catalog && app.lib_.groups.size()==before+2 && app.lib_.find(artistId)->size()==2000 &&
+                app.lib_.groups[before+1].size()==1000 && !app.player_.active(),
+                "two artists flatten into the destination as deduplicated individual tracks");
+        auto checkLibrary=[&] {
+            app.openPicker(0);
+            wait();
+            app.click({navOpen});
+            wait();
+            require(picker.catalog && picker.catalog->location.kind==Kind::libraries,"library picker");
+            checkRow(0);
+            app.click({accept});
+        };
+        checkLibrary();
+        require(picker.catalog && picker.catalog->importing==0,"start whole library");
+        app.popupKey(VK_ESCAPE);
+        require(!picker.catalog && app.lib_.groups.size()==before+2,"cancel whole library before applying");
+        if (verifyAll) {
+            const auto start=GetTickCount64();
+            checkLibrary();
+            wait();
+            require(!picker.catalog && app.lib_.groups.size()==before+3 && !app.player_.active(),
+                    "one library creates exactly one additional collection");
+            const auto& imported=app.lib_.groups.back();
+            require(imported.name==L"Music Library" && imported.size()==100000 &&
+                    !imported.manualOrder && imported.sorting==TrackSort{SortField::filename} &&
+                    imported.items.front().displayName()==L"曲目 000001" &&
+                    imported.items.back().displayName()==L"曲目 100000","complete paged library in filename order");
+            std::cout<<"Whole library: 5000 albums / 100000 songs in one collection in "
+                     <<GetTickCount64()-start<<" ms; final UI update "<<applyTime<<" ms\n";
+        }
+        app.statePath_.clear();
+        SetWindowLongPtrW(app.window_,GWLP_USERDATA,0);
+        std::cout<<"Live Navidrome: 100 artists, 5000 albums, 100000 songs. Page 500, search, album/song "
+                   "import, multiselect, cancellation, rollback, merge, deduplication, raw MP3 decoding, player, seek and reconnect passed.\n";
+    }
     void run(const std::filesystem::path& file) {
         require(!app.palette().dark() && std::wstring_view(app.palette().name)==L"湖水蓝" &&
                 app.lib_.session.spectrumStyle==spectrum::Style::mirror,"lake blue and mirrored spectrum on first use");
@@ -4087,9 +4792,10 @@ public:
         require(app.hit({idle.cx(),idle.cy()})==Hit{Control::visualizer},"idle spectrum can be opened");
         auto& lib=app.lib_;
         auto& music=lib.create(L"夜航 · 纯音乐");
-        music.append({file,L"夏日来信.mp3",L"Midnight Waves.m4a",L"雨落山间.flac"});
+        const int sample=music.append({file,L"夏日来信.mp3",L"Midnight Waves.m4a",L"雨落山间.flac"});
+        music.select(sample);
         lib.activeId=music.id;
-        app.requestDetails(music.id,0);
+        app.requestDetails(music.id,sample);
         for (int i=0;i<250 && !lib.current()->info.bytes;++i) {
             Sleep(20);
             app.imports_.deliver();
@@ -4105,9 +4811,9 @@ public:
             item.duration=188;
             item.info={8048576,320000,44100,2,16};
         }
-        music.items[0].title=L"风吹过的夏天";
-        music.items[0].info={32800000,1067000,48000,2,24};
-        music.items[0].path=L"风吹过的夏天.flac";
+        track->title=L"风吹过的夏天";
+        track->info={32800000,1067000,48000,2,24};
+        track->path=L"风吹过的夏天.flac";
         auto& voice=lib.create(L"播客与有声书");
         voice.expanded=false;
         voice.append({L"第二章.wav",L"好久不见.mp3"});
@@ -4583,7 +5289,7 @@ static LRESULT CALLBACK offscreenProc(HWND hwnd,UINT message,WPARAM wParam,LPARA
     return playerWindowProc(hwnd,message,wParam,lParam);
 }
 
-int main() {
+int wmain(int argc,wchar_t** argv) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSEXW wc{sizeof(wc)};
@@ -4600,13 +5306,24 @@ int main() {
     const auto file=std::filesystem::temp_directory_path()/std::format(L"MyMusic-metadata-{}-{}.wav",
         GetCurrentProcessId(),GetTickCount64());
     if (std::filesystem::exists(file)) return 2;
+    std::filesystem::path testDir;
     try {
         require(GetPropW(hwnd,L"NonRudeHWND")==reinterpret_cast<HANDLE>(TRUE),
                 "the shell must know this is a normal player before the first show");
         makeWave(file);
         {
             ViewTest test(hwnd,wc);
-            test.run(file);
+            const std::wstring_view option=argc==3?argv[1]:L"";
+            if (option==L"--navidrome" || option==L"--navidrome-full" || option==L"--navidrome-collection" ||
+                option==L"--navidrome-libraries") {
+                const auto temp=file.parent_path()/(file.stem().wstring()+L"-catalog");
+                require(std::filesystem::create_directory(temp),"create unique test directory");
+                testDir=temp;
+                const auto dir=std::filesystem::absolute(argv[2]);
+                if (option==L"--navidrome-libraries") test.libraries(dir,temp);
+                else if (option==L"--navidrome-collection") test.collection(dir,temp);
+                else test.catalog(dir,option==L"--navidrome-full",temp);
+            } else test.run(file);
         }
         require(GetClassLongPtrW(hwnd,GCLP_HICON)==reinterpret_cast<ULONG_PTR>(wc.hIcon) &&
                 GetClassLongPtrW(hwnd,GCLP_HICONSM)==reinterpret_cast<ULONG_PTR>(wc.hIconSm),
@@ -4620,6 +5337,8 @@ int main() {
     }
     std::error_code ec;
     std::filesystem::remove(file,ec);
+    if (!testDir.empty() && testDir.parent_path()==file.parent_path())
+        std::filesystem::remove_all(testDir,ec);
     DestroyWindow(hwnd);
     winrt::uninit_apartment();
     return result;

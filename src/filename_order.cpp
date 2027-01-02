@@ -116,8 +116,8 @@ Key filenameKey(Text stem) {
     return key;
 }
 
-bool textLess(const std::wstring& a,const std::wstring& b) {
-    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_LESS_THAN;
+bool textLess(Text a,Text b) {
+    return CompareStringOrdinal(a.data(),int(a.size()),b.data(),int(b.size()),TRUE)==CSTR_LESS_THAN;
 }
 }
 
@@ -141,9 +141,10 @@ int Playlist::sortBy(TrackSort order,int target) {
     };
     switch (order.field) {
     case SortField::filename: {
-        std::vector<std::wstring> names;
+        // Only indices move until this block ends, so no filename copies are needed.
+        std::vector<Text> names;
         names.reserve(items.size());
-        for (const auto& t:items) names.push_back(t.displayName());
+        for (const auto& t:items) names.push_back(t.nameView());
         arrange([&](int a,int b){return textLess(names[a],names[b]);},[&](int i){return names[i].empty();});
         break;
     }

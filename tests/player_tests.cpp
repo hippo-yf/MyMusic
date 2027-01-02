@@ -157,6 +157,7 @@ static void testList(const fs::path& dir) {
     lib.theme = 2;
     lib.recursive = false;
     auto& firstGroup = lib.create(L"收藏 音乐");
+    firstGroup.sortBy({SortField::chapter});
     firstGroup.append(batch);
     expect(firstGroup.items.front().path==first && firstGroup.items.back().path.filename()==L"test.WAV",
            "numbered file before the unnumbered one irrespective of directory order");
@@ -352,8 +353,14 @@ static void testSortRules(const fs::path& dir) {
 
 static void testFilenameOrder(const fs::path& dir) {
     testSortRules(dir);
+    Playlist alpha;
+    const auto targetIndex=alpha.append({dir/L"B.wav",dir/L"a2.mp3",dir/L"A10.flac"});
+    expect(alpha.sorting==TrackSort{SortField::filename} && !alpha.manualOrder && targetIndex==2 &&
+           alpha.items[0].nameView()==L"A10" && alpha.items[1].nameView()==L"a2" &&
+           alpha.items[2].nameView()==L"B","default filename order ignores case and compares digits as text");
     auto ordered=[](const Paths& input, const Paths& expected) {
         Playlist list;
+        list.sortBy({SortField::chapter});
         list.append(input);
         Paths result;
         for (const auto& item:list.items) result.push_back(item.path);
@@ -377,6 +384,7 @@ static void testFilenameOrder(const fs::path& dir) {
     const auto a=dir/L"第1-集.wav", b=dir/L"第二集.mp3", c=dir/L"第十集.wav";
     Library lib;
     auto& group=lib.create(L"按文件名播放");
+    group.sortBy({SortField::chapter});
     lib.activeId=group.id;
     group.append({c});
     group.items[0].title=L"第一集"; // A tag must not override the filename.
@@ -422,6 +430,7 @@ static void testMoves(const fs::path& dir) {
     makeWave(a);
     makeWave(b);
     makeWave(song);
+    lib.defaultAlbum().sortBy({SortField::chapter});
     lib.defaultAlbum().append({dir/L"1.wav",song,dir/L"10.wav"});
     lib.defaultAlbum().select(1);
     lib.activeId=loose;
@@ -467,7 +476,7 @@ static void testMoves(const fs::path& dir) {
            "restore order, active track and folder exclusions after restart");
     expect(copy.active()->advance(1,true) && copy.current()->path==newer &&
            copy.active()->advance(-1) && copy.current()->path==song,"playback follows manual order");
-    copy.active()->sortByFilename();
+    copy.active()->sortBy({SortField::chapter});
     expect(!copy.active()->manualOrder && copy.active()->items.front().path==newer &&
            copy.current()->path==song,"restore numeric order without losing selection");
     expect(copy.move({first,0},{second,0})==Row{second,0} && !copy.active()->excluded.contains(a) &&

@@ -17,6 +17,7 @@ void Monitor::follow(const Library& library) {
         std::set<std::filesystem::path,PathLess> images;
         fs::path lastArchive;
         auto add=[&](const Track& track) {
+            if (track.remote()) return;
             const bool external=track.part && cue::isSheet(track.part->sheet);
             // The playlist already represents both positive and negative
             // embedded-index probes for previously scanned FLAC/APE files.

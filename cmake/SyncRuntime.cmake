@@ -10,9 +10,9 @@ file(COPY_FILE "${root}/README.md" "${BIN_DIR}/README.md" ONLY_IF_DIFFERENT)
 
 file(MAKE_DIRECTORY "${BIN_DIR}/docs" "${BIN_DIR}/artwork")
 file(COPY_FILE "${root}/third_party/7zip/7z.dll" "${BIN_DIR}/7z.dll" ONLY_IF_DIFFERENT)
-foreach(asset IN ITEMS LICENSE docs/guide.md docs/performance.md docs/MonkeyAudio-LICENSE.txt docs/7-Zip.txt docs/zlib.txt
+foreach(asset IN ITEMS LICENSE docs/guide.md docs/navidrome.md docs/performance.md docs/MonkeyAudio-LICENSE.txt docs/7-Zip.txt docs/zlib.txt
                        artwork/mymusic.png artwork/封面2.png artwork/screenshot.png
-                       artwork/mini.png artwork/equalizer.png artwork/themes.png)
+                       artwork/mini.png artwork/equalizer.png artwork/themes.png artwork/navidrome.png)
     file(COPY_FILE "${root}/${asset}" "${BIN_DIR}/${asset}" ONLY_IF_DIFFERENT)
 endforeach()
 

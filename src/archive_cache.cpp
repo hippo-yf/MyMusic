@@ -7,7 +7,6 @@
 
 namespace archives {
 namespace {
-constexpr size_t pageSize=256u<<10;
 static_assert(cacheLimit%pageSize==0);
 
 struct Page {
@@ -135,12 +134,14 @@ class Reader {
     uint64_t skip{};
     bool mp3{},lyric{};
     std::unique_ptr<Source> source;
+    bool external{};
     std::shared_ptr<SolidCursor> cursor;
 
     void decode(uint64_t start,Page& page,DWORD bytes) {
         auto* data=page.data.get();
         page.badPrefix=false;
         if (!cursor) {
+            if (!source && external) throw E_FAIL;
             if (!source) source=openSource(root,*index,member,stop);
             source->read(start,data,bytes);
             return;
@@ -193,9 +194,15 @@ public:
         }
         ++cache.readers;
     }
+    Reader(InputSource stream,uint64_t size,std::stop_token token)
+        :Reader({},std::make_shared<Index>(),Member{0,size},token,false) {
+        external=true;
+        source=std::move(stream);
+    }
     ~Reader() {
         std::lock_guard guard(cache.mutex);
         if (!--cache.readers) cache.pages.clear();
+        else if (external) std::erase_if(cache.pages,[&](const Page& p){return p.index.lock()==index;});
     }
 
     DWORD copy(uint64_t pos,BYTE* dest,DWORD count) {
@@ -289,6 +296,10 @@ public:
         return n;
     }
 };
+
+std::shared_ptr<Reader> pagedSource(InputSource source,uint64_t size,std::stop_token stop) {
+    return std::make_shared<Reader>(std::move(source),size,stop);
+}
 
 std::shared_ptr<Reader> open(const Path& path,FileStamp& stamp,std::stop_token stop) try {
     auto root=container(path);

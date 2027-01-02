@@ -874,7 +874,11 @@ void App::drawOverlay(bool onFloating) {
     case sourceAdd: tip=L"添加文件夹、压缩包或单曲";break;
     case sourceEdit: case sourceRemove: case sourceRecursive:
         tip=c==sourceRemove?L"从专辑移除来源，保留磁盘文件":c==sourceRecursive?L"包含子文件夹":L"替换来源";
-        if (hover_.index>=0 && hover_.index<int(popup_.sources.size())) detail=popup_.sources[hover_.index].path.native();
+        if (hover_.index>=0 && hover_.index<int(popup_.sources.size())) {
+            const auto& source=popup_.sources[hover_.index];
+            detail=source.remoteTitle.empty()?source.path.native():L"Navidrome  ·  "+source.remoteTitle;
+            if (c==sourceRemove && !source.remoteTitle.empty()) tip=L"仅从本地专辑中移除";
+        }
         break;
     case listTab: tip=L"右键设置播放列表显示"; break;
     case listSetting:
@@ -938,7 +942,10 @@ void App::drawOverlay(bool onFloating) {
     case details: tip=L"查看音频信息"; break;
     case lyricMenu:
         tip=L"歌词选项";
-        if (!lyrics_.lines.empty()) tip+=lyrics_.source.empty()?L" · 内嵌歌词":L" · "+lyrics_.source.filename().wstring();
+        if (!lyrics_.lines.empty()) {
+            if (!lyrics_.source.empty()) tip+=L" · "+lyrics_.source.filename().wstring();
+            else tip+=navidrome::remote(lyricTrack_)?L" · Navidrome":L" · 内嵌歌词";
+        }
         break;
     case lyric:
         if (ui_.sideLyrics) break;
@@ -1019,8 +1026,10 @@ void App::drawOverlay(bool onFloating) {
     case row:
         if (showNameTip_ && hover_.index>=0 && hover_.index<static_cast<int>(rows_.size())) {
             auto entry=rows_[hover_.index];
-            if (auto list=lib_.find(entry.group);list && list->valid(entry.track))
-                tip=list->items[entry.track].path.filename().native();
+            if (auto list=lib_.find(entry.group);list && list->valid(entry.track)) {
+                const auto& song=list->items[entry.track];
+                tip=song.remote()?song.title+song.path.extension().native():song.path.filename().native();
+            }
         }
         if (!tip.empty()) {
             const float limit=std::min(640.f,ui_.width-44);

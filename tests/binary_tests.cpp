@@ -551,6 +551,25 @@ void previousRelease(const fs::path& dir) {
     require(lib.save(path) && contents(path)==original,"resetting new settings restores the exact 1.4.1 file");
 }
 
+void albumSortDefaults(const fs::path& dir) {
+    const auto path=dir/L"sort.playlist";
+    const auto two=dir/L"A2.wav",ten=dir/L"A10.wav",eleven=dir/L"A11.wav";
+    Library lib,copy;
+    lib.defaultAlbum().append({two,ten});
+    auto& numbered=lib.create(L"数字章节");
+    require(numbered.sorting==TrackSort{SortField::filename},"new named albums use alphabetical order");
+    numbered.sortBy({SortField::chapter});
+    numbered.append({ten,two});
+    require(lib.save(path) && copy.load(path) && copy.groups.size()==2,"save both filename rules");
+    auto& alpha=copy.defaultAlbum();
+    auto& numeric=copy.groups.back();
+    require(alpha.sorting==TrackSort{SortField::filename} && alpha.items.front().path==ten &&
+            numeric.sorting==TrackSort{SortField::chapter} && numeric.items.front().path==two,
+            "new alphabetical and legacy implicit numeric orders survive restart");
+    require(alpha.append({eleven})==1 && numeric.append({eleven})==2,
+            "new tracks follow each album's stored sort rule");
+}
+
 void albumBookmarks(const fs::path& dir) {
     Library lib;
     const auto one=dir/L"01.wav",two=dir/L"02.wav",three=dir/L"03.wav";
@@ -668,7 +687,7 @@ int main() {
     auto dir=fs::temp_directory_path()/(L"MyMusic-storage-"+std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(dir)) return 2;
     int result=0;
-    try { upgrade(dir); migrateBinary(dir); previousRelease(dir); large(dir); customFrequencies(dir); spectrumShape(dir); playerLayout(dir); albumBookmarks(dir); damage(dir); }
+    try { upgrade(dir); migrateBinary(dir); previousRelease(dir); large(dir); customFrequencies(dir); spectrumShape(dir); playerLayout(dir); albumSortDefaults(dir); albumBookmarks(dir); damage(dir); }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; result=1; }
     fs::remove_all(dir);
     winrt::uninit_apartment();

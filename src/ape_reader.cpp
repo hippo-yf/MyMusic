@@ -23,7 +23,7 @@ class MemberIO final : public APE::IAPEIO {
     media_file::File file;
     Offset position{};
 public:
-    MemberIO(const std::filesystem::path& path,std::stop_token stop):file(path,stop) {
+    MemberIO(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote):file(path,stop,remote) {
         if (!file.archive) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
     }
     int Read(void* data,Offset count,Offset* read) override {
@@ -52,11 +52,11 @@ public:
     int SetEOF() override {return APE_ERROR_UNDEFINED;}
     unsigned char* GetBuffer(int*) override {return nullptr;}
 };
-File open(const std::filesystem::path& path,std::stop_token stop={}) {
+File open(const std::filesystem::path& path,std::stop_token stop={},const media_file::Remote& remote={}) {
     int error{};
     File file;
-    if (archives::inside(path)) {
-        auto input=std::make_shared<MemberIO>(path,stop);
+    if (remote || archives::inside(path)) {
+        auto input=std::make_shared<MemberIO>(path,stop,remote);
         file.reset(CreateIAPEDecompressEx(input.get(),&error),[input](auto* p){delete p;});
     } else file.reset(CreateIAPEDecompress(path.c_str(),&error,true,false,false));
     if (!file || error) winrt::throw_hresult(MF_E_INVALID_FILE_FORMAT);
@@ -114,7 +114,7 @@ std::vector<unsigned char> picture(const std::filesystem::path& path,std::stop_t
     return {};
 }
 
-Decoder::Decoder(const std::filesystem::path& path,std::stop_token stop):file_(open(path,stop)) {
+Decoder::Decoder(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote):file_(open(path,stop,remote)) {
     rate_=unsigned(file_->GetInfo(Info::APE_INFO_SAMPLE_RATE));
     bits_=unsigned(file_->GetInfo(Info::APE_INFO_BITS_PER_SAMPLE));
     channels_=unsigned(file_->GetInfo(Info::APE_INFO_CHANNELS));

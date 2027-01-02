@@ -1,4 +1,5 @@
 #include "library.h"
+#include "navidrome.h"
 #include "archive.h"
 #include "seek_index.h"
 #include <windows.h>
@@ -15,6 +16,7 @@
 #include <map>
 #include <random>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
@@ -387,6 +389,40 @@ int Playlist::appendCue(const cue::Songs& songs) {
     return first<0?-1:applyOrder(first);
 }
 
+bool Track::remote() const {return navidrome::remote(path);}
+
+int Playlist::appendRemote(std::vector<Track> tracks) {
+    const int before=size();
+    int firstAdded=-1;
+    std::vector<size_t> keep;
+    keep.reserve(tracks.size());
+    {
+        // Remote IDs are canonical lowercase ASCII. Borrow their strings until
+        // the deduplication pass ends, before moving either vector.
+        std::unordered_map<std::wstring_view,int> known;
+        known.reserve(items.size()+tracks.size());
+        for (int i=0;i<before;++i) if (items[i].remote()) known.emplace(items[i].path.native(),i);
+        for (size_t i=0;i<tracks.size();++i) {
+            auto& track=tracks[i];
+            if (!navidrome::validReference(track.path) || !isAudio(track.path) ||
+                (formats.active() && !formats.allows(track.path))) continue;
+            auto [it,added]=known.try_emplace(track.path.native(),before+int(keep.size()));
+            if (firstAdded<0) firstAdded=it->second;
+            if (!added) continue;
+            track.direct=track.cached=track.coverKnown=true;
+            track.access=TrackAccess::cacheOnly;
+            keep.push_back(i);
+        }
+    }
+    if (keep.empty()) return firstAdded;
+    if (items.empty() && keep.size()==tracks.size()) items=std::move(tracks);
+    else {
+        items.reserve(items.size()+keep.size());
+        for (auto i:keep) items.push_back(std::move(tracks[i]));
+    }
+    return applyOrder(firstAdded);
+}
+
 int Playlist::append(const Paths& paths) {
     std::map<fs::path, int, PathLess> known;
     for (int i = 0; i < size(); ++i) known.emplace(items[i].path, i);
@@ -547,6 +583,7 @@ Track Playlist::remove(int index,bool reordering) {
 }
 
 void Playlist::clear() {
+    catalogKey.clear();
     manualOrder=folderName=false;
     canRestoreOrder_=false;
     sorting={};
@@ -832,7 +869,10 @@ std::vector<AlbumSource> Playlist::sources(std::vector<FolderTotals>* totals) co
         if (linked && !t.direct) return;
         const auto& path=sourcePath(t);
         auto [it,added]=singles.try_emplace(path,result.size());
-        if (added) result.push_back({path});
+        if (added) {
+            result.push_back({path});
+            if (t.remote()) result.back().remoteTitle=t.title;
+        }
         if (visible) ++result[it->second].songs;
     };
     for (const auto& track:items) count(track,true);
@@ -967,6 +1007,7 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
     skippedArchives_=!snapshot.skippedArchives.empty();
     fs::path lastArchive;
     auto unchanged=[&](const fs::path& path) {
+        if (navidrome::remote(path)) return true;
         return !snapshot.unchangedArchives.empty() && archives::inside(path,&lastArchive) &&
                snapshot.unchangedArchives.contains(lastArchive);
     };
@@ -1250,6 +1291,7 @@ bool Library::loadText(std::istream& in,const fs::path& file) {
         reading=nullptr;
         // The saved index refers to the original file order, including on upgrade.
         list.current=selected;
+        list.sorting={SortField::chapter}; // Legacy text playlists predate per-album sort rules.
         if (v3) list.applyOrder();
         else {
             list.append(oldPaths);
@@ -1441,7 +1483,21 @@ bool Library::hasScanCache() const {
     return false;
 }
 
+bool Library::hasRemote() const {
+    for (const auto& list:groups) {
+        for (const auto& track:list.items) if (track.remote()) return true;
+        for (const auto& hidden:list.filteredOut) if (hidden.track.remote()) return true;
+    }
+    return false;
+}
+
+bool Library::hasRemoteCollections() const {
+    return std::any_of(groups.begin(),groups.end(),[](const Playlist& list){return !list.catalogKey.empty();});
+}
+
 Library::PlaylistEncoding Library::playlistEncoding() const {
+    if (hasRemoteCollections()) return PlaylistEncoding::remoteCollections;
+    if (hasRemote()) return PlaylistEncoding::remoteTracks;
     if (hasScanCache()) return PlaylistEncoding::scanCache;
     if (hasSourceOptions()) return PlaylistEncoding::sourceOptions;
     if (session.display.compactHeight()) return PlaylistEncoding::compactHeight;

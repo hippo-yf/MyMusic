@@ -136,7 +136,7 @@ inline float finalSample(const Filters& f,const float* mid) {
 }
 }
 
-Decoder::Decoder(const std::filesystem::path& path,std::stop_token stop):source_(path,stop) {
+Decoder::Decoder(const std::filesystem::path& path,std::stop_token stop,const media_file::Remote& remote):source_(path,stop,remote) {
     stride_=source_.info().rate/(pcmRate*8); // 4, 8, 16
     // Back-propagate the centered filter supports to the original byte grid.
     // A seek and a sequential read therefore have identical context and phase.

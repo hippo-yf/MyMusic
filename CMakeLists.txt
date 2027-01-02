@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.6.3 LANGUAGES C CXX RC)
+project(MyMusic VERSION 1.7.0 LANGUAGES C CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -23,7 +23,9 @@ add_custom_target(archive_runtime
     VERBATIM)
 add_library(music_core STATIC src/player.cpp src/sound.cpp src/spectrum.cpp src/library.cpp src/playlist_binary.cpp src/cover_cache.cpp src/cover_image.cpp src/filename_order.cpp src/playlist_move.cpp src/levels.cpp src/pcm_reader.cpp src/seek_index.cpp src/names.cpp)
 add_dependencies(music_core archive_runtime)
-target_sources(music_core PRIVATE src/archive.cpp src/archive_cache.cpp src/archive_formats.cpp src/media_file.cpp)
+target_sources(music_core PRIVATE src/archive.cpp src/archive_cache.cpp src/archive_formats.cpp src/media_file.cpp src/navidrome.cpp)
+target_include_directories(music_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(music_core PUBLIC winhttp)
 target_sources(music_core PRIVATE src/archive_deflate.cpp src/archive_blocks.cpp)
 target_link_libraries(music_core PRIVATE maclib archive_inflate)
 target_sources(music_core PRIVATE src/ape_reader.cpp src/cue.cpp)
@@ -33,7 +35,7 @@ target_include_directories(music_core PUBLIC src)
 target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 oleaut32 propsys crypt32 bcrypt windowscodecs mfplat mfreadwrite mfuuid)
 
 add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp src/search.cpp src/audio_info.cpp
-    src/hotkeys.cpp src/ui_fonts.cpp
+    src/hotkeys.cpp src/ui_fonts.cpp src/catalog.cpp
     src/graphics.cpp src/mist.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/tray.cpp src/lyrics_ui.cpp src/floating_panel.cpp
     src/popup.cpp src/format_filter.cpp src/updates.cpp src/picker.cpp src/visualizer.cpp src/drag.cpp src/equalizer.cpp src/eq_curve.cpp src/meter.cpp src/matching.cpp)
 target_include_directories(music_ui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -126,6 +128,9 @@ if(BUILD_TESTING)
     add_executable(binary_tests tests/binary_tests.cpp)
     target_link_libraries(binary_tests PRIVATE music_core)
     add_test(NAME binary_playlist COMMAND binary_tests)
+    add_executable(navidrome_tests tests/navidrome_tests.cpp)
+    target_link_libraries(navidrome_tests PRIVATE music_core)
+    add_test(NAME navidrome_playlist COMMAND navidrome_tests)
     add_executable(cover_tests tests/cover_tests.cpp)
     target_link_libraries(cover_tests PRIVATE music_core)
     add_test(NAME cover_cache COMMAND cover_tests)

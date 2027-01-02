@@ -1,4 +1,4 @@
-﻿# From the source root, after a Release x64 build:
+# From the source root, after a Release x64 build:
 # powershell -NoProfile -File .\tools\package_portable.ps1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
@@ -21,9 +21,9 @@ if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $releas
 }
 # Never zip the working bin directory. The user's playlist, caches and backups
 # stay local. An empty marker opts into portable storage on first launch.
-$files = @('MyMusic.exe','7z.dll','LICENSE','README.md','docs/guide.md','docs/performance.md','docs/MonkeyAudio-LICENSE.txt','docs/7-Zip.txt','docs/zlib.txt',
+$files = @('MyMusic.exe','7z.dll','LICENSE','README.md','docs/guide.md','docs/navidrome.md','docs/performance.md','docs/MonkeyAudio-LICENSE.txt','docs/7-Zip.txt','docs/zlib.txt',
            'artwork/mymusic.png','artwork/封面2.png','artwork/screenshot.png',
-           'artwork/mini.png','artwork/equalizer.png','artwork/themes.png')
+           'artwork/mini.png','artwork/equalizer.png','artwork/themes.png','artwork/navidrome.png')
 foreach ($file in $files) {
     $source = if ($file -eq '7z.dll') { 'third_party/7zip/7z.dll' } else { $file }
     if ($file -ne 'MyMusic.exe' -and (Get-FileHash -LiteralPath (Join-Path $root $source)).Hash -ne

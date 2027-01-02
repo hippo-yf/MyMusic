@@ -458,12 +458,12 @@ void App::drawFormats() {
         const float right=entry.folder?recursive.left:edit.left;
         const auto count=entry.folder || entry.songs>1;
         const float x=r.left+(grid.slim?5:32),edge=right-(count?(grid.slim?32:66):4);
-        auto name=entry.path.filename().wstring();
+        auto name=entry.remoteTitle.empty()?entry.path.filename().wstring():entry.remoteTitle;
         if (name.empty()) name=entry.path.native();
         if (grid.narrow) g_.text(name,{x,r.top,edge,r.bottom},font,t.ink);
         else {
             g_.text(name,{x,r.top+1,edge,r.cy()+2},font,t.ink,500);
-            g_.text(entry.path.native(),{x,r.cy(),edge,r.bottom-1},11,t.secondary);
+            g_.text(entry.remoteTitle.empty()?entry.path.native():L"Navidrome",{x,r.cy(),edge,r.bottom-1},11,t.secondary);
         }
         if (count) g_.text(std::to_wstring(entry.songs)+(grid.slim?L"":L" 首"),{edge,r.top,right-3,r.bottom},
                            font-1,t.secondary,500,Align::right);

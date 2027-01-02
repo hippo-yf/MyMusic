@@ -50,7 +50,7 @@ enum class Quality { empty, plain, timed, styled, words, styledWords };
 struct Sheet {
     std::vector<Line> lines;
     bool timed{};
-    std::filesystem::path source; // empty for embedded lyrics
+    std::filesystem::path source; // empty for embedded or server-provided lyrics
     bool trackRelative{}; // manual file or a CUE track's own lyrics
     int current(int64_t time) const;
     bool hasWordTiming() const;

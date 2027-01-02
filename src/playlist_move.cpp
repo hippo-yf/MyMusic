@@ -21,6 +21,7 @@ struct SearchWord {
 bool matches(const Track& track,const std::vector<SearchWord>& words) {
     Text name=track.path.native();
     name.remove_prefix(name.find_last_of(L"\\/")+1);
+    if (track.remote()) name=track.title;
     for (const auto& word:words) {
         if (word.in(name) || (!track.title.empty() && !name.starts_with(track.title) && word.in(track.title))
             || word.in(track.artist)

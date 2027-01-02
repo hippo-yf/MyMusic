@@ -26,7 +26,9 @@ enum class Control {
     projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
     browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine,
     addLyricFolder, lyricFolderRow, lyricFolderUp, lyricFolderDown, removeLyricFolder, formatChoice,
-    sourceAdd, sourceEdit, sourceRemove, sourceRecursive, formatScroll
+    sourceAdd, sourceEdit, sourceRemove, sourceRecursive, formatScroll,
+    navOpen, navLocal, navSettings, navConnect, navRemember, navForget, navField,
+    navBack, navReload, navSection, navPage, navClear, navSelect, navClearSelection
 };
 enum class Panel { none, rate, eq, colors, fonts, volume, spectrum, hotkeys, listSettings, commands, confirm, info, about, edit, picker, formats };
 inline constexpr std::array sortIcons{Icon::letter,Icon::number,Icon::fileSize,Icon::calendar,Icon::artist,Icon::album,Icon::clock,Icon::shuffle};
@@ -74,6 +76,28 @@ struct Popup {
         return action==Action::newPreset || action==Action::renamePreset || action==Action::deletePreset;
     }
 };
+struct CatalogView {
+    enum Field { address, user, secret, search, pageNumber };
+    navidrome::Connection connection;
+    navidrome::Location location;
+    std::vector<navidrome::Location> history;
+    navidrome::Page page;
+    std::set<int> selected;
+    // Paging keeps only checked entries from other pages in this directory.
+    std::map<int,std::vector<navidrome::Entry>> otherPages;
+    int anchor=-1;
+    std::wstring notice;
+    int field=-1;
+    int importing=-1,importTotal{};
+    bool settings{},remember{},saved{},loading{};
+    float localScroll{};
+    bool selectable() const {return !page.rows.empty();}
+    size_t selectedCount() const {
+        size_t count=selected.size();
+        for (const auto& pageSelection:otherPages) count+=pageSelection.second.size();
+        return count;
+    }
+};
 struct Picker {
     enum class Mode { music, lyricFile, lyricFolders, addFolder, albumSource };
     Mode mode=Mode::music;
@@ -89,6 +113,7 @@ struct Picker {
     float scroll{},grab{};
     std::filesystem::path folder;
     std::vector<BrowserEntry> entries,places;
+    std::optional<CatalogView> catalog;
     std::set<int> selected;
     std::wstring warning;
     float range(Rect list) const;
@@ -353,6 +378,7 @@ private:
     void drawTrackCover(Row row,const Track& track,Rect area);
     Player player_;
     Imports imports_;
+    std::shared_ptr<const navidrome::Connection> playbackConnection_;
     Monitor monitor_;
     Meter meter_;
     Library lib_;
@@ -571,6 +597,19 @@ private:
     void drawInfo();
     void copySelection();
     void drawPicker();
+    void drawPickerCheck(Rect row,bool selected);
+    void drawPopupButtons(std::wstring_view text,bool danger,bool enabled=true);
+    Rect catalogButton() const;
+    std::filesystem::path catalogProfile() const;
+    void drawCatalog();
+    Hit catalogHit(Point point) const;
+    void catalogClick(Hit hit);
+    void importCatalog(bool currentAlbum);
+    void addCatalogTracks(std::vector<navidrome::Collection> selections,bool grouped);
+    void catalogKey(UINT code);
+    void catalogEdit(int index);
+    void endCatalogEdit(bool apply);
+    void loadCatalog(navidrome::Location target,bool push=false);
     void drawVertical(Rect r,double value, bool hot, bool bipolar=false);
     void positionPopup();
     Hit popupHit(Point point);
@@ -582,6 +621,7 @@ private:
     std::wstring editorText() const;
     void navigate(std::filesystem::path path);
     void pickerSelect(int index,bool extend,bool toggle);
+    void pickerSelectAll();
     void choosePaths(bool currentFolder=false);
     void popupKey(UINT code);
     void openPicker(int destination,Picker::Mode mode=Picker::Mode::music);

@@ -1,4 +1,5 @@
 #pragma once
+#include "media_file.h"
 #include "cue.h"
 #include <filesystem>
 #include <memory>
@@ -14,7 +15,7 @@ namespace ape {class Decoder;}
 class PcmReader {
 public:
     static constexpr size_t blockBytes=64*1024;
-    explicit PcmReader(const std::filesystem::path& path,std::stop_token stop={});
+    explicit PcmReader(const std::filesystem::path& path,std::stop_token stop={},const media_file::Remote& remote={});
     ~PcmReader();
     unsigned rate() const {return rate_;}
     unsigned channels() const {return channels_;}
@@ -35,7 +36,7 @@ private:
 // so adjacent slices never repeat or omit a sample at a shared index.
 class PcmSlice {
 public:
-    PcmSlice(const std::filesystem::path& path,std::stop_token stop,AudioRange range);
+    PcmSlice(const std::filesystem::path& path,std::stop_token stop,AudioRange range,const media_file::Remote& remote={});
     unsigned rate() const {return source_.rate();}
     unsigned channels() const {return source_.channels();}
     double duration() const {return duration_;}

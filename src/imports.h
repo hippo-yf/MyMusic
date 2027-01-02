@@ -1,6 +1,7 @@
 #pragma once
 #include "library.h"
 #include "lyrics.h"
+#include "navidrome.h"
 #include <windows.h>
 #include <condition_variable>
 #include <deque>
@@ -42,11 +43,16 @@ public:
     void details(std::filesystem::path path, FileStamp cached, std::function<void(Details)> done,
                  bool backgroundArchive=false);
     void cover(std::filesystem::path path, std::filesystem::path playlist,std::string cachedKey,
-               TrackAccess access,std::function<void(CoverResult)> done);
+               TrackAccess access,std::function<void(CoverResult)> done,
+               std::shared_ptr<const navidrome::Connection> connection={});
     void cancelCover() {coverRequest_.request_stop();}
     void listCover(std::filesystem::path path,std::filesystem::path playlist,std::string key,
                    TrackAccess access,std::function<void(CoverResult)> done);
     void cancelBrowse() {browseRequest_.request_stop();}
+    void catalog(navidrome::Connection connection,navidrome::Location location,
+                 std::function<void(navidrome::Page)> done);
+    void catalogCollections(navidrome::Connection connection,std::wstring library,std::vector<navidrome::Entry> selected,
+                       std::function<void(int,int)> progress,std::function<void(navidrome::CollectionBatch)> done);
     void cancelSources() {sourceRequest_.request_stop();}
     void previewSources(std::vector<AlbumSource> sources,ImportFilter filter,
                         std::set<std::filesystem::path,PathLess> excluded,std::function<void(SourcePreview)> done);
@@ -55,7 +61,8 @@ public:
                 bool lyricsOnly=false,bool foldersOnly=false,ImportFilter formats={});
     void loadLyrics(std::filesystem::path path,std::filesystem::path manual,Paths folders,
                     std::wstring trackTitle,bool refresh,bool externalOnly,
-                    std::function<void(lyrics::Sheet)> done);
+                    std::function<void(lyrics::Sheet)> done,
+                    std::shared_ptr<const navidrome::Connection> connection={});
 
 private:
     using Completion = std::function<void()>;
@@ -66,6 +73,7 @@ private:
         std::jthread thread;
     };
     void submit(Job job, bool urgent,Queue* search=nullptr);
+    void post(Completion result);
     void run(Queue& queue,std::stop_token stop);
 
     HWND window_;
@@ -73,5 +81,5 @@ private:
     std::deque<Completion> results_;
     std::stop_source lyricRequest_,coverRequest_,browseRequest_,sourceRequest_;
     lyrics::FolderIndex lyricIndex_;
-    Queue general_,lyrics_,sources_,archiveTags_; // Joined before the index and completion queue are destroyed.
+    Queue general_,lyrics_,sources_,archiveTags_,catalog_,remoteArt_; // Joined before the index and completion queue are destroyed.
 };

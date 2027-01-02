@@ -57,9 +57,9 @@ inline constexpr std::array modeNames{L"顺序播放", L"专辑循环", L"单曲
 
 // Menu order. The playlist format keeps its own stable field codes.
 enum class SortField : uint8_t { filename, chapter, bytes, modified, artist, album, duration, random };
-inline constexpr std::array sortNames{L"文件名（字符）",L"文件名（数字章节）",L"文件大小",L"修改时间",L"艺术家",L"专辑名",L"时长",L"随机"};
+inline constexpr std::array sortNames{L"文件名（字母）",L"文件名（数字章节）",L"文件大小",L"修改时间",L"艺术家",L"专辑名",L"时长",L"随机"};
 struct TrackSort {
-    constexpr TrackSort(SortField key=SortField::chapter,bool reverse=false)
+    constexpr TrackSort(SortField key=SortField::filename,bool reverse=false)
         :field(key),descending(key!=SortField::random && reverse) {}
     SortField field;
     bool descending;
@@ -145,8 +145,9 @@ struct Track {
     bool hasAlbum() const { return album && !album->empty(); }
     void setAlbum(std::wstring name,const Track* previous=nullptr);
     bool updateStamp(FileStamp stamp,bool force=false);
+    bool remote() const;
     std::wstring_view nameView() const {
-        if (part || path.empty()) return title;
+        if (part || path.empty() || remote()) return title;
         std::wstring_view name=path.native();
         name.remove_prefix(name.find_last_of(L"\\/")+1);
         const auto dot=name.rfind(L'.');
@@ -164,7 +165,7 @@ struct Track {
         filenameTitle=true;
     }
     void setTitle(std::wstring value) {
-        if (!part && !value.empty() && value==nameView()) useFilename();
+        if (!part && !remote() && !value.empty() && value==nameView()) useFilename();
         else { title=std::move(value); filenameTitle=false; }
     }
 };
@@ -181,6 +182,7 @@ struct AlbumSource {
     bool folder{},recursive{};
     int songs{};
     bool added{};
+    std::wstring remoteTitle;
 };
 // Used only by the open filter panel. Each external sheet can expose many
 // tracks, but its audio image is a single file when CUE is switched off.
@@ -240,6 +242,7 @@ class Playlist {
 public:
     int id{};
     std::wstring name;
+    std::wstring catalogKey; // Identity of an imported Navidrome collection, independent of its local title.
     bool expanded = true;
     bool manualOrder{},folderName{};
     TrackSort sorting{};
@@ -273,6 +276,7 @@ public:
                (!item.cached || (needAlbum && !item.album));
     }
     int append(const Paths& paths);
+    int appendRemote(std::vector<Track> tracks);
     int appendCue(const cue::Songs& songs);
     bool conflictsWithImage(const Track& track) const;
     bool accepts(const Track& track) const {
@@ -485,6 +489,8 @@ public:
     bool hasSourceOptions() const;
     bool hasInlineCovers() const { return hasInline_; }
     bool hasScanCache() const;
+    bool hasRemote() const;
+    bool hasRemoteCollections() const;
     bool load(const std::filesystem::path& file);
     bool save(const std::filesystem::path& file,bool keepRecovery=false);
 private:
@@ -492,7 +498,7 @@ private:
     void releaseAlbumData(int id);
     std::set<std::string> removedCovers_;
     bool loadText(std::istream& in,const std::filesystem::path& file);
-    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist, lineLyrics, cueTracks, lyricFolders, albumFormats, playlistDisplay, playlistHeight, compactHeight, sourceOptions, scanCache };
+    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist, lineLyrics, cueTracks, lyricFolders, albumFormats, playlistDisplay, playlistHeight, compactHeight, sourceOptions, scanCache, remoteTracks, remoteCollections };
     PlaylistEncoding playlistEncoding() const;
     int nextId_ = 1;
     std::optional<Bands> initialEqSource_;

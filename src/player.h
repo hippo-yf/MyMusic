@@ -6,6 +6,8 @@
 #include "cue.h"
 #include "spectrum.h"
 
+namespace navidrome {struct Connection;}
+
 // Playback notifications are posted from Windows media threads to the UI.
 // wParam identifies the open request. lParam is the HRESULT or the seek generation.
 class Player {
@@ -33,7 +35,8 @@ public:
 
     explicit Player(HWND window);
     ~Player();
-    HRESULT open(const std::wstring& path, double volume, bool analyzeSpectrum=true,AudioRange range={}) noexcept;
+    HRESULT open(const std::wstring& path, double volume, bool analyzeSpectrum=true,AudioRange range={},
+                 std::shared_ptr<const navidrome::Connection> connection={}) noexcept;
     void setBoundary(double seconds);
     bool acceptsBoundary(WPARAM request,LPARAM generation) const;
     void enableSpectrum(bool enabled);

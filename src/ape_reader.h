@@ -1,4 +1,5 @@
 #pragma once
+#include "media_file.h"
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -20,7 +21,7 @@ std::wstring cueSheet(const std::filesystem::path& path,std::stop_token stop={})
 
 class Decoder {
 public:
-    explicit Decoder(const std::filesystem::path& path,std::stop_token stop={});
+    explicit Decoder(const std::filesystem::path& path,std::stop_token stop={},const media_file::Remote& remote={});
     ~Decoder();
     unsigned rate() const {return rate_;}
     unsigned channels() const {return channels_;}

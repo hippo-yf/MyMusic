@@ -8,7 +8,7 @@ namespace fs=std::filesystem;
 namespace {constexpr auto center=Align::center;}
 
 float Picker::range(Rect list) const {
-    const auto count=managing()?lyricFolders.size():entries.size();
+    const auto count=catalog?catalog->page.rows.size():managing()?lyricFolders.size():entries.size();
     return std::max(0.f,static_cast<float>(count)*stride(list)-list.height());
 }
 Rect Picker::thumb(Rect list) const {
@@ -49,22 +49,24 @@ void App::openPicker(int destination,Picker::Mode mode) {
         picker_.recursive=popup_.sourceRecursive;
         if (i>=0 && i<int(popup_.sources.size())) {
             const auto& source=popup_.sources[i];
-            folder=source.path.parent_path();
+            if (!navidrome::remote(source.path)) folder=source.path.parent_path();
             if (source.folder) picker_.recursive=source.recursive;
         }
     } else if (picker_.adding()) {
         popup_.title=L"添加歌词文件夹";
         picker_.lyricFolders=std::move(draft);
         if (!picker_.lyricFolders.empty()) folder=picker_.lyricFolders.back().parent_path();
-        else if (lib_.current()) folder=lib_.current()->path.parent_path();
+        else if (lib_.current() && !lib_.current()->remote()) folder=lib_.current()->path.parent_path();
         if (auto disk=archives::container(folder);!disk.empty()) folder=disk.parent_path();
     } else if (picker_.singleFile()) {
         popup_.title=L"选择歌词文件";
         popup_.row.group=lib_.activeId;
         popup_.trackPath=lib_.current()->path;
         popup_.trackNumber=lib_.current()->trackNumber();
-        folder=popup_.trackPath.parent_path();
-        picker_.places.push_back({folder,L"曲目目录",true});
+        if (!lib_.current()->remote()) {
+            folder=popup_.trackPath.parent_path();
+            picker_.places.push_back({folder,L"曲目目录",true});
+        }
     }
     openPanel(Panel::picker);
     if (folder.empty() && group && !group->folders.empty()) folder=group->folders.back().root;
@@ -127,22 +129,37 @@ void App::navigate(fs::path path) {
 
 void App::pickerSelect(int index,bool extend,bool toggle) {
     auto& p=picker_;
-    if (index<0 || index>=static_cast<int>(p.entries.size())) return;
-    p.warning.clear();
+    auto* remote=p.catalog?&*p.catalog:nullptr;
+    if (remote && (remote->loading || !remote->selectable())) return;
+    if (index<0 || index>=int(remote?remote->page.rows.size():p.entries.size())) return;
+    auto& selected=remote?remote->selected:p.selected;
+    auto& anchor=remote?remote->anchor:p.anchor;
+    (remote?remote->notice:p.warning).clear();
+    (remote?remote->location.cursor:p.cursor)=index;
     if (p.singleFile()) extend=toggle=false;
-    p.cursor=index;
-    if (extend && p.anchor>=0) {
-        if (!toggle) p.selected.clear();
-        for (int i=std::min(p.anchor,index);i<=std::max(p.anchor,index);++i) p.selected.insert(i);
+    if (!toggle) {
+        selected.clear();
+        if (remote) remote->otherPages.clear();
+    }
+    if (extend && anchor>=0) {
+        for (int i=std::min(anchor,index);i<=std::max(anchor,index);++i) selected.insert(i);
     } else {
-        p.anchor=index;
-        if (!toggle) p.selected.clear();
-        if (p.selected.contains(index)) p.selected.erase(index);
-        else p.selected.insert(index);
+        anchor=index;
+        if (!selected.erase(index)) selected.insert(index);
     }
 }
 
+void App::pickerSelectAll() {
+    auto& p=picker_;
+    if (p.catalog?(p.catalog->loading || !p.catalog->selectable()):(p.folder.empty() || p.singleFile())) return;
+    auto& selected=p.catalog?p.catalog->selected:p.selected;
+    const int count=int(p.catalog?p.catalog->page.rows.size():p.entries.size());
+    (p.catalog?p.catalog->notice:p.warning).clear();
+    for (int i=0;i<count;++i) selected.insert(i);
+}
+
 void App::choosePaths(bool currentFolder) {
+    if (picker_.catalog) {importCatalog(currentFolder);return;}
     if (picker_.loading) return;
     if (picker_.managing()) {
         const bool changed=lib_.session.lyricFolders!=picker_.lyricFolders;
@@ -318,6 +335,16 @@ void App::drawLyricFolders() {
             {b.left+4,b.bottom+5,b.right,b.bottom+36},13,t.secondary);
 }
 
+void App::drawPickerCheck(Rect row,bool selected) {
+    const auto& t=palette();
+    const auto y=row.cy();
+    auto check=box(row.left+16,y,15,15);
+    if (selected) {
+        g_.fill(check,t.accent,4);
+        g_.path({{check.cx()-4,y},{check.cx()-1,y+3},{check.cx()+4,y-3}},onAccent(),1.6f);
+    } else g_.outline(check,t.rail,4,1.3f);
+}
+
 void App::drawPicker() {
     auto& p=picker_;
     if (p.managing()) {drawLyricFolders();return;}
@@ -329,6 +356,12 @@ void App::drawPicker() {
     g_.path({{up.cx()-6,up.cy()-1},{up.cx(),up.cy()-7},{up.cx()+6,up.cy()-1}},t.ink,1.8f);
     g_.line({up.cx(),up.cy()-7},{up.cx(),up.cy()+7},t.ink,1.8f);
     if (!edit_) g_.text(p.folder.empty()?L"此电脑":p.folder.native(),ui_.editBox.inset(7),13,t.ink);
+    if (p.mode==Picker::Mode::music) {
+        const auto button=catalogButton();
+        g_.fill(button,hover_.control==Control::navOpen?t.light:t.hover,8);
+        g_.icon(Icon::wave,button.left+18,button.cy(),16,t.accent);
+        g_.text(L"Navidrome",{button.left+33,button.top,button.right-6,button.bottom},13,t.accent,600);
+    }
     for (int i=0;ui_.places.width()>0 && i<static_cast<int>(p.places.size());++i) {
         auto& place=p.places[i];
         auto rect=box(ui_.places.cx(),ui_.places.top+i*38.f+17,ui_.places.width(),34);
@@ -349,13 +382,7 @@ void App::drawPicker() {
         bool selected=p.selected.contains(i);
         if (selected || hover_==Hit{Control::browseEntry,i} || hover_==Hit{Control::browseInto,i})
             g_.fill(row,selected?t.light:t.hover,7);
-        if (!p.folder.empty() && !p.singleFile()) {
-            auto check=box(row.left+16,y,15,15);
-            if (selected) {
-                g_.fill(check,t.accent,4);
-                g_.path({{check.cx()-4,y},{check.cx()-1,y+3},{check.cx()+4,y-3}},onAccent(),1.6f);
-            } else g_.outline(check,t.rail,4,1.3f);
-        }
+        if (!p.folder.empty() && !p.singleFile()) drawPickerCheck(row,selected);
         auto iconX=row.left+(p.singleFile()?20.f:42.f);
         g_.icon(entry.folder?Icon::folder:Icon::note,iconX,y,17,t.accent);
         g_.text(entry.name,{iconX+15,row.top,row.right-(entry.folder?32:6),row.bottom},13,selected?t.accent:t.ink,500);

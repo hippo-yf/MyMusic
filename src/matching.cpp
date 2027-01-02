@@ -3,7 +3,7 @@
 
 namespace {
 bool needsScan(const Track& item) {
-    return !item.level.measured() && !item.levelFailed;
+    return !item.remote() && !item.level.measured() && !item.levelFailed;
 }
 FileStamp stamp(const Track& item) {return {item.modified,item.info.bytes};}
 }

@@ -122,7 +122,7 @@ void App::prepareInfo() {
         line(level,t.secondary);
         if (!item.title.empty() && item.title!=name) line(L"标签标题  "+item.title,t.secondary);
     }
-    line(popup_.trackPath.native(),t.secondary);
+    line(navidrome::remote(popup_.trackPath)?L"Navidrome  ·  在线播放":popup_.trackPath.native(),t.secondary);
     info_.lines.resize(count);
     if (info_.text!=content) {
         info_.text=std::move(content);

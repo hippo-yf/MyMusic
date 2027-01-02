@@ -349,7 +349,7 @@ void App::showDetails(Row row) {
     popup_.trackPath=group->items[row.track].path;
     popup_.trackNumber=group->items[row.track].trackNumber();
     auto& track=group->items[row.track];
-    if (!track.cached || !track.album) track.access=TrackAccess::full;
+    if (!track.remote() && (!track.cached || !track.album)) track.access=TrackAccess::full;
     requestDetails(row.group,row.track,true);
     openPanel(Panel::info);
 }
@@ -480,11 +480,15 @@ void App::openCurrent(bool autoplay, double position,int skipsLeft) {
         }
     } else layout(); // Keep the numerator's hit area in sync as its digit count changes.
     if (filter_.expanded(*group)) reveal(rowIndex({group->id,group->current}));
-    if ((lib_.match.enabled || item->level.measured()) && !archives::inside(item->path))
+    if (!item->remote() && (lib_.match.enabled || item->level.measured()) && !archives::inside(item->path))
         item->updateStamp(fileStamp(item->path));
     item->levelFailed=false;
-    item->access=TrackAccess::full;
-    updateCover();
+    item->access=item->remote()?TrackAccess::cacheOnly:TrackAccess::full;
+    if (item->remote() && !playbackConnection_) {
+        navidrome::Connection saved;
+        if (navidrome::load(catalogProfile(),saved))
+            playbackConnection_=std::make_shared<navidrome::Connection>(std::move(saved));
+    }
     playOnOpen_ = autoplay;
     pendingSeek_ = position;
     opening_ = true;
@@ -493,7 +497,9 @@ void App::openCurrent(bool autoplay, double position,int skipsLeft) {
     if (item->part) {
         for (int i=group->current;contiguous(*group,i);++i) cueRun_.end=group->items[i+1].range().end;
     }
-    const auto hr = player_.open(item->path,lib_.volume,analyze && !inTray_ && !IsIconic(window_),cueRun_);
+    const auto hr = player_.open(item->path,lib_.volume,analyze && !inTray_ && !IsIconic(window_),cueRun_,
+                                 item->remote()?playbackConnection_:nullptr);
+    updateCover();
     if (FAILED(hr)) failure(hr);
     refresh();
 }
@@ -531,13 +537,17 @@ void App::failure(HRESULT hr) {
         hr==MF_E_TOPO_CODEC_NOT_FOUND || hr==MF_E_UNSUPPORTED_FORMAT || hr==MF_E_END_OF_STREAM;
     // Missing files can fail synchronously. Queue the next attempt to avoid
     // recursion, and invalidate it if a newer user request arrives first.
-    if (opening_ && playOnOpen_ && skipsLeft_>0 && fileError &&
+    if (opening_ && playOnOpen_ && skipsLeft_>0 && fileError && !(lib_.current() && lib_.current()->remote() && hr==E_ACCESSDENIED) &&
         PostMessageW(window_,skipFailed,player_.requestId(),hr)) return;
     stop();
     if (const auto list=lib_.active(); list && list->resumeSeconds) playback_.seconds=*list->resumeSeconds;
     error_ = true;
     const auto track=lib_.current();
-    if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+    if (hr==HRESULT_FROM_WIN32(ERROR_NOT_CONNECTED))
+        toast(L"请在“添加 → Navidrome”中连接这首歌所属的服务器和账号");
+    else if (hr==HRESULT_FROM_WIN32(ERROR_BAD_NET_RESP) || (track && track->remote() && hr==E_ACCESSDENIED))
+        toast(L"无法读取 Navidrome 音频，请检查连接、权限和分段读取支持");
+    else if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
         toast(L"找不到音频文件，请检查路径");
     else if (hr == E_ACCESSDENIED) toast(L"没有权限读取此文件");
     else if (track && fileError && dsd::isFile(track->path)) {

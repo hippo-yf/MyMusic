@@ -3,6 +3,7 @@
 #include <array>
 
 namespace archives {
+inline constexpr DWORD pageSize=256u<<10;
 // Each consumer owns its seek position and cancellation token. For indexed
 // solid files, the cache serializes misses through a single live decoder.
 struct Source {
@@ -11,6 +12,8 @@ struct Source {
 };
 std::unique_ptr<Source> openSource(const Path& root,const Index& index,const Member& member,std::stop_token stop);
 using InputSource=std::unique_ptr<Source>;
+// External seekable streams use the same page pool and capacity as archives.
+std::shared_ptr<Reader> pagedSource(InputSource source,uint64_t size,std::stop_token stop);
 InputSource diskSource(const Path& root,std::stop_token stop);
 InputSource slice(InputSource source,uint64_t offset,uint64_t size);
 void discardPages(const Index& index);

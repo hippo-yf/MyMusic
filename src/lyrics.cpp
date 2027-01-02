@@ -1,6 +1,7 @@
 #include "lyrics.h"
 #include "archive.h"
 #include "media_file.h"
+#include "navidrome.h"
 #include <algorithm>
 #include <cwctype>
 #include <map>
@@ -769,7 +770,7 @@ Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,Fol
         auto sheet=folders->find(audio,trackTitle,stop);
         if (!sheet.lines.empty()) return sheet;
     }
-    if (externalOnly && archives::inside(audio)) return {};
+    if (navidrome::remote(audio) || (externalOnly && archives::inside(audio))) return {};
     Sheet best;
     Quality quality=Quality::empty;
     for (Text ext:extensions) {

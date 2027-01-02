@@ -35,7 +35,11 @@ bool timingEnabled(bool timed,int delay,int change) {
     if (!change) return true;
     return timed && (change<0?delay>-lyrics::maxDelay:delay<lyrics::maxDelay);
 }
-LRESULT CALLBACK editorProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
+LRESULT CALLBACK editorProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR catalog) {
+    if (catalog && wp==VK_TAB && (msg==WM_CHAR || msg==WM_KEYDOWN)) {
+        if (msg==WM_KEYDOWN) PostMessageW(GetParent(hwnd),WM_APP+6,VK_TAB,reinterpret_cast<LPARAM>(hwnd));
+        return 0;
+    }
     if (msg==WM_KEYDOWN && (wp==VK_RETURN || wp==VK_ESCAPE)) {
         PostMessageW(GetParent(hwnd),wp==VK_RETURN?WM_APP+6:WM_APP+7,0,reinterpret_cast<LPARAM>(hwnd));
         return 0;
@@ -64,10 +68,12 @@ void App::startEditor(std::wstring text) {
     closeEditor();
     auto parent=editorParent();
     if (!parent) return;
-    edit_=textInput(parent,text.c_str(),WS_VISIBLE|(editingFrequency()?ES_CENTER:0));
+    const bool catalog=panel_==Panel::picker && picker_.catalog.has_value();
+    const bool secret=catalog && picker_.catalog->field==CatalogView::secret;
+    edit_=textInput(parent,text.c_str(),WS_VISIBLE|(editingFrequency()?ES_CENTER:0)|(secret?ES_PASSWORD:0));
     if (!edit_) {closeEditor();return;}
-    SetWindowSubclass(edit_,editorProc,1,0);
-    SendMessageW(edit_,EM_SETLIMITTEXT,editingFrequency()?32:panel_==Panel::fonts?128:panel_==Panel::edit?80:32767,0);
+    SetWindowSubclass(edit_,editorProc,1,catalog);
+    SendMessageW(edit_,EM_SETLIMITTEXT,catalog?2048:editingFrequency()?32:panel_==Panel::fonts?128:panel_==Panel::edit?80:32767,0);
     positionEditor();
     SetFocus(edit_);
     SendMessageW(edit_,EM_SETSEL,0,-1);
@@ -76,6 +82,7 @@ void App::startEditor(std::wstring text) {
 std::wstring App::editorText() const {
     std::wstring value(GetWindowTextLengthW(edit_)+1,L'\0');
     value.resize(GetWindowTextW(edit_,value.data(),static_cast<int>(value.size())));
+    if (panel_==Panel::picker && picker_.catalog && picker_.catalog->field==CatalogView::secret) return value;
     const auto trim=panel_==Panel::picker?L" \t\"":L" \t　";
     auto start=value.find_first_not_of(trim);
     if (start==std::wstring::npos) return {};
@@ -173,8 +180,16 @@ void App::positionPopup() {
     ui_.checkBox={r.left+24,r.bottom-107,std::min(r.left+253,r.right-16),r.bottom-75};
     ui_.editBox={r.left+24,r.top+65,r.right-24,r.top+100};
     if (panel_==Panel::picker) {
+        if (picker_.catalog) {
+            ui_.browser={r.left+162,r.top+111,r.right-19,r.bottom-87};
+            ui_.currentBtn=box(r.right-296,r.bottom-40,122,35);
+            picker_.scroll=std::clamp(picker_.scroll,0.f,picker_.range(ui_.browser));
+            if (edit_ && !floating_.window) positionEditor();
+            return;
+        }
         ui_.upBtn=box(r.left+38,r.top+76,36,34);
         ui_.editBox={r.left+67,r.top+58,r.right-22,r.top+94};
+        if (picker_.mode==Picker::Mode::music) ui_.editBox.right=catalogButton().left-8;
         if (width<580) {
             ui_.places={};
             ui_.browser={r.left+16,r.top+107,r.right-16,r.bottom-136};
@@ -325,6 +340,7 @@ Hit App::popupHit(Point point) {
         return {panelBody};
     }
     if (ui_.panelClose.contains(point)) return {dismiss};
+    if (panel_==Panel::picker && picker_.catalog) return catalogHit(point);
     if (panel_==Panel::about) {
         for (int i=0;i<2;++i) if (ui_.aboutLinks[i].contains(point)) return {projectLink,i};
         if (ui_.updateBtn.contains(point)) return {checkUpdate};
@@ -346,6 +362,7 @@ Hit App::popupHit(Point point) {
         && ui_.checkBox.contains(point)) return {recursive};
     if (panel_==Panel::picker) {
         if (picker_.managing()) return lyricFolderHit(point);
+        if (picker_.mode==Picker::Mode::music && catalogButton().contains(point)) return {navOpen};
         if (ui_.upBtn.contains(point)) return {browseUp};
         if (ui_.currentBtn.contains(point)) return {browseCurrent};
         if (ui_.editBox.contains(point)) return {browsePath};
@@ -429,7 +446,7 @@ void App::runOption(int index,bool descending) {
     case Action::sortAlbum:
     case Action::sortNumbers:
         if (auto list=lib_.find(row.group)) {
-            const auto order=action==Action::sortNumbers?TrackSort{}:TrackSort{static_cast<SortField>(index),descending};
+            const auto order=action==Action::sortNumbers?TrackSort{SortField::chapter}:TrackSort{static_cast<SortField>(index),descending};
             list->sortBy(order);
             rebuild(false);
             if (action==Action::sortNumbers) reveal(rowIndex({list->id,filter_.expanded(*list)?list->current:-1}));
@@ -515,6 +532,7 @@ void App::acceptPopup() {
 
 void App::popupClick(Hit hit) {
     using enum Control;
+    if (panel_==Panel::picker && hit.control>=navOpen) {catalogClick(hit);return;}
     switch (hit.control) {
     case checkUpdate:
         if (panel_==Panel::about && (!update_ || update_->status!=updates::Status::checking)) {
@@ -549,11 +567,17 @@ void App::popupClick(Hit hit) {
     case browsePath: startEditor(picker_.folder.empty()?L"此电脑":picker_.folder.native());break;
     case browseUp: navigate(picker_.folder==picker_.folder.root_path()?std::filesystem::path{}:picker_.folder.parent_path());break;
     case browsePlace: navigate(picker_.places[hit.index].path);break;
-    case browseInto: navigate(picker_.entries[hit.index].path);break;
-    case browseEntry: pickerSelect(hit.index,GetKeyState(VK_SHIFT)<0,GetKeyState(VK_CONTROL)<0 ||
-                         cursor_.x<ui_.browser.left+33);break;
+    case browseInto:
+        if (picker_.catalog) {catalogClick(hit);return;}
+        navigate(picker_.entries[hit.index].path);
+        break;
+    case browseEntry:
+        if (picker_.catalog) endCatalogEdit(true);
+        pickerSelect(hit.index,GetKeyState(VK_SHIFT)<0,GetKeyState(VK_CONTROL)<0 ||
+                     (cursor_.x>=ui_.browser.left && cursor_.x<ui_.browser.left+33));
+        break;
     case browseCurrent:
-        if (!picker_.folder.empty() && !picker_.loading) choosePaths(true);
+        if (picker_.catalog || (!picker_.folder.empty() && !picker_.loading)) choosePaths(true);
         break;
     default:break;
     }
@@ -561,6 +585,7 @@ void App::popupClick(Hit hit) {
 }
 
 void App::popupKey(UINT code) {
+    if (panel_==Panel::picker && picker_.catalog) {catalogKey(code);return;}
     if (code==VK_ESCAPE) {cancelPopup();return;}
     if (panel_==Panel::formats) {formatKey(code);return;}
     if (panel_==Panel::info && GetKeyState(VK_CONTROL)<0) {
@@ -617,8 +642,7 @@ void App::popupKey(UINT code) {
         }
         if (code==VK_BACK) popupClick({Control::browseUp});
         if (code=='L' && GetKeyState(VK_CONTROL)<0) popupClick({Control::browsePath});
-        if (code=='A' && GetKeyState(VK_CONTROL)<0 && !picker_.folder.empty() && !picker_.singleFile())
-            for (int i=0;i<static_cast<int>(picker_.entries.size());++i) picker_.selected.insert(i);
+        if (code=='A' && GetKeyState(VK_CONTROL)<0) pickerSelectAll();
         if ((code==VK_UP || code==VK_DOWN) && !picker_.entries.empty()) {
             int i=std::clamp(picker_.cursor+(code==VK_DOWN?1:-1),0,static_cast<int>(picker_.entries.size())-1);
             pickerSelect(i,GetKeyState(VK_SHIFT)<0,false);
@@ -738,9 +762,11 @@ void App::drawPopup() {
     }
     const bool slim=r.width()<280;
     const float titleInset=slim?15.f:panel_==Panel::info?18.f:23.f;
-    g_.text(popup_.title,{r.left+titleInset,r.top+10,r.right-52,r.top+46},slim?15.f:17.f,t.ink,600);
+    const bool catalog=panel_==Panel::picker && picker_.catalog.has_value();
+    g_.text(catalog?L"Navidrome":popup_.title,{r.left+titleInset,r.top+10,r.right-52,r.top+46},slim?15.f:17.f,t.ink,600);
     if (hover_.control==Control::dismiss) g_.fill(ui_.panelClose,t.hover,8);
     g_.icon(Icon::close,ui_.panelClose.cx(),ui_.panelClose.cy(),16,t.secondary);
+    if (catalog) {drawCatalog();return;}
     bool picker=panel_==Panel::picker;
     bool folder=panel_==Panel::confirm && popup_.action==Action::folderChoice;
     const bool recovery=panel_==Panel::confirm && popup_.action==Action::discardExit;
@@ -814,15 +840,20 @@ void App::drawPopup() {
     }
     if (folder || (picker && (picker_.mode==Picker::Mode::music || picker_.sourcePicker())))
         drawCheckBox(L"包含子文件夹",picker_.recursive,hover_.control==Control::recursive);
-    auto ok=ui_.acceptBtn;
     auto danger=panel_==Panel::confirm && !folder;
     auto text=recovery?L"不保存并退出":panel_==Panel::formats?L"保存":
         picker?(picker_.managing()?L"保存":picker_.adding()?L"添加":L"确认选择"):folder?L"导入":danger?
         (popup_.action==Action::erase || popup_.action==Action::deletePreset?L"删除":L"清空"):
         popup_.action==Action::newPreset?L"保存":L"确定";
+    drawPopupButtons(text,danger);
+}
+
+void App::drawPopupButtons(std::wstring_view text,bool danger,bool enabled) {
+    auto& t=palette();
+    auto ok=ui_.acceptBtn;
     bool hot=hover_.control==Control::accept;
-    g_.fill(ok,danger?(hot?0xB53250:0xC44157):(hot?t.hot:t.accent),9);
-    g_.text(text,ok,14,danger?0xFFFFFF:onAccent(),600,center);
+    g_.fill(ok,!enabled?t.hover:danger?(hot?0xB53250:0xC44157):(hot?t.hot:t.accent),9);
+    g_.text(text,ok,14,!enabled?t.secondary:danger?0xFFFFFF:onAccent(),600,center);
     if (panel_!=Panel::info) {
         auto cancel=ui_.cancelBtn;
         g_.fill(cancel,hover_.control==Control::cancel?t.light:t.hover,9);

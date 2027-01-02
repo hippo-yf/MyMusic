@@ -14,6 +14,9 @@ namespace {
 using CoverId=std::shared_ptr<const std::string>;
 struct SourceHash {
     size_t operator()(const Track* t) const {
+        // Remote references are canonical lowercase IDs. Many tracks in a
+        // server library can have exactly the same size and no file stamp.
+        if (t->remote()) return std::hash<std::wstring_view>{}(t->path.native());
         return std::hash<uint64_t>{}(t->modified ^ (t->info.bytes*0x9e3779b97f4a7c15ULL) ^ t->path.native().size());
     }
 };
@@ -150,7 +153,7 @@ void Library::linkCovers() {
     std::vector<std::pair<Track*,Track*>> aliases;
     for (auto& group:groups) group.visitStored([&](Track& t) {
         t.sharedCoverSource=false;
-        if (!t.modified || t.storedCover.length) return;
+        if ((!t.modified && !t.remote()) || t.storedCover.length) return;
         auto [it,first]=sources.insert(&t);
         if (first) return;
         auto& original=**it;
