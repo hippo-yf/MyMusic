@@ -8,7 +8,7 @@ constexpr unsigned maxEdge=640;
 constexpr size_t maxImage=32*1024*1024;
 constexpr size_t maxJpeg=2*1024*1024;
 bool validKey(std::string_view key);
-ImageBytes thumbnail(std::span<const unsigned char> original);
+ImageBytes thumbnail(std::span<const unsigned char> original,unsigned edge=maxEdge);
 struct Picture {
     ImageBytes jpeg;
     bool failed{};
@@ -34,6 +34,7 @@ private:
     const Library& library_;
     std::filesystem::path destination_;
     bool relocate_{};
-    std::vector<std::pair<Track*,std::string>> pending_;
+    std::set<std::string_view> copied_; // Views into the source tracks during export.
+    std::vector<std::pair<Track*,std::shared_ptr<const std::string>>> pending_;
 };
 }

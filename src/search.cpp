@@ -53,7 +53,11 @@ void App::updateSearch() {
     query=first==query.npos?std::wstring_view{}:query.substr(first,query.find_last_not_of(spaces)-first+1);
     if (query==filter_.query) return;
 
-    if (!filter_.active()) unfilteredScroll_=scroll_;
+    if (!filter_.active()) {
+        unfilteredScroll_=scroll_;
+        unfilteredPinned_=ui_.frozenRow>=0;
+        unfilteredAlbums_=std::move(ui_.albums);
+    }
     filter_.query=query;
     filter_.collapsed.clear();
     scroll_=filter_.active()?0.f:unfilteredScroll_;

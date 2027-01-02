@@ -9,7 +9,7 @@ constexpr wchar_t panelClass[]=L"MyMusic.FloatingPanel";
 
 bool App::movablePanel() const {
     return panel_==Panel::colors || panel_==Panel::fonts || panel_==Panel::eq || panel_==Panel::rate ||
-           panel_==Panel::spectrum || panel_==Panel::hotkeys || panel_>=Panel::confirm;
+           panel_==Panel::spectrum || panel_==Panel::hotkeys || panel_==Panel::listSettings || panel_>=Panel::confirm;
 }
 
 bool App::panelTitle(Point p,Hit target) const {
@@ -148,7 +148,7 @@ HWND App::editorParent() {
     return floating_.editWindow;
 }
 
-void App::placePanel(const POINT* pointer) {
+void App::placePanel(const POINT* pointer,bool keepOrigin) {
     auto host=floating_.window;
     if (!host || floating_.adjusting) return;
     floating_.adjusting=true;
@@ -174,7 +174,8 @@ void App::placePanel(const POINT* pointer) {
         const int w=std::lround(ui_.panel.width()*scale), h=std::lround(ui_.panel.height()*scale);
         const bool resize=w!=old.right-old.left || h!=old.bottom-old.top;
         if (resize) moveOnly=false;
-        int x=(old.left+old.right-w)/2, y=(old.top+old.bottom-h)/2;
+        int x=keepOrigin?old.left:(old.left+old.right-w)/2;
+        int y=keepOrigin?old.top:(old.top+old.bottom-h)/2;
         if (pointer) {
             x=pointer->x-std::lround(floating_.grip.x*scale);
             y=pointer->y-std::lround(floating_.grip.y*scale);

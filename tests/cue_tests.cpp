@@ -244,6 +244,75 @@ class ViewTest {
             Sleep(3);
         }
     }
+    static void cachedScans(const fs::path& dir) {
+        const auto folder=dir/L"stamps";
+        fs::create_directory(folder);
+        const auto image=folder/L"disc.ape",embedded=folder/L"embedded.ape";
+        const auto single=folder/L"single.wav",sheet=folder/L"disc.cue";
+        fs::copy_file(dir/L"disc.ape",image);
+        fs::copy_file(dir/L"disc.ape",embedded);
+        makeWave(single);
+        auto write=[&](std::string title) {
+            std::ofstream(sheet)<<"FILE \"disc.ape\" WAVE\nTRACK 01 AUDIO\nTITLE \""<<title<<"\"\nINDEX 01 00:00:00\n";
+        };
+        write("Original");
+        Library saved;
+        auto& album=saved.create(L"本地文件");
+        album.addFolder(folder,false);
+        Snapshot first;
+        first.scanFolder(folder,false,{});
+        first.readCues();
+        album.reconcile(first);
+        const auto file=dir/L"stamps.playlist";
+        Library lib;
+        require(album.size()==4 && album.sheetStamps.at(sheet)==fileStamp(sheet) &&
+                saved.save(file) && lib.load(file),"store external CUE stamp beside local and embedded tracks");
+        auto& list=lib.groups.at(0);
+        require(std::all_of(list.items.begin(),list.items.end(),[&](const Track& item) {
+            return item.access==TrackAccess::sidecars && !list.needsDetails(item,true);
+        }),"restored tracks do not start automatic tag or embedded-cover reads");
+        Monitor observer(nullptr);
+        observer.follow(lib);
+        auto scan=[&] {
+            std::vector<Snapshot> snapshots;
+            wait([&]{snapshots=observer.drain();return !snapshots.empty();});
+            return std::move(snapshots.back());
+        };
+        auto startup=scan();
+        require(startup.unchangedSheets.contains(sheet) && startup.parts.empty() &&
+                !lib.reconcile(startup).updated && list.size()==4,"reuse external and embedded CUEs on startup");
+        std::ofstream(folder/L"unrelated.txt")<<"test";
+        auto untouched=scan();
+        require(untouched.unchangedSheets.contains(sheet) && untouched.parts.empty() && !lib.reconcile(untouched),
+                "unrelated notifications produce no updates");
+        const auto time=fs::last_write_time(sheet);
+        write("SameSize");
+        fs::last_write_time(sheet,time);
+        auto same=scan();
+        require(same.unchangedSheets.contains(sheet) && same.parts.empty() && !lib.reconcile(same),
+                "matching size and timestamp reuse the saved CUE without inspecting its contents");
+        write("New title");
+        fs::last_write_time(sheet,time);
+        auto changed=scan();
+        require(changed.parts.size()==1 && changed.parts.at(image).front().title==L"New title" &&
+                lib.reconcile(changed).updated==1,"size alone refreshes only the changed CUE");
+        fs::last_write_time(embedded,fs::last_write_time(embedded)+std::chrono::seconds(3));
+        auto touched=scan();
+        require(touched.parts.size()==1 && touched.parts.contains(embedded) &&
+                lib.reconcile(touched).updated==2,"time alone refreshes only the changed APE");
+        const auto wavTime=fs::last_write_time(single);
+        std::ofstream(single,std::ios::binary|std::ios::app)<<"00";
+        fs::last_write_time(single,wavTime);
+        auto larger=scan();
+        require(larger.parts.empty() && lib.reconcile(larger).updated==1 &&
+                std::any_of(list.items.begin(),list.items.end(),[&](const Track& t){
+                    return t.path==single && t.access==TrackAccess::full && t.info.bytes==fs::file_size(single);
+                }),"audio size changes invalidate only the affected song");
+        fs::rename(sheet,folder/L"removed.txt");
+        auto removed=scan();
+        require(removed.parts.contains(image) && lib.reconcile(removed).removed==1 && list.size()==5,
+                "removing the sheet reactivates the embedded index");
+    }
     static void importCases(App& app,const fs::path& dir) {
         auto& lib=app.lib_;
         auto clear=[&] {app.clearAll();app.acceptPopup();};
@@ -402,6 +471,7 @@ public:
         app.stop();
         importCases(app,dir/L"imports");
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
+        cachedScans(dir);
     }
 };
 

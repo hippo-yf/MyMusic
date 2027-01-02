@@ -102,7 +102,7 @@ void App::closePlayer(bool discard) {
     closing_=true;
     if (!discard && !saveSession()) {
         closing_=false;
-        if (IsIconic(window_)) ShowWindow(window_,SW_RESTORE);
+        if (inTray_ || IsIconic(window_)) restorePlayer();
         // Closing may have finished pending sorts without refreshing the view.
         updateRows();
         popup_={};
@@ -160,7 +160,7 @@ bool App::saveSession(bool endingSession) {
         s.x=r.left; s.y=r.top; s.width=r.right-r.left; s.height=r.bottom-r.top;
         s.dpi=static_cast<int>(GetDpiForWindow(window_));
         // Windows can retain the restore flag after returning to normal size.
-        s.maximized=normal.showCmd==SW_SHOWMAXIMIZED ||
+        s.maximized=(!mini_ && inTray_ && restoreMax_) || normal.showCmd==SW_SHOWMAXIMIZED ||
                     (normal.showCmd==SW_SHOWMINIMIZED && (normal.flags&WPF_RESTORETOMAXIMIZED)!=0);
         s.mini=mini_;
         if (mini_) {
@@ -180,7 +180,7 @@ bool App::saveSession(bool endingSession) {
     return false;
 }
 
-void App::requestDetails(int id,int index,bool showInfo) {
+void App::requestDetails(int id,int index,bool showInfo,bool backgroundArchive) {
     auto list=lib_.find(id);
     if (!list || !list->valid(index)) return;
     auto& item=list->items[index];
@@ -194,7 +194,7 @@ void App::requestDetails(int id,int index,bool showInfo) {
         // individual durations even when the underlying tags arrive later.
         for (auto& other:list->items)
             if (other.part && samePath(other.path,path)) other.requested=true;
-        imports_.details(path,{},[this,id,path,stamp](Details info) {
+        imports_.details(path,{},[this,id,path,stamp,backgroundArchive](Details info) {
             --pendingTags_;
             if (auto group=lib_.find(id)) {
                 int retry=-1;
@@ -213,12 +213,15 @@ void App::requestDetails(int id,int index,bool showInfo) {
                     if (track.artist.empty()) track.artist=info.artist;
                     track.info=info.info;
                     track.modified=info.modified;
-                    track.cached=true;
+                    track.tagsFailed=info.incomplete;
+                    track.cached=!info.incomplete;
                     if (info.seconds>0) track.duration=track.partDuration(info.seconds);
                 }
                 if (retry>=0) requestDetails(id,retry);
                 warming_=true;
-                queueMetadataSort(*group);
+                if (!backgroundArchive || stamp!=FileStamp{info.modified,info.info.bytes} ||
+                    group->sorting.field>=SortField::artist)
+                    queueMetadataSort(*group);
                 if (filter_.active() && !searchDirty_) {
                     searchDirty_=true;
                     SetTimer(window_,sortTimer,180,nullptr);
@@ -226,10 +229,10 @@ void App::requestDetails(int id,int index,bool showInfo) {
                 refresh();
             }
             warmCache();
-        });
+        },backgroundArchive);
         return;
     }
-    imports_.details(path,item.cached?stamp:FileStamp{},[this,id,index,path,stamp,showInfo](Details info) {
+    imports_.details(path,item.cached?stamp:FileStamp{},[this,id,index,path,stamp,showInfo,backgroundArchive](Details info) {
         --pendingTags_;
         if (auto group=lib_.find(id)) {
             // The index usually survives the read. Look up by path only if
@@ -258,17 +261,21 @@ void App::requestDetails(int id,int index,bool showInfo) {
                         track.artist=std::move(info.artist);
                         track.info=info.info;
                         track.modified=info.modified;
-                        track.cached=true;
+                        track.cached=!info.incomplete;
                         if (track.duration<=0) track.duration=info.seconds;
                     }
-                    track.setAlbum(std::move(info.album),it==group->items.begin()?nullptr:&it[-1]);
+                    track.tagsFailed=info.incomplete;
+                    if (!info.incomplete || !info.album.empty())
+                        track.setAlbum(std::move(info.album),it==group->items.begin()?nullptr:&it[-1]);
                     if (replaced && &track==lib_.current()) requestCover();
                     if (filter_.active() && !searchDirty_) {
                         searchDirty_=true;
                         SetTimer(window_,sortTimer,180,nullptr);
                     }
                     warming_=true;
-                    if (!info.albumOnly || group->sorting.field==SortField::album) queueMetadataSort(*group);
+                    // Directory scans already supplied the size and modification time.
+                    if ((!backgroundArchive || replaced || !stamp.modified || group->sorting.field>=SortField::artist) &&
+                        (!info.albumOnly || group->sorting.field==SortField::album)) queueMetadataSort(*group);
                 }
                 // Tag reads complete in batches. Off-screen tracks should not
                 // repaint the player or interrupt an unrelated floating tool.
@@ -287,12 +294,15 @@ void App::requestDetails(int id,int index,bool showInfo) {
             }
         }
         warmCache();
-    });
+    },backgroundArchive);
 }
 
 void App::warmCache(bool reset) {
     if (reset) {
         warmGroup_=warmTrack_=0;
+        archiveGroup_=archiveTrack_=0;
+        archiveQueued_=false;
+        KillTimer(window_,archiveTagTimer);
         warming_=false;
     }
     // Keep the queue short so an explicitly selected song can always jump ahead.
@@ -303,19 +313,67 @@ void App::warmCache(bool reset) {
         size_t index=warmTrack_++;
         auto& track=list.items[index];
         if (track.requested || !list.needsDetails(track)) continue;
-        // Archive listings already have size and date. Decompress only on
-        // selection or when the requested ordering needs the audio tags.
+        // Let the first paint and explicit tag sorts run before idle probes.
         const auto field=list.sorting.field;
         if ((list.manualOrder || field<SortField::artist || field>SortField::duration) &&
-            archives::inside(track.path,&lastArchive)) continue;
+            archives::inside(track.path,&lastArchive)) {
+            if (!archiveQueued_) {
+                archiveQueued_=true;
+                archiveGroup_=warmGroup_;
+                archiveTrack_=index;
+                if (!archiveSaveTick_) archiveSaveTick_=GetTickCount64();
+                SetTimer(window_,archiveTagTimer,450,nullptr);
+            }
+            continue;
+        }
         warming_=true;
         requestDetails(list.id,static_cast<int>(index));
     }
+    if (!pendingTags_ && archiveQueued_ && !reset) SetTimer(window_,archiveTagTimer,100,nullptr);
     if (!pendingTags_ && warming_) {
         warming_=false;
-        SetTimer(window_,cacheTimer,1800,nullptr);
+        // Checkpoint long imports even when new results keep arriving sooner
+        // than the usual delayed save. The next background job waits a tick.
+        const auto now=GetTickCount64();
+        const bool checkpoint=archiveQueued_ && now-archiveSaveTick_>=30000;
+        if (checkpoint) archiveSaveTick_=now;
+        SetTimer(window_,cacheTimer,checkpoint?30:1800,nullptr);
     }
     if (!pendingTags_ && (!pendingSorts_.empty() || searchDirty_)) finishMetadataSorts();
+}
+
+void App::warmArchive() {
+    if (!archiveQueued_ || closing_) {KillTimer(window_,archiveTagTimer);return;}
+    if (pendingTags_ || opening_ || drag_.active() || pressed_.control!=Control::none) return;
+    std::filesystem::path lastArchive;
+    auto probe=[&](Playlist& list,int i) {
+        const auto& item=list.items[i];
+        if (item.requested || !list.needsDetails(item,true) || !archives::inside(item.path,&lastArchive)) return false;
+        // Only one low-priority job may be outstanding. Re-resolve rows on
+        // the next tick so removals, filters and drag reorders take effect.
+        KillTimer(window_,archiveTagTimer);
+        requestDetails(list.id,i,true,true);
+        return true;
+    };
+    if (!inTray_ && !IsIconic(window_) && ui_.hasList()) {
+        const auto area=ui_.scrollArea();
+        const auto first=std::max(0,ui_.rowAt(area.top,scroll_));
+        const auto last=std::min(int(rows_.size()),ui_.rowAt(area.bottom,scroll_)+1);
+        for (int i=first;i<last;++i) {
+            const auto row=rows_[i];
+            if (row.track<0) continue;
+            auto list=lib_.find(row.group);
+            if (list && list->valid(row.track) && probe(*list,row.track)) return;
+        }
+    }
+    while (archiveGroup_<lib_.groups.size()) {
+        auto& list=lib_.groups[archiveGroup_];
+        if (archiveTrack_>=list.items.size()) {++archiveGroup_;archiveTrack_=0;continue;}
+        if (probe(list,static_cast<int>(archiveTrack_++))) return;
+    }
+    archiveQueued_=false;
+    archiveSaveTick_=0;
+    KillTimer(window_,archiveTagTimer);
 }
 
 void App::queueMetadataSort(const Playlist& list) {
@@ -384,14 +442,15 @@ void App::requestCover(bool reload,bool canRetry) {
         return;
     }
     const bool showing=g_.showingCover(item->coverKey());
-    reload=reload && !item->unavailable;
+    const auto access=item->unavailable?TrackAccess::cacheOnly:item->access;
+    reload=reload && access==TrackAccess::full;
     if (showing && !reload) return;
     if (item->storedCover.length) {
         auto image=lib_.coverFor(*item);
         if (!image.empty()) {g_.changeCover(std::move(image));return;}
         item->coverKnown=false;
     }
-    if (item->coverKey().empty() && (item->unavailable || (!reload && item->coverKnown))) {
+    if (item->coverKey().empty() && (access==TrackAccess::cacheOnly || (!reload && item->coverKnown))) {
         g_.changeCover({});
         return;
     }
@@ -400,7 +459,7 @@ void App::requestCover(bool reload,bool canRetry) {
     if (!showing && g_.hasCover()) SetTimer(window_,coverDelayTimer,150,nullptr);
     const auto path=item->path;
     const FileStamp stamp{item->modified,item->info.bytes};
-    imports_.cover(item->unavailable?std::filesystem::path{}:path,statePath_,reload?std::string{}:item->coverKey(),
+    imports_.cover(path,statePath_,reload?std::string{}:item->coverKey(),access,
                    [this,path,id=lib_.activeId,stamp,canRetry,showing](CoverResult result) {
         auto group=lib_.active();
         auto current=lib_.current();
@@ -409,23 +468,19 @@ void App::requestCover(bool reload,bool canRetry) {
         KillTimer(window_,coverDelayTimer);
         const bool cached=!result.key.empty();
         if (cached && result.key!=current->coverKey()) {
-            current->storedCover={};
-            const auto previous=group->current?&group->items[group->current-1]:nullptr;
-            current->setCoverKey(std::move(result.key),previous);
+            lib_.rememberCover(*current,std::move(result.key));
             SetTimer(window_,cacheTimer,1800,nullptr);
         }
         // A missing cache file on an offline drive must not erase its key.
         // Never cache a failure or a sidecar as a confirmed absence.
         current->coverKnown=!current->coverKey().empty() || (!result.failed && result.jpeg.empty());
-        if (current->part && current->coverKnown) {
+        if (current->part && current->coverKnown && current->coverKey().empty()) {
             for (auto& track:group->items) {
-                if (&track==current || !track.part || !samePath(track.path,path)) continue;
-                track.coverId=current->coverId;
-                track.storedCover=current->storedCover;
+                if (&track==current || !track.part || !track.coverKey().empty() || !samePath(track.path,path)) continue;
                 track.coverKnown=true;
             }
         }
-        if (result.failed && canRetry && !current->unavailable && !showing)
+        if (result.failed && canRetry && !current->unavailable && current->access==TrackAccess::full && !showing)
             SetTimer(window_,coverRetryTimer,2000,nullptr);
         if (showing && result.jpeg.empty()) return;
         g_.changeCover(std::move(result.jpeg),cached?std::string_view(current->coverKey()):std::string_view{});
@@ -436,6 +491,8 @@ void App::requestCover(bool reload,bool canRetry) {
 void App::refreshGroup(int id) {
     auto group=lib_.find(id);
     if (!group || refreshing_.contains(id)) return;
+    // A folder.jpg may have changed without the audio file changing.
+    previews_.clear();
     if (!group->hasSources()) {
         toast(L"这张专辑还没有文件或文件夹");
         return;
@@ -461,9 +518,26 @@ void App::changed() {
         const bool resume=playing();
         const bool wasFiltered=list->hasFilteredFiles();
         const auto result=lib_.reconcile(data);
+        const bool visibleChange=result.added || result.removed || result.updated || result.renamed || result.availability;
+        if (result.cacheChanged || result.identity) SetTimer(window_,cacheTimer,1800,nullptr);
+        if (!data.changedArchives.empty()) {
+            std::erase_if(previews_,[&](const auto& entry) {
+                return data.changedArchives.contains(archives::container(entry->path));
+            });
+        }
+        if (data.manual) {
+            for (auto& track:list->items) if (track.tagsFailed || track.access!=TrackAccess::full) {
+                track.tagsFailed=false;
+                track.access=TrackAccess::full;
+                update=true;
+            }
+        }
         filterMarkChanged|=wasFiltered!=list->hasFilteredFiles();
-        if (panel_==Panel::formats && popup_.row.group==list->id) {
-            popup_.formatCounts=list->fileCounts();
+        if ((data.manual || visibleChange || result.countsChanged) && panel_==Panel::formats &&
+            popup_.row.group==list->id && !popup_.sourcesEdited &&
+            !popup_.previewPending && popup_.formats==list->formats) {
+            loadFormats(*list);
+            resizeFormats();
             refreshSurface(floating_.window!=nullptr);
         }
         watch|=result.renamed;
@@ -473,7 +547,7 @@ void App::changed() {
         if (adding_.erase(list->id)) {
             if (*notice) toast(notice);
             else if (data.inaccessible) toast(L"部分路径暂时无法访问，已保留关联");
-            else if (!list->size()) toast(list->formats.blocked?L"文件夹已关联，没有符合过滤条件的音频":
+            else if (!list->size()) toast(list->formats.active()?L"文件夹已关联，没有符合过滤条件的音频":
                                                                   L"文件夹已关联，暂未找到音频");
             else if (!result.added) toast(L"文件夹已关联，没有新增曲目");
             refresh();
@@ -482,7 +556,7 @@ void App::changed() {
             // Recheck the rest of the album on selection, not all at once.
             for (auto& item:list->items)
                 if (item.coverKey().empty() && !item.storedCover.length) item.coverKnown=false;
-                if (active && !result) {loadLyrics(); requestCover(true);}
+            if (active && !visibleChange) {loadLyrics(); requestCover(true);}
             refreshing_.erase(list->id);
             watch|=!data.deleted.empty();
             auto message=L"新增 "+std::to_wstring(result.added)+L"  ·  更新 "+std::to_wstring(result.updated)+
@@ -491,7 +565,7 @@ void App::changed() {
             else if (data.inaccessible) message+=L"  ·  部分路径离线";
             toast(std::move(message));
         }
-        if (!result) continue;
+        if (!visibleChange) continue;
         update=true;
         if (active) {
             auto now=lib_.current();
@@ -501,7 +575,8 @@ void App::changed() {
                 if (!now) activatePlaylist(0);
                 if (now && resume) openCurrent(true);
                 else updateCover();
-            } else if (oldRange!=now->range() || (oldTime && (oldTime!=now->modified || oldBytes!=now->info.bytes))) {
+            } else if (oldRange!=now->range() || (oldTime && (oldTime!=now->modified || oldBytes!=now->info.bytes)) ||
+                       (!data.changedArchives.empty() && data.changedArchives.contains(archives::container(now->path)))) {
                 if (player_.active()) openCurrent(resume,opening_?pendingSeek_:playback_.seconds);
                 else updateCover();
             } else if (offline && !now->unavailable) updateCover();

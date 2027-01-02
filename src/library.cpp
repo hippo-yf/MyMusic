@@ -6,6 +6,7 @@
 #include "lyrics.h"
 #include "playlist_binary.h"
 #include <cmath>
+#include <cwctype>
 #include <winrt/base.h>
 #include <algorithm>
 #include <bit>
@@ -80,12 +81,6 @@ FileStamp fileStamp(const fs::path& path) {
     return stampFrom(data);
 }
 
-void Track::setCoverKey(std::string key,const Track* previous) {
-    if (key.empty()) coverId.reset();
-    else if (previous && previous->coverKey()==key) coverId=previous->coverId;
-    else coverId=std::make_shared<const std::string>(std::move(key));
-}
-
 void Track::setAlbum(std::wstring name,const Track* previous) {
     static const auto empty=std::make_shared<const std::wstring>();
     if (name.empty()) album=empty;
@@ -93,8 +88,8 @@ void Track::setAlbum(std::wstring name,const Track* previous) {
     else album=std::make_shared<const std::wstring>(std::move(name));
 }
 
-bool Track::updateStamp(FileStamp stamp) {
-    if (!stamp.modified || (modified==stamp.modified && info.bytes==stamp.bytes)) return false;
+bool Track::updateStamp(FileStamp stamp,bool force) {
+    if (!stamp.modified || (!force && modified==stamp.modified && info.bytes==stamp.bytes)) return false;
     if (modified) {
         coverKnown=false;
         coverId.reset();
@@ -110,6 +105,8 @@ bool Track::updateStamp(FileStamp stamp) {
     level={};
     levelFailed=false;
     modified=stamp.modified;
+    access=TrackAccess::full;
+    tagsFailed=false;
     cached=false;
     unavailable=false;
     return true;
@@ -137,10 +134,58 @@ bool isAudio(const fs::path& path) {
     return (ImportFilter::type(path)&~ImportFilter::sheet)!=0;
 }
 
+std::wstring ImportFilter::archiveType(const fs::path& disk) {
+    auto ext=disk.extension().wstring();
+    auto stem=disk.stem();
+    if (ext==L".001" && archives::supported(stem)) return archiveType(stem);
+    if (!_wcsicmp(stem.extension().c_str(),L".tar")) ext=L".tar"+ext;
+    if (!ext.empty() && ext.front()==L'.') ext.erase(0,1);
+    for (auto& c:ext) c=std::towupper(c);
+    return ext;
+}
+
+bool ImportFilter::allowsArchive(const fs::path& disk) const {
+    return !skipArchives && (blockedArchives.empty() || !blockedArchives.contains(archiveType(disk)));
+}
+
+bool ImportFilter::allowsContainer(const fs::path& path) const {
+    if (!filtersArchives()) return true;
+    const auto disk=archives::container(path);
+    return disk.empty() || allowsArchive(disk);
+}
+
+bool Snapshot::includeArchive(const fs::path& disk,const ImportFilter& filter) {
+    if (!packages.insert(disk).second) return !skippedArchives.contains(disk);
+    if (!filter.allowsArchive(disk)) {
+        skippedArchives.insert(disk);
+        archiveCache.erase(disk);
+        return false;
+    }
+    if (auto it=archiveCache.find(disk);it!=archiveCache.end()) {
+        auto& saved=it->second;
+        // Only query Windows file attributes, never the archive directory.
+        // Pre-cache playlists have a timestamp but no outer byte count.
+        const auto stamp=fileStamp(disk);
+        const bool same=stamp.modified && stamp.modified==saved.file.modified &&
+                        (saved.file.bytes==UINT64_MAX || stamp.bytes==saved.file.bytes) &&
+                        std::all_of(saved.volumes.begin(),saved.volumes.end(),
+                            [](const auto& v){return fileStamp(v.first)==v.second;});
+        if (!manual && same) {
+            saved.file=stamp;
+            unchangedArchives.insert(disk);
+        } else {
+            if (!same && stamp.modified) changedArchives.insert(disk);
+            archiveCache.erase(it);
+        }
+    }
+    return true;
+}
+
 // A directory listing already supplies sizes and last-write times. Do not
 // open each song to validate unchanged metadata on startup or after a rename.
-void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token stop) {
+void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token stop,const ImportFilter& filter) {
     auto scanArchive=[&](const fs::path& disk,const fs::path& folder) {
+        if (!includeArchive(disk,filter) || unchangedArchives.contains(disk)) return true;
         archives::Error error{};
         auto index=archives::list(disk,stop,manual,&error);
         if (!index) {
@@ -149,6 +194,7 @@ void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token st
             return false;
         }
         skippedMembers|=index->encrypted || index->oversize;
+        archiveCache.try_emplace(disk,ArchiveState{index->stamp,index->volumes});
         FolderSource range{folder,recursive};
         for (const auto& [name,entry]:index->files) {
             if (stop.stop_requested()) return false;
@@ -204,12 +250,18 @@ void Snapshot::scanFolder(const fs::path& root,bool recursive,std::stop_token st
     else ++inaccessible;
 }
 
-void Snapshot::checkSingle(const fs::path& path) {
-    if (archives::inside(path)) {
-        bool readable{};
-        const auto stamp=archives::stat(path,&readable);
-        if (!readable) ++inaccessible;
-        if (manual && readable && !stamp.modified) deleted.insert(path);
+void Snapshot::checkSingle(const fs::path& path,const ImportFilter& filter) {
+    fs::path disk;
+    if (archives::inside(path,&disk)) {
+        if (!includeArchive(disk,filter) || unchangedArchives.contains(disk)) return;
+        auto index=archives::list(disk,{},manual && !archiveCache.contains(disk));
+        FileStamp stamp{};
+        if (index) {
+            archiveCache.try_emplace(disk,ArchiveState{index->stamp,index->volumes});
+            const auto member=index->files.find(path.native().substr(disk.native().size()+1));
+            if (member!=index->files.end()) stamp={index->modified,member->second.bytes};
+        } else ++inaccessible;
+        if (manual && index && !stamp.modified) deleted.insert(path);
         else files.emplace(path,stamp);
         return;
     }
@@ -245,20 +297,31 @@ Paths collectAudio(const Paths& input, bool recursive, std::stop_token stop) {
     return files;
 }
 
-void Snapshot::readCues(std::stop_token stop,FileMap* withoutSheet,ImportFilter filter) {
+void Snapshot::readCues(std::stop_token stop,CueProbes* probes,ImportFilter filter) {
     parts.clear();
-    // Music folders are also changed by unrelated artwork, lyrics and
-    // playlist saves. Don't reopen every unindexed FLAC/APE on each event.
-    if (withoutSheet) {
-        if (manual) withoutSheet->clear();
-        else std::erase_if(*withoutSheet,[&](const auto& item){return !files.contains(item.first);});
+    unchangedSheets.clear();
+    FileMap previous;
+    previous.swap(sheetStamps);
+    if (probes) {
+        if (manual) probes->clear();
+        else std::erase_if(*probes,[&](const auto& item){return !files.contains(item.first);});
     }
     // A separate sheet with track names takes precedence over an embedded index.
     for (const auto& sheet:sheets) {
         if (stop.stop_requested()) return;
         if (filter.blocked&ImportFilter::sheet) break;
-        for (auto& song:cue::read(sheet,stop)) {
-            if (!files.contains(song.path) || (filter.blocked && !filter.allows(song.path))) continue;
+        if (!archives::inside(sheet)) {
+            const auto stamp=fileStamp(sheet);
+            if (!stamp.modified) continue;
+            sheetStamps.emplace(sheet,stamp);
+            auto last=previous.find(sheet);
+            if (!manual && last!=previous.end() && last->second==stamp) {
+                unchangedSheets.insert(sheet);
+                continue;
+            }
+        }
+        for (auto& song:cue::read(sheet,stop,&filter,this)) {
+            if (!files.contains(song.path) || (filter.active() && !filter.allows(song.path))) continue;
             auto& tracks=parts[song.path];
             if (tracks.empty() || samePath(tracks.front().part.sheet,sheet))
                 tracks.push_back(std::move(song));
@@ -269,19 +332,24 @@ void Snapshot::readCues(std::stop_token stop,FileMap* withoutSheet,ImportFilter 
         if (stop.stop_requested()) return;
         // An embedded-index probe would decompress every FLAC/APE in the
         // archive. Only read the small external sheets during a folder scan.
-        if (!stamp.modified || !cue::mayContainSheet(path) || parts.contains(path) ||
+        if (!stamp.modified || !cue::mayContainSheet(path) ||
             archives::inside(path,&lastArchive)) continue;
         if (filter.blocked && !filter.allows(path)) continue;
-        if (withoutSheet) {
-            auto found=withoutSheet->find(path);
-            if (found!=withoutSheet->end() && found->second==stamp) continue;
+        if (auto hit=parts.find(path);hit!=parts.end()) {
+            if (probes) (*probes)[path]={stamp,hit->second.front().part.sheet};
+            continue;
+        }
+        if (probes) {
+            auto found=probes->find(path);
+            if (found!=probes->end()) {
+                const auto& known=found->second;
+                if (known.external.empty()?known.file==stamp:unchangedSheets.contains(known.external)) continue;
+            }
         }
         auto tracks=cue::read(path,stop);
         if (stop.stop_requested()) return;
-        if (!tracks.empty()) {
-            parts.emplace(path,std::move(tracks));
-            if (withoutSheet) withoutSheet->erase(path);
-        } else if (withoutSheet) withoutSheet->insert_or_assign(path,stamp);
+        if (!tracks.empty()) parts.emplace(path,std::move(tracks));
+        if (probes) (*probes)[path]={stamp,{}};
     }
 }
 
@@ -314,6 +382,7 @@ int Playlist::appendCue(const cue::Songs& songs) {
             it->assignPart(song);
             it->level={};it->cached=false;
         }
+        items[index].direct=true;
     }
     return first<0?-1:applyOrder(first);
 }
@@ -327,7 +396,7 @@ int Playlist::append(const Paths& paths) {
         const auto type=ImportFilter::type(path);
         if (!(type&~ImportFilter::sheet)) continue;
         auto normal = path.lexically_normal();
-        if (formats.blocked&type) continue;
+        if ((formats.blocked&type) || !formats.allowsContainer(normal)) continue;
         excluded.erase(normal);
         auto [it, added] = known.try_emplace(normal, size());
         if (firstAdded < 0) firstAdded = it->second;
@@ -336,12 +405,14 @@ int Playlist::append(const Paths& paths) {
             track.path=std::move(normal);
             track.useFilename();
         }
+        items[it->second].direct=true;
     }
     return size()==before ? firstAdded : applyOrder(firstAdded);
 }
 
 bool Playlist::hasFilteredFiles() const {
-    if (!formats.blocked) return false;
+    if (!formats.active()) return false;
+    if (formats.filtersArchives() && skippedArchives_) return true;
     if (!filteredOut.empty()) return true;
     // Check the scan totals, not the entire album, on each header repaint.
     // Unused CUE sheets may be counted even when their format is enabled.
@@ -364,6 +435,7 @@ ImportFilter::Counts Playlist::fileCounts() const {
     for (const auto& t:items) collect(t);
     for (const auto& entry:filteredOut) collect(entry.track);
     auto count=[&](const fs::path& path) {
+        if (!formats.allowsContainer(path)) return;
         if (auto type=ImportFilter::type(path)) ++counts[std::countr_zero(type)];
     };
     for (const auto& file:split) count(file);
@@ -374,6 +446,10 @@ ImportFilter::Counts Playlist::fileCounts() const {
 }
 
 Changes Playlist::setFormats(ImportFilter filter) {
+    if (filter!=formats) {
+        archiveCache.clear();
+        sheetStamps.clear();
+    }
     formats=filter;
     Changes changes;
     // A folder can supply the whole audio file (or its embedded index)
@@ -479,6 +555,10 @@ void Playlist::clear() {
     items.clear();
     filteredOut.clear();
     unlistedFiles_={};
+    packages_.clear();
+    archiveCache.clear();
+    sheetStamps.clear();
+    skippedArchives_=false;
     current = -1;
     resumeSeconds.reset();
     resetShuffle();
@@ -676,15 +756,173 @@ void Playlist::addFolder(fs::path root,bool recursive) {
     if (root!=root.root_path() && root.filename().empty()) root=root.parent_path();
     for (auto& source:folders) {
         if (samePath(source.root,root)) {
+            if (recursive && !source.recursive) {
+                archiveCache.clear();
+                sheetStamps.clear();
+            }
             source.recursive|=recursive;
             return;
         }
     }
+    if (!archiveCache.empty()) {
+        // A new source can expand a previously indexed subfolder or single.
+        const auto archive=archives::container(root);
+        FolderSource source{root,recursive};
+        std::erase_if(archiveCache,[&](const auto& a) {
+            return samePath(a.first,archive) || (recursive && source.contains(a.first));
+        });
+    }
+    sheetStamps.clear();
     folders.push_back({std::move(root),recursive});
 }
 
 bool Playlist::linked(const fs::path& path) const {
     return std::any_of(folders.begin(),folders.end(),[&](const auto& f){return f.contains(path);});
+}
+
+namespace {
+const fs::path& sourcePath(const Track& track) {
+    return track.part && cue::isSheet(track.part->sheet)?track.part->sheet:track.path;
+}
+}
+
+bool Playlist::hasSourceOptions() const {
+    if (formats.filtersArchives()) return true;
+    if (folders.empty()) return false;
+    auto shared=[&](const Track& t){return t.direct && linked(t.path);};
+    return std::any_of(items.begin(),items.end(),shared) ||
+           std::any_of(filteredOut.begin(),filteredOut.end(),[&](const auto& h){return shared(h.track);});
+}
+
+int FolderTotals::selected(uint32_t blocked) const {
+    const auto& counts=blocked&ImportFilter::sheet?withoutSheets:tracks;
+    int n=0;
+    for (size_t i=0;i<counts.size();++i) if (!(blocked&(1u<<i))) n+=counts[i];
+    return n;
+}
+
+std::vector<AlbumSource> Playlist::sources(std::vector<FolderTotals>* totals) const {
+    std::vector<AlbumSource> result;
+    if (totals) totals->clear();
+    // A blocked type can have unlisted files with no Track. Get per-folder
+    // totals for those on the worker only if the user changes a choice.
+    if (formats.blocked) totals=nullptr;
+    for (const auto& folder:folders) {
+        if (totals) totals->push_back({result.size()});
+        result.push_back({folder.root,true,folder.recursive});
+    }
+    std::map<fs::path,size_t,PathLess> singles;
+    std::set<fs::path,PathLess> images;
+    auto count=[&](const Track& t,bool visible) {
+        bool linked=false;
+        const bool whole=totals && visible &&
+            (!t.part || !cue::isSheet(t.part->sheet) || images.insert(t.path).second);
+        for (size_t i=0;i<folders.size();++i) {
+            if (!folders[i].contains(t.path)) continue;
+            linked=true;
+            if (visible) ++result[i].songs;
+            if (totals && visible) {
+                if (auto type=ImportFilter::type(t.path)) {
+                    const auto bit=std::countr_zero(type);
+                    ++(*totals)[i].tracks[bit];
+                    if (whole) ++(*totals)[i].withoutSheets[bit];
+                }
+            }
+        }
+        if (linked && !t.direct) return;
+        const auto& path=sourcePath(t);
+        auto [it,added]=singles.try_emplace(path,result.size());
+        if (added) result.push_back({path});
+        if (visible) ++result[it->second].songs;
+    };
+    for (const auto& track:items) count(track,true);
+    for (const auto& hidden:filteredOut) count(hidden.track,false);
+    return result;
+}
+
+std::map<std::wstring,uint32_t> Playlist::archiveCounts() const {
+    auto disks=packages_;
+    for (const auto& folder:folders) {
+        auto disk=archives::container(folder.root);
+        if (!disk.empty()) disks.insert(std::move(disk));
+    }
+    fs::path disk;
+    auto collect=[&](const Track& track) {
+        if (archives::inside(track.path,&disk)) disks.insert(disk);
+    };
+    for (const auto& track:items) collect(track);
+    for (const auto& hidden:filteredOut) collect(hidden.track);
+    std::map<std::wstring,uint32_t> counts;
+    for (const auto& path:disks) ++counts[ImportFilter::archiveType(path)];
+    return counts;
+}
+
+Changes Playlist::editSources(const std::vector<AlbumSource>& sources,cue::Songs additions) {
+    std::vector<FolderSource> next;
+    std::set<fs::path,PathLess> singles,fresh;
+    for (const auto& source:sources) {
+        if (source.folder) {
+            auto existing=std::find_if(folders.begin(),folders.end(),[&](const auto& f){return samePath(f.root,source.path);});
+            next.push_back({source.path,source.recursive,existing==folders.end()?0:existing->fileId});
+        } else {
+            singles.insert(source.path);
+            if (source.added) fresh.insert(source.path);
+        }
+    }
+    if (next.empty() || folders.empty() || !samePath(next.front().root,folders.front().root)) folderName=false;
+    folders=std::move(next);
+    std::erase_if(excluded,[&](const auto& path){return !linked(path);});
+    // Retain a file covered by any remaining folder or explicit source.
+    // Compact visible and hidden slots together, preserving the current song.
+    Changes changes;
+    changes.identity=true;
+    auto keep=[&](Track& t) {
+        t.direct=singles.contains(sourcePath(t));
+        if (t.direct) fresh.erase(sourcePath(t));
+        return t.direct || linked(t.path);
+    };
+    const int old=current;
+    int cursor=-1,i=0;
+    auto hidden=filteredOut.begin();
+    std::erase_if(items,[&](Track& t) {
+        while (hidden!=filteredOut.end() && hidden->before<=i) (hidden++)->before-=changes.removed;
+        const bool retain=keep(t);
+        if (i==old) {cursor=i-changes.removed;changes.selectedFiltered=!retain;}
+        ++i;
+        if (!retain) ++changes.removed;
+        return !retain;
+    });
+    for (;hidden!=filteredOut.end();++hidden) hidden->before=size();
+    std::erase_if(filteredOut,[&](auto& h){return !keep(h.track);});
+    if (changes.selectedFiltered) {
+        resumeSeconds.reset();
+        if (mode==Mode::reverse && cursor>0) --cursor;
+    }
+    current=cursor<0?first():std::min(cursor,size()-1);
+    packages_.clear();
+    unlistedFiles_={};
+    archiveCache.clear();
+    sheetStamps.clear();
+    skippedArchives_=false;
+    if (!fresh.empty()) {
+        // A new source can be initially hidden. Apply its filter after it
+        // has joined the album so that enabling the format can restore it.
+        auto filter=std::exchange(formats,{});
+        const int before=size();
+        std::erase_if(additions,[&](const auto& song){
+            return !fresh.contains(song.path) && !fresh.contains(song.part.sheet);
+        });
+        for (const auto& song:additions) fresh.erase(song.path);
+        Paths added;
+        for (const auto& source:sources)
+            if (fresh.contains(source.path) && isAudio(source.path)) added.push_back(source.path);
+        if (!added.empty()) append(added);
+        if (!additions.empty()) appendCue(additions);
+        changes.added=size()-before;
+        formats=std::move(filter);
+    }
+    resetShuffle();
+    return changes;
 }
 
 bool FolderSource::contains(const fs::path& path) const {
@@ -708,7 +946,7 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
     refreshNames(snapshot,changes);
     if (changes.renamed) canRestoreOrder_=false;
     // Renaming a file can also change its extension.
-    if (changes.renamed && (formats.blocked || !filteredOut.empty())) {
+    if (changes.renamed && (formats.active() || !filteredOut.empty())) {
         auto delta=setFormats(formats);
         changes.added+=delta.added;
         changes.removed+=delta.removed;
@@ -724,9 +962,24 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
     std::set<fs::path,PathLess> unlisted;
     std::set<const cue::Song*> present;
     std::set<const fs::path*> expanding;
+    changes.countsChanged=packages_!=snapshot.packages;
+    packages_=snapshot.packages;
+    skippedArchives_=!snapshot.skippedArchives.empty();
+    fs::path lastArchive;
+    auto unchanged=[&](const fs::path& path) {
+        return !snapshot.unchangedArchives.empty() && archives::inside(path,&lastArchive) &&
+               snapshot.unchangedArchives.contains(lastArchive);
+    };
+    auto replaced=[&](const fs::path& path) {
+        return !snapshot.changedArchives.empty() && archives::inside(path,&lastArchive) &&
+               snapshot.changedArchives.contains(lastArchive);
+    };
+    auto skipped=[&](const fs::path& path) {
+        return !snapshot.skippedArchives.empty() && snapshot.skippedArchives.contains(archives::container(path));
+    };
     auto deleted=[&](const fs::path& path) {
         // A bad package must not block removals elsewhere in a healthy folder.
-        if (!snapshot.unreadableArchives.empty() && snapshot.unreadableArchives.contains(archives::container(path)))
+        if (skipped(path) || (!snapshot.unreadableArchives.empty() && snapshot.unreadableArchives.contains(archives::container(path))))
             return false;
         return snapshot.deleted.contains(path) || std::any_of(snapshot.scanned.begin(),snapshot.scanned.end(),
             [&](const auto& source){return source.contains(path);});
@@ -740,6 +993,7 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
     };
     std::erase_if(filteredOut,[&](FilteredTrack& entry) {
         auto& track=entry.track;
+        if (unchanged(track.path) || skipped(track.path)) return false;
         auto file=snapshot.files.find(track.path);
         if ((file==snapshot.files.end() && deleted(track.path)) ||
             (file!=snapshot.files.end() && file->second.modified && lostSheet(track))) {
@@ -749,7 +1003,7 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
         track.unavailable=file==snapshot.files.end() || !file->second.modified;
         if (file!=snapshot.files.end()) {
             if (!formats.allows(track.path)) known.insert(&file->first);
-            if (!track.unavailable && track.updateStamp(file->second)) changes.identity=true;
+            if (!track.unavailable && track.updateStamp(file->second,replaced(track.path))) changes.identity=true;
         }
         return false;
     });
@@ -764,6 +1018,7 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
             ++nextHidden;
         }
         ++index;
+        if (unchanged(item.path)) return false;
         const auto found=snapshot.files.find(item.path);
         if (found==snapshot.files.end() && deleted(item.path)) {
             ++changes.removed;
@@ -785,7 +1040,7 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
             if (!item.part && !item.title.empty() && item.title==item.nameView()) item.useFilename();
             item.path=found->first;
         }
-        bool updated=item.updateStamp(found->second) || renamed;
+        bool updated=item.updateStamp(found->second,replaced(item.path)) || renamed;
         if (auto p=snapshot.parts.find(item.path);p!=snapshot.parts.end() &&
             !p->second.empty() && formats.allows(item.path,p->second.front().part)) {
             const auto& parts=p->second;
@@ -805,13 +1060,29 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
         return false;
     });
     for (;nextHidden!=filteredOut.end();++nextHidden) nextHidden->before=size();
+    const auto previousCounts=unlistedFiles_;
     unlistedFiles_={};
+    auto nextCache=snapshot.archiveCache;
+    for (const auto& disk:snapshot.unchangedArchives) {
+        auto& extra=nextCache.at(disk).unlisted;
+        // The monitor knows the file stamps. Only the reconciled playlist
+        // knows which filtered files have no corresponding stored track.
+        if (auto previous=archiveCache.find(disk);previous!=archiveCache.end())
+            extra=previous->second.unlisted;
+        for (size_t i=0;i<extra.size();++i) unlistedFiles_[i]+=extra[i];
+    }
+    auto countUnlisted=[&](const fs::path& path,int bit) {
+        ++unlistedFiles_[bit];
+        if (nextCache.empty() || !archives::inside(path,&lastArchive)) return;
+        if (auto it=nextCache.find(lastArchive);it!=nextCache.end()) ++it->second.unlisted[bit];
+    };
     for (const auto& [path,stamp]:snapshot.files) {
         if (!stamp.modified || excluded.contains(path) || (!linked(path) && !expanding.contains(&path))) continue;
+        if (!formats.allowsContainer(path)) continue;
         if (formats.blocked) {
             const auto type=ImportFilter::type(path);
             if (formats.blocked&type) {
-                if (!known.contains(&path)) ++unlistedFiles_[std::countr_zero(type)];
+                if (!known.contains(&path)) countUnlisted(path,std::countr_zero(type));
                 continue;
             }
         }
@@ -840,7 +1111,16 @@ Changes Playlist::reconcile(const Snapshot& snapshot) {
             if (t.part) sheets.erase(t.part->sheet);
         });
         for (const auto& file:sheets)
-            if (linked(file)) ++unlistedFiles_[std::countr_zero(ImportFilter::sheet)];
+            if (linked(file) && formats.allowsContainer(file)) countUnlisted(file,std::countr_zero(ImportFilter::sheet));
+    }
+    changes.countsChanged|=previousCounts!=unlistedFiles_;
+    if (archiveCache!=nextCache) {
+        archiveCache=std::move(nextCache);
+        changes.cacheChanged=true;
+    }
+    if (sheetStamps!=snapshot.sheetStamps) {
+        sheetStamps=snapshot.sheetStamps;
+        changes.cacheChanged=true;
     }
     if (changes.updated) canRestoreOrder_=false;
     if (changes.added || changes.removed || changes.renamed ||
@@ -1145,10 +1425,28 @@ bool Library::hasCue() const {
 }
 
 bool Library::hasFormatFilters() const {
-    return std::any_of(groups.begin(),groups.end(),[](const Playlist& list){return list.formats.blocked!=0;});
+    return std::any_of(groups.begin(),groups.end(),[](const Playlist& list){return list.formats.active();});
+}
+
+bool Library::hasSourceOptions() const {
+    return std::any_of(groups.begin(),groups.end(),[](const Playlist& list){return list.hasSourceOptions();});
+}
+
+bool Library::hasScanCache() const {
+    for (const auto& list:groups) {
+        if (!list.sheetStamps.empty()) return true;
+        for (const auto& [disk,state]:list.archiveCache)
+            if (state.file.bytes!=UINT64_MAX) return true;
+    }
+    return false;
 }
 
 Library::PlaylistEncoding Library::playlistEncoding() const {
+    if (hasScanCache()) return PlaylistEncoding::scanCache;
+    if (hasSourceOptions()) return PlaylistEncoding::sourceOptions;
+    if (session.display.compactHeight()) return PlaylistEncoding::compactHeight;
+    if (session.display.height) return PlaylistEncoding::playlistHeight;
+    if (session.display!=PlaylistDisplay{}) return PlaylistEncoding::playlistDisplay;
     if (hasFormatFilters()) return PlaylistEncoding::albumFormats;
     if (!session.lyricFolders.empty()) return PlaylistEncoding::lyricFolders;
     // Earlier readers also reject standalone APE files in a track record.

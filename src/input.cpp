@@ -42,6 +42,7 @@ Hit App::hoverHit(Point p,bool onFloating) {
                 if (buttons[i].contains(p)) return {id,i};
             return {Control::panelBody};
         };
+        if (panel_==Panel::listSettings) return match(ui_.listSettings,listSetting);
         if (panel_==Panel::spectrum) {
             auto shape=match(ui_.spectrumShapes,spectrumShape);
             if (shape.control==spectrumShape) return shape;
@@ -126,8 +127,19 @@ void App::openPanel(Panel requested) {
     if (editingFrequency()) finishFrequency(false);
     if (edit_) closeEditor();
     if (panel_==Panel::picker) {++browseId_;imports_.cancelBrowse();}
+    if (panel_==Panel::formats) {
+        imports_.cancelSources();
+        popup_.previewPending=popup_.savePending=false;
+        if (requested!=Panel::picker) {
+            popup_.sources={};
+            popup_.folderTotals={};
+            popup_.sourceParts={};
+            popup_.archiveCounts.clear();
+        }
+    }
     if (panel_==Panel::info) info_={};
     panel_ = requested == panel_ && requested<Panel::commands ? Panel::none : requested;
+    listSettingFocus_=-1;
     if (panel_==Panel::hotkeys && retryHotkeys_) retryPlaybackHotkeys();
     if (!movablePanel()) closeFloating();
     if (panel_==Panel::eq) {
@@ -211,7 +223,8 @@ void App::mouseMove(Point p,bool onFloating) {
         showTip_=false;
         KillTimer(window_,tipTimer);
         if (h.control!=Control::none && h.control!=Control::infoLine && pressed_.control==Control::none &&
-            !(ui_.sideLyrics && (h.control==Control::lyric || h.control==Control::lyricsTab)) && h.control!=Control::listTab)
+            !(ui_.sideLyrics && (h.control==Control::lyric || h.control==Control::lyricsTab || h.control==Control::listTab)) &&
+            !(h.control==Control::row && lib_.session.display.tip==FilenameTip::never))
             SetTimer(window_,tipTimer,600,nullptr);
         if (previousSurface!=onFloating) refreshSurface(previousSurface);
         refreshSurface(onFloating);
@@ -219,6 +232,7 @@ void App::mouseMove(Point p,bool onFloating) {
     auto fraction = [p](Rect r) { return std::clamp((p.x-r.left)/r.width(),0.f,1.f); };
     auto vertical=[p](Rect r){return std::clamp((r.bottom-p.y)/r.height(),0.f,1.f);};
     switch (pressed_.control) {
+    case Control::formatScroll: formatScroll(p,0);break;
     case Control::fontScroll: {
         const int script=pressed_.index;
         const auto r=ui_.fontLists[script];
@@ -284,6 +298,34 @@ void App::mouseMove(Point p,bool onFloating) {
     }
 }
 
+void App::changeListSetting(int index,int steps) {
+    if (index<0 || index>=int(ui_.listSettings.size())) return;
+    auto& d=lib_.session.display;
+    const auto before=d;
+    if (index<3) d.tip=static_cast<FilenameTip>(index);
+    else if (index<7) {
+        auto& value=d.*PlaylistDisplay::fields[index-3];
+        value=!value;
+    } else {
+        const auto setting=d.adjustment((index-7)/3);
+        const int direction=(index-7)%3-1;
+        const int next=direction?std::clamp(setting.value+direction*steps,setting.minimum,setting.maximum):setting.reset;
+        if (direction && next==setting.value) return;
+        d.*setting.field=next;
+    }
+    if (d==before) return;
+    if (!d.cover) previews_.clear();
+    if (before.rowHeight()!=d.rowHeight() || before.albumHeight()!=d.albumHeight()) {
+        // Preserve the first visible row, including the fractional scroll.
+        scroll_=ui_.albums.remap(scroll_,ui_.frozenRow>=0,before,d);
+        if (filter_.active()) unfilteredScroll_=unfilteredAlbums_.remap(unfilteredScroll_,unfilteredPinned_,before,d);
+        layout();
+    }
+    showTip_=false;
+    SetTimer(window_,cacheTimer,1200,nullptr);
+    refresh();
+}
+
 void App::click(Hit button) {
     if (button.control>=Control::choice) {popupClick(button);return;}
     if (button.control>=Control::eqCount && button.control<=Control::eqSave) {eqClick(button);return;}
@@ -292,13 +334,14 @@ void App::click(Hit button) {
     switch (button.control) {
     case Control::minimize: ShowWindow(window_,SW_MINIMIZE); break;
     case Control::maximize: ShowWindow(window_,IsZoomed(window_)?SW_RESTORE:SW_MAXIMIZE); break;
-    case Control::close: PostMessageW(window_,WM_CLOSE,0,0); break;
+    case Control::close: hideToTray(); break;
     case Control::pin:
         if (SetWindowPos(window_,pinned_?HWND_NOTOPMOST:HWND_TOPMOST,0,0,0,0,
                          SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)) pinned_=!pinned_;
         break;
     case Control::playlist: togglePlaylist(); break;
     case Control::listTab: showLyricsPane(false); break;
+    case Control::listSetting: listSettingFocus_=-1; changeListSetting(button.index); return;
     case Control::lyricsTab: showLyricsPane(true); break;
     case Control::locateTrack: locateCurrentTrack(); break;
     case Control::lyric: clickLyrics(); break;
@@ -456,6 +499,18 @@ void App::key(UINT code,bool repeat,HWND source) {
         return;
     }
     if (repeat && code!=VK_LEFT && code!=VK_RIGHT && code!=VK_UP && code!=VK_DOWN) return;
+    if (keyPanel==Panel::listSettings) {
+        const int count=int(ui_.listSettings.size());
+        const bool back=code==VK_UP || code==VK_LEFT || (code==VK_TAB && shift);
+        if (code==VK_ESCAPE) openPanel(Panel::none);
+        else if (code==VK_RETURN || code==VK_SPACE) changeListSetting(listSettingFocus_);
+        else if (back || code==VK_TAB || code==VK_DOWN || code==VK_RIGHT) {
+            if (listSettingFocus_<0) listSettingFocus_=back?count-1:0;
+            else listSettingFocus_=(listSettingFocus_+(back?-1:1)+count)%count;
+            refreshSurface(floating_.window!=nullptr);
+        }
+        return;
+    }
     if (keyPanel==Panel::rate && !ctrl && code=='P') {click({Control::keepPitch});return;}
     if (keyPanel==Panel::spectrum || (keyPanel==Panel::none && focus_.control==Control::visualizer)) {
         if (!ctrl && (code==VK_LEFT || code==VK_RIGHT || code==VK_DOWN || code==VK_UP)) {

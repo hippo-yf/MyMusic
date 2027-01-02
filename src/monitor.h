@@ -33,7 +33,10 @@ private:
         std::vector<SourceName> singles;
         std::set<std::filesystem::path,PathLess> sheets;
         ImportFilter formats;
-        void scan(Snapshot& data,DirectoryMap& directories,Snapshot::FileMap& withoutSheet,std::stop_token stop);
+        ArchiveStates archiveCache;
+        Snapshot::FileMap sheetStamps;
+        Snapshot::CueProbes probes;
+        void scan(Snapshot& data,DirectoryMap& directories,std::stop_token stop);
     };
     HWND window_;
     std::mutex mutex_;

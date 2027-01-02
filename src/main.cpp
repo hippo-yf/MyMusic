@@ -9,13 +9,14 @@
 
 static constexpr wchar_t playerClass[]=L"MyMusic.LocalPlayer";
 
-static Paths arguments() {
+static Paths arguments(bool& tray) {
     Paths files;
     int argc{};
     auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     if (argv) {
         for (int i=1;i<argc;++i) {
             if (!*argv[i]) continue;
+            if (argc==2 && !wcscmp(argv[i],L"--tray")) {tray=true;continue;}
             std::error_code ec;
             // A running player may have a different working directory.
             auto path=std::filesystem::absolute(argv[i],ec);
@@ -26,7 +27,7 @@ static Paths arguments() {
     return files;
 }
 
-static int run(HINSTANCE instance, int show, Paths files) {
+static int run(HINSTANCE instance, int show, Paths files,bool tray) {
     WNDCLASSEXW wc{sizeof(wc)};
     wc.hInstance = instance;
     wc.lpfnWndProc = playerWindowProc;
@@ -53,7 +54,8 @@ static int run(HINSTANCE instance, int show, Paths files) {
                  SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE);
     app.start(std::move(files));
     app.enablePlaybackHotkeys();
-    ShowWindow(window, app.initialShow(show));
+    ShowWindow(window,tray?SW_HIDE:app.initialShow(show));
+    if (tray) app.hideToTray();
     UpdateWindow(window);
     winrt::handle frameTimer{CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                   TIMER_MODIFY_STATE|SYNCHRONIZE)};
@@ -68,7 +70,8 @@ static int run(HINSTANCE instance, int show, Paths files) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
-        auto files=arguments();
+        bool tray=false;
+        auto files=arguments(tray);
         winrt::handle lock{CreateMutexW(nullptr,FALSE,L"Local\\MyMusic.LocalPlayer")};
         if (!lock) return 1;
         std::wstring payload;
@@ -98,7 +101,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         // Avoid Explorer matching a portable copy to a shortcut's static icon.
         // Keep the same taskbar identity across upgrades and theme changes.
         SetCurrentProcessExplicitAppUserModelID(L"HippoYf.MyMusic");
-        int result = run(instance,show,std::move(files));
+        int result = run(instance,show,std::move(files),tray);
         winrt::uninit_apartment();
         ReleaseMutex(lock.get());
         return result;

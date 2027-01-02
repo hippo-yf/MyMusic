@@ -1,4 +1,5 @@
 #include "app.h"
+#include "cover_fixture.h"
 #include "test_keys.h"
 #include "eq_curve.h"
 #include "wave.h"
@@ -448,7 +449,11 @@ class ViewTest {
             app.playback_.seconds=position;
             const auto tick=draw(true);
             const auto full=draw(false);
-            require(tick==full,"clock repaint must match full composition");
+            if (tick!=full) {
+                const auto pixel=(std::mismatch(tick.begin(),tick.end(),full.begin()).first-tick.begin())/4;
+                throw std::runtime_error(std::format("clock repaint differs at ({}, {}) in {}x{} at {} s",
+                                                     pixel%width,pixel/width,width,height,position));
+            }
         }
         // Both play and pause should blend directly into the background.
         for (bool playing:{false,true}) {
@@ -706,6 +711,12 @@ class ViewTest {
         };
         require(fixed.right-fixed.left==std::lround(Layout::miniWidth*app.scale_) &&
                 fixed.bottom-fixed.top==std::lround(Layout::miniHeight*app.scale_),"fixed mini size");
+        app.windowMenu({12,40});
+        const auto exitIndex=int(app.popup_.options.size())-1;
+        require(ui.panel.bottom<=ui.height && app.popup_.options.back().action==Action::exitPlayer &&
+                app.popupHit({ui.panel.cx(),ui.panel.bottom-16})==Hit{Control::choice,exitIndex},
+                "mini player caption menu keeps the exit command reachable");
+        app.cancelPopup();
         tap(ui[visualizer]);
         const auto settingsWindow=app.floating_.window;
         RECT initialSettings{},afterSwitch{};
@@ -875,6 +886,97 @@ class ViewTest {
         };
         const int x=player.right+160, y=player.top+160;
         const auto initial=app.lib_.theme;
+        auto& display=app.lib_.session.display;
+        const auto beforeDisplay=display;
+        auto context=[&](Point p) {
+            auto point=pixels(owner,p);
+            ClientToScreen(owner,&point);
+            SendMessageW(owner,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(owner),MAKELPARAM(point.x,point.y));
+        };
+        require(display.cover && display.tip==FilenameTip::truncated,"default covers and clipped-name hints");
+        context({ui[lyricsTab].cx(),ui[lyricsTab].cy()});
+        require(app.panel_==Panel::none && !floating.window && ui.hasList(),"inactive lyrics tab ignores right-click");
+        app.click({lyricsTab});
+        app.mouseMove({ui[lyricsTab].cx(),ui[lyricsTab].cy()});
+        for (auto control:{lyricsTab,lyric}) {
+            context({ui[control].cx(),ui[control].cy()});
+            require(ui.sideLyrics && app.panel_==Panel::commands && app.popup_.action==Action::chooseLyrics,
+                    "right-click active lyrics tab or text opens lyric settings");
+            app.openPanel(Panel::none);
+        }
+        app.click({listTab});
+        context({ui[listTab].cx(),ui[listTab].cy()});
+        require(app.panel_==Panel::listSettings && floating.window,"right-click the playlist tab to open display settings");
+        checkIndependent();
+        const auto artistBox=ui.listSettings[4],albumBox=ui.listSettings[5];
+        require(artistBox.cy()==albumBox.cy() && artistBox.right<albumBox.left &&
+                artistBox.top==ui.listSettings[3].bottom && albumBox.bottom==ui.listSettings[6].top &&
+                ui.panel.height()==324,"artist and album share one row with separate targets");
+        tap(floating.window,box(artistBox.right-20,artistBox.cy(),36,20));
+        require(!display.artist && !display.album,"artist switch leaves the album setting alone");
+        tap(floating.window,box(albumBox.right-20,albumBox.cy(),36,20));
+        require(!display.artist && display.album,"album switch leaves the artist setting alone");
+        tap(floating.window,artistBox);
+        tap(floating.window,albumBox);
+        require(display==beforeDisplay,"both labels restore their own setting");
+        for (int i:{0,6}) tap(floating.window,ui.listSettings[i]);
+        require(!display.cover && display.tip==FilenameTip::always,"cover and hint defaults can be overridden");
+        for (int i:{2,3,4,5,6,9}) tap(floating.window,ui.listSettings[i]);
+        require(display==PlaylistDisplay{FilenameTip::truncated,false,false,true,true,15,4} &&
+                ui.rowHeight==51 && ui.listSettings.size()==13,"playlist has only font and height adjustments");
+        auto wheelPos=pixels(floating.window,{ui.listSettings[8].cx(),ui.listSettings[8].cy()});
+        ClientToScreen(floating.window,&wheelPos);
+        SendMessageW(floating.window,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),MAKELPARAM(wheelPos.x,wheelPos.y));
+        require(display.size==16 && ui.rowHeight==54,"wheel over playlist font size adjusts the list");
+        tap(floating.window,ui.listSettings[8]);
+        tap(floating.window,ui.listSettings[11]);
+        require(ui.rowHeight==48,"clicking each value restores the default row geometry");
+        tap(floating.window,ui.listSettings[12]);
+        require(display.height==49 && ui.rowHeight==49,"manual height starts at the actual row height");
+        auto heightWheel=[&](int ticks) {
+            const auto box=ui.listSettings[11];
+            auto point=pixels(floating.window,{box.cx(),box.cy()});
+            ClientToScreen(floating.window,&point);
+            SendMessageW(floating.window,WM_MOUSEWHEEL,MAKEWPARAM(0,ticks*WHEEL_DELTA),MAKELPARAM(point.x,point.y));
+        };
+        heightWheel(-3);
+        tap(floating.window,ui.listSettings[9]);
+        require(display.size==15 && display.height==46 && ui.rowHeight==46,
+                "wheel over row height preserves independent font size");
+        app.changeListSetting(9,9);
+        require(display.height==46 && ui.rowHeight==display.minimumHeight() && ui.rowHeight>46,
+                "a large font temporarily expands a compact manual row");
+        tap(floating.window,ui.listSettings[10]);
+        tap(floating.window,ui.listSettings[8]);
+        require(display.height==46 && ui.rowHeight==46,"shrinking the font restores the preferred manual height");
+        heightWheel(-100);
+        require(display.height==display.minimumHeight() && ui.rowHeight==display.height,"row height has a safe lower bound");
+        heightWheel(100);
+        require(ui.rowHeight==PlaylistDisplay::maxHeight,"wheel respects the maximum row height");
+        tap(floating.window,ui.listSettings[11]);
+        require(!display.height && ui.rowHeight==48,"reset restores automatic height");
+        tap(floating.window,ui.listSettings[5]);
+        require(display.singleLine() && display.cover && ui.rowHeight==28 && ui.albumHeight==40,
+                "hiding all text fields compacts songs and preserves the album controls");
+        for (int i=0;i<4;++i) tap(floating.window,ui.listSettings[10]);
+        require(ui.rowHeight==24 && display.height==24,"single-line songs support compact height");
+        tap(floating.window,ui.listSettings[11]);
+        heightWheel(-100);
+        require(display.height==24 && ui.rowHeight==24,"manual single-line height can go below the two-line minimum");
+        for (int toggle:{3,4,5}) {
+            tap(floating.window,ui.listSettings[toggle]);
+            require(!display.singleLine() && ui.rowHeight>=40 && display.height==24,"each text field reserves a second line");
+            tap(floating.window,ui.listSettings[toggle]);
+            require(ui.rowHeight==24,"compact manual height returns when the field is hidden");
+        }
+        tap(floating.window,ui.listSettings[11]);
+        tap(floating.window,ui.panelClose);
+        require(!floating.window,"close the playlist display tool");
+        context({ui.list.cx(),ui.list.bottom-6});
+        require(app.panel_==Panel::listSettings && floating.window,"right-clicking empty playlist space opens the same tool");
+        app.openPanel(Panel::none);
+        display=beforeDisplay;
+        app.layout();
         resizePlayer(true);
         app.click({equalizer});
         require(floating.window && ui.panel.width()==540 && ui.panel.height()==486 &&
@@ -1366,6 +1468,12 @@ class ViewTest {
         app.searchDirty_=true;
         app.finishMetadataSorts();
         require(app.filter_.total==1 && app.rows_[1]==Row{lib.defaultId,1},"metadata refreshes results");
+        app.changeListSetting(3);
+        app.changeListSetting(4);
+        require(app.unfilteredScroll_==75 && ui.rowHeight==28,
+                "changing to single lines during search preserves the unfiltered album and fractional song position");
+        app.changeListSetting(4);
+        app.changeListSetting(3);
         app.click({searchClear});
         require(!app.filter_.active() && app.rows_==original && app.searchEdit_ && app.scroll_==108,
                 "clear restores scroll, original order and folded albums");
@@ -1413,13 +1521,13 @@ class ViewTest {
         app.rebuild(false);
         app.scrollTo(0);
         const int header=app.rowIndex({book.id});
-        const float boundary=header*Layout::rowHeight;
+        const float boundary=header*ui.rowHeight;
         require(header>0 && app.rows_==lib.rows() && ui.frozenRow<0 && !ui[locateTrack].width(),
                 "a later album stays below earlier albums and has no off-screen link");
-        app.scrollTo(boundary-Layout::rowHeight);
+        app.scrollTo(boundary-ui.rowHeight);
         const auto ordinary=ui.row(header,app.scroll_);
         const auto link=ui[locateTrack];
-        require(ui.frozenRow<0 && ordinary.top==ui.list.top+Layout::rowHeight &&
+        require(ui.frozenRow<0 && ordinary.top==ui.list.top+ui.rowHeight &&
                 ui.scrollArea().top==ui.list.top && ordinary.contains({link.cx(),link.cy()}) &&
                 app.hit({link.cx(),link.cy()})==Hit{locateTrack},"the ordinal follows the natural album row");
         const auto trackTop=ui[scrollbar].top;
@@ -1429,10 +1537,44 @@ class ViewTest {
         app.scrollTo(boundary+17);
         require(ui.rowAt(ui.list.top+4,app.scroll_)==header &&
                 ui.rowAt(ui.scrollArea().top+1,app.scroll_)==header+1,"partial first track hit below the frozen row");
+        const float oldRow=app.scroll_/ui.rowHeight;
+        app.changeListSetting(9);
+        app.changeListSetting(12);
+        const auto enlargedRow=ui.row(header+2,app.scroll_);
+        require(ui.rowHeight==52 && std::abs(app.scroll_/ui.rowHeight-oldRow)<.001f &&
+                ui.frozenRow==header && app.hit({ui[locateTrack].cx(),ui[locateTrack].cy()})==Hit{locateTrack} &&
+                app.hit({enlargedRow.cx(),enlargedRow.cy()})==Hit{row,header+2},
+                "custom row heights preserve the scrolled song, sticky link and track hit targets");
+        app.changeListSetting(12,18);
+        const auto manualRow=ui.row(header+2,app.scroll_);
+        require(ui.rowHeight==70 && std::abs(app.scroll_/ui.rowHeight-oldRow)<.001f &&
+                ui.frozenRow==header && app.hit({ui[locateTrack].cx(),ui[locateTrack].cy()})==Hit{locateTrack} &&
+                app.hit({manualRow.cx(),manualRow.cy()})==Hit{row,header+2},
+                "manual height preserves the anchor, sticky album and hit targets");
+        app.changeListSetting(11);
+        app.changeListSetting(8);
+        app.changeListSetting(11);
+        app.changeListSetting(3);
+        app.changeListSetting(4);
+        require(ui.frozenRow==header && ui.scrollArea().top==ui.list.top+40 &&
+                app.hit({ui[locateTrack].cx(),ui[locateTrack].cy()})==Hit{locateTrack},
+                "single-line songs beneath a full-height sticky album retain the ordinal link");
+        const auto firstSong=ui.row(header+1,app.scroll_);
+        require(firstSong.height()==26 && std::abs(firstSong.top-ui.scrollArea().top+17.f/48*28)<.001f &&
+                ui.rowAt(ui.scrollArea().top+1,app.scroll_)==header+1,
+                "the first visible song keeps its partially scrolled position below the pinned header");
+        app.locateCurrentTrack();
+        const int selectedIndex=app.rowIndex({book.id,book.current});
+        const auto located=ui.row(selectedIndex,app.scroll_);
+        require(ui.frozenRow==header && std::abs(located.cy()-ui.scrollArea().cy())<1 &&
+                app.hit({located.cx(),located.cy()})==Hit{row,selectedIndex},
+                "locating a compact song centers the correct row below the pinned controls");
+        app.changeListSetting(3);
+        app.changeListSetting(4);
         app.scrollTo(boundary-12);
         require(ui.frozenRow<0 && ui.row(header,app.scroll_).top==ui.list.top+12 &&
                 ui.rowAt(ui.list.top+3,app.scroll_)==header-1,"scrolling back releases the header");
-        app.scrollTo(60*Layout::rowHeight);
+        app.scrollTo(60*ui.rowHeight);
         render(L"playing-album-scrolled.png");
         const auto unmarked=ui[locateTrack];
         book.items.push_back(song(L"额外文件.mp3",L"山海漫游"));
@@ -1470,7 +1612,7 @@ class ViewTest {
         app.reveal(header+1);
         require(app.scroll_==boundary && ui.row(header+1,app.scroll_).top==ui.scrollArea().top,
                 "reveal never hides a song behind the header");
-        app.scrollTo(boundary+Layout::rowHeight*11+42);
+        app.scrollTo(boundary+ui.rowHeight*11+42);
         require(!app.playingMarkBounds().width(),"animation cannot paint through the frozen album row");
         app.reveal(0);
         require(app.scroll_==0 && ui.frozenRow<0 && ui.rowAt(ui.list.top+1,app.scroll_)==0,
@@ -1500,7 +1642,7 @@ class ViewTest {
         auto alignedCounts=[&](const ComPtr<IWICBitmap>& image) {
             for (const auto& group:lib.groups) {
                 const auto row=ui.row(app.rowIndex({group.id}),app.scroll_);
-                const auto y=ui.stackedHeaders?row.top+Layout::rowHeight/4:row.cy();
+                const auto y=ui.stackedHeaders?row.top+ui.rowHeight/4:row.cy();
                 // Check the rendered digits, including the fraction and rows
                 // without a funnel, against the same column of pixels.
                 WICRect crop{int(ui.countRight())-8,int(y)-10,8,20};
@@ -1555,6 +1697,97 @@ class ViewTest {
         lib=std::move(saved);
         app.scroll_=0;
         app.rebuild();
+    }
+
+    void playlistDisplay() {
+        using enum Control;
+        auto& s=app.lib_.session.display;
+        const auto saved=s;
+        const auto state=app.statePath_;
+        auto& album=*app.lib_.active();
+        const auto savedItems=album.items;
+        auto& track=album.items[0];
+        const int index=app.rowIndex({album.id,0});
+        const auto& ui=app.ui_;
+        app.hover_={row,index};
+        app.showTip_=true;
+        app.cursor_={535,190};
+        track.path=L"A.flac";
+        s.tip=FilenameTip::always;
+        render(L"list-tip-always.png");
+        require(app.showNameTip_,"always show even a short filename");
+        s.tip=FilenameTip::truncated;
+        render(L"list-tip-fits.png");
+        require(!app.showNameTip_,"do not show an untrimmed filename in conditional mode");
+        track.path=std::wstring(15,L'夜')+L" - Long mix with an extended title.flac";
+        render(L"list-tip-trimmed.png",660,584);
+        require(app.showNameTip_,"the actual trimmed name displays a full tooltip");
+        s.tip=FilenameTip::never;
+        render(L"list-tip-disabled.png",660,584);
+        require(!app.showNameTip_,"never suppresses even a trimmed name");
+        app.hover_={};
+        app.showTip_=false;
+        // Default previews can still be loading for the previous fixture.
+        for (int i=0;i<200 && app.pendingPreviews_;++i) {Sleep(10);app.imports_.deliver();}
+        app.previews_.clear();
+        s={FilenameTip::truncated,true,true,true,true,17,9};
+        const auto folder=std::filesystem::temp_directory_path()/(L"MyMusic-list-"+std::to_wstring(GetCurrentProcessId()));
+        app.statePath_=folder/L"preview.playlist";
+        std::set<std::string> keys;
+        for (int i=0;i<album.size();++i) {
+            auto key=coverFixture(app.statePath_,40+60*(i%3));
+            keys.insert(key);
+            album.items[i].setCoverKey(std::move(key));
+        }
+        render(L"list-settings.png",1024,680,Panel::listSettings,Session::defaultTheme);
+        require(app.pendingPreviews_==3 && app.previews_.size()==3,"visible tracks share cached cover references");
+        for (int i=0;i<200 && app.pendingPreviews_;++i) {Sleep(10);app.imports_.deliver();}
+        render(L"list-covers.png",1024,680,Panel::none,Session::defaultTheme);
+        require(!app.pendingPreviews_ && std::all_of(app.previews_.begin(),app.previews_.end(),
+            [](const auto& entry){return entry->image && entry->image->bitmap!=nullptr;}),
+            "list covers decode independently of the player cover");
+        s.size=PlaylistDisplay::minSize;
+        s.spacing=0;
+        s.height=PlaylistDisplay::minHeight;
+        render(L"list-compact.png",1024,680,Panel::none,Session::defaultTheme);
+        require(ui.rowHeight==PlaylistDisplay::minHeight,"compact text supports the minimum row height");
+        s.size=PlaylistDisplay::maxSize;
+        s.spacing=PlaylistDisplay::maxSpacing;
+        render(L"list-fit.png",1024,680,Panel::listSettings,Session::defaultTheme);
+        require(ui.rowHeight==s.minimumHeight() && ui.rowHeight>s.height,"large text and spacing fit in a manual row");
+        s.height=PlaylistDisplay::maxHeight;
+        render(L"list-large.png",Layout::minWidth,Layout::minHeight,Panel::none,Session::defaultTheme);
+        require(ui.rowHeight==s.rowHeight() && app.hit({ui.list.cx(),ui.row(index,app.scroll_).cy()})==Hit{row,index},
+                "large row spacing keeps row hit testing aligned");
+        s.fileInfo=s.artist=s.album=false;
+        render(L"list-name-only.png",1024,680,Panel::none,Session::defaultTheme);
+        s.size=14;
+        s.spacing=0;
+        s.height=0;
+        album.items.back().unavailable=true;
+        render(L"list-single-compact.png",1024,680,Panel::none,Session::defaultTheme);
+        require(ui.rowHeight==24 && ui.albumHeight==40 && ui.rowTop(1)==40 && ui.rowTop(2)==64,
+                "compact songs have no unused second line and album controls retain enough height");
+        for (int i=0;i<int(app.rows_.size());++i) {
+            const auto r=ui.row(i,0);
+            require(ui.rowAt(r.top,0)==i && ui.rowAt(r.bottom+1,0)==i && ui.rowAt(r.bottom+2,0)==i+1,
+                    "album and song hit testing agrees with both edges of every compact row");
+        }
+        checkPlayingMark(render(L"list-single-narrow.png",Layout::minWidth,Layout::minHeight,Panel::none,Session::defaultTheme));
+        const auto playRect=ui.groupButton(groupPlay,0,app.scroll_);
+        require(ui.stackedHeaders && app.hit({playRect.cx(),playRect.cy()})==Hit{groupPlay,0} &&
+                app.hit({ui.list.cx(),ui.row(1,app.scroll_).cy()})==Hit{row,1},
+                "stacked album controls and compact songs remain separate in the narrowest window");
+        app.changeListSetting(6);
+        require(app.previews_.empty(),"hiding covers releases the preview cache");
+        album.items=savedItems;
+        s=saved;
+        covers::discard(app.statePath_,keys);
+        std::filesystem::remove(folder/L"cache"/L"covers");
+        std::filesystem::remove(folder/L"cache");
+        std::filesystem::remove(folder);
+        app.statePath_=state;
+        render(L"list-restored.png");
     }
 
     void playlistLayout() {
@@ -1636,27 +1869,92 @@ class ViewTest {
             return ui;
         };
         const auto range=spectrum::mainHeight;
-        const auto low=arrange(820,range.low);
-        const auto high=arrange(820,range.high);
-        const auto movement=(range.high-range.low)/2.f;
-        require(high[visualizer].cy()==low[visualizer].cy() &&
+        const auto low=arrange(830,range.low),high=arrange(830,range.high);
+        require(low.art.top==high.art.top && low.art.width()==high.art.width() &&
                 high.spectrumHeightBar.cy()==low.spectrumHeightBar.cy() &&
                 high[visualizer].width()==low[visualizer].width() &&
-                high[lyric].cy()==low[lyric].cy()-movement && high.art.top==low.art.top-movement &&
-                high.title.top==low.title.top+movement && high[play].cy()==low[play].cy()+movement &&
-                high.art.width()==low.art.width() && high.title.height()==low.title.height() &&
-                high[play].width()==low[play].width(),"tall player moves intact groups around the spectrum");
-        // 54 toolbar + 329 cover + 74 lyrics + 70 graph with gaps + 203 controls.
-        const auto full=arrange(730,50);
-        const auto before=arrange(730,48);
-        const auto after=arrange(730,52);
-        require(before.art.top==full.art.top+1 && before.art.width()==full.art.width() &&
-                before[play].cy()==full[play].cy()-1 && before.title.height()==full.title.height() &&
-                full.art.width()==low.art.width() && full[play].width()==low[play].width(),
-                "last free pixel on both sides is used before resizing");
-        require(after.art.top==full.art.top && after.art.width()==full.art.width()-1 &&
-                after[play].cy()==full[play].cy() && after.title.height()<full.title.height(),
-                "only overflow compresses the cover and track information");
+                high[visualizer].height()>low[visualizer].height() &&
+                high[lyric].top<low[lyric].top && high.title.top>low.title.top &&
+                high[play].cy()==low[play].cy() && high[play].width()==low[play].width(),
+                "a taller spectrum takes space from internal gaps and keeps both ends anchored");
+        const auto shortLow=arrange(640,range.low),shortHigh=arrange(640,range.high);
+        require(shortHigh.art.top==shortLow.art.top && shortHigh.art.width()<shortLow.art.width() &&
+                shortHigh.title.height()<shortLow.title.height() && shortHigh[play].width()<shortLow[play].width(),
+                "a crowded player compresses artwork and controls for a taller spectrum");
+    }
+
+    static void playerSpacing() {
+        using enum Control;
+        Session s;
+        const auto arrange=[&](float w,float h,int rows,float bottom=0.f) {
+            s.coverSplit=bottom/h;
+            Layout ui;
+            ui.arrange(w,h,1,false,Panel::none,s,Bands::initial,0,rows);
+            return ui;
+        };
+        auto closeTo=[](float a,float b){return std::abs(a-b)<.01f;};
+        const auto normal=arrange(856,640,3),tall=arrange(856,820,3),higher=arrange(856,1080,3);
+        const auto shortPane=arrange(856,440,3);
+        require(shortPane.art.height()<normal.art.height() && shortPane.title.height()<normal.title.height() &&
+                shortPane[play].height()<normal[play].height() && shortPane[seek].height()<normal[seek].height() &&
+                shortPane[seek].top-shortPane[details].bottom<normal[seek].top-normal[details].bottom &&
+                shortPane[play].bottom>420 && shortPane[play].bottom<440,
+                "short windows shrink the artwork, playback controls and their spacing together");
+        require(tall.art.width()>normal.art.width() && higher.art.width()>=tall.art.width()-.01f &&
+                tall.title.height()>normal.title.height() && higher.title.height()>tall.title.height(),
+                "vertical resizing grows artwork up to its width limit and continues to enlarge text");
+        for (auto c:{lyric,visualizer,details,seek,lyricToggle,play,sound})
+            require(higher[c].height()>tall[c].height() && tall[c].height()>normal[c].height(),
+                    "increasing only the window height enlarges player elements");
+        require(higher[lyric].top-higher.art.bottom>tall[lyric].top-tall.art.bottom &&
+                higher[visualizer].top-higher[lyric].bottom>tall[visualizer].top-tall[lyric].bottom &&
+                higher.title.top-higher[visualizer].bottom>tall.title.top-tall[visualizer].bottom &&
+                higher[seek].top-higher[details].bottom>tall[seek].top-tall[details].bottom &&
+                higher[play].top-higher[lyricToggle].bottom>tall[play].top-tall[lyricToggle].bottom,
+                "spare height expands the gaps between visible groups");
+        const auto down=arrange(856,820,3,tall.art.bottom+24);
+        const auto up=arrange(856,820,3,tall.art.bottom-24);
+        require(closeTo(up.art.top,tall.art.top) && closeTo(down.art.top,tall.art.top) &&
+                closeTo(up.art.width(),tall.art.width()-24) && closeTo(down.art.width(),tall.art.width()+24) &&
+                up[play].height()>tall[play].height() && down[play].height()<tall[play].height() &&
+                closeTo(up[play].bottom,820-10*up.playerScale) && closeTo(down[play].bottom,820-10*down.playerScale),
+                "dragging the divider resizes both regions immediately and keeps the bottom margin");
+
+        s.split=.5f;
+        constexpr auto range=spectrum::mainHeight;
+        for (bool solo:{false,true}) for (int graph:{0,range.low,range.initial,range.high}) for (int rows:{0,1,3}) {
+            s.expanded.width=solo?856:0;
+            s.showSpectrum=graph!=0;
+            s.spectrumHeight=graph?graph:range.initial;
+            for (float pane:{224.f,300.f,385.f,500.f,864.f}) {
+                const float width=solo?pane:pane*2;
+                const float toolbar=solo?(pane<292?70.f:87.f):(pane<292?44.f:54.f);
+                float previousScale=0;
+                for (int h=640;h<=1440;++h) {
+                    const auto ui=arrange(width,float(h),rows);
+                    const float above=ui.art.top-toolbar*ui.coverScale;
+                    const float below=h-ui[play].cy()-39*ui.playerScale;
+                    const float limit=std::min(Layout::maxPlayerScale,pane/Layout::minPlayerWidth);
+                    require(above>-.01f && (above<.01f || (closeTo(above,below) && closeTo(ui.playerScale,limit))) &&
+                            below<above+.01f && ui[play].bottom<h && ui[lyricToggle].bottom<ui[play].top &&
+                            ui[details].bottom<ui[seek].top,
+                            "only a player at its size limits may leave equal margins at both ends");
+                    const float nextTop=rows?ui[lyric].top:graph?ui[visualizer].top:ui.title.top;
+                    const float largestGap=std::max({nextTop-ui.art.bottom,ui[seek].top-ui[details].bottom,
+                        ui[lyricToggle].top-ui[seek].bottom,
+                        ui[play].top-ui[lyricToggle].bottom,ui.artist.top-ui.title.bottom,ui[details].top-ui.artist.bottom,
+                        graph && rows?ui[visualizer].top-ui[lyric].bottom:0.f,
+                        graph?ui.title.top-ui[visualizer].bottom:rows?ui.title.top-ui[lyric].bottom:0.f});
+                    require(largestGap<=Layout::maxPlayerGap+.01f && ui.art.width()<=Layout::maxCoverSize+.01f &&
+                            ui.coverScale<=Layout::maxPlayerScale+.001f && ui.playerScale<=limit+.001f,
+                            "every visible gap and both player regions have finite limits");
+                    require(ui.playerScale+.0001f>=previousScale && ui[sound].right<ui.split &&
+                            ui.art.bottom<ui.title.top && ui.art.left>0,
+                            "growing a window never reduces player scale or clips the cover and buttons");
+                    previousScale=ui.playerScale;
+                }
+            }
+        }
     }
 
     static void lyricLayout() {
@@ -1683,23 +1981,22 @@ class ViewTest {
                 auto prev=arrange(Session::minLyricSize);
                 for (int font=Session::minLyricSize+1;font<=Session::maxLyricSize;++font) {
                     const auto ui=arrange(font);
-                    require(ui[lyric].cy()==prev[lyric].cy() && ui.art.bottom<prev.art.bottom &&
-                            ui.title.top>prev.title.top && ui[seek].cy()>prev[seek].cy(),
-                            "each font step expands around the current line");
-                    if (h==1080) {
-                        const auto delta=prev.art.top-ui.art.top;
-                        require(delta>0 && ui.art.width()==prev.art.width() && ui.title.height()==prev.title.height() &&
-                                ui[play].width()==prev[play].width() && ui[play].cy()-prev[play].cy()==delta &&
-                                ui[seek].cy()-prev[seek].cy()==delta,
-                                "tall player translates both groups without resizing them");
-                    }
+                    require(ui[lyric].height()>prev[lyric].height() && ui[lyric].top<=prev[lyric].top+.01f &&
+                            ui[lyric].bottom>prev[lyric].bottom && ui.title.top>prev.title.top &&
+                            ui[seek].cy()>prev[seek].cy() && ui.art.top<=prev.art.top+.01f,
+                            "each font step takes space from gaps or the neighboring groups");
+                    if (h==1080)
+                        require(std::abs(ui.art.width()-prev.art.width())<.01f &&
+                                std::abs(ui.title.height()/ui.playerScale-32)<.01f &&
+                                ui[play].width()>=56*ui.playerScale,
+                                "in a tall player larger lyrics preserve the cover and full-size controls");
                     require(ui.art.top>ui[appearance].bottom && ui.art.bottom<ui[lyric].top &&
                             ui[lyric].bottom<ui.title.top && ui.artist.bottom<ui[details].top &&
                             ui[details].bottom<ui[seek].top && ui[details].bottom<ui[speed].top &&
                             ui[lyricToggle].bottom<ui[play].top && ui[play].bottom<h,
                             "artwork, track information and controls remain clear of each other");
                     if (graph) require(ui[lyric].bottom<=ui[visualizer].top && ui[visualizer].bottom<ui.title.top &&
-                                       ui.spectrumPlot(s.spectrumBands,false).height()==graph,
+                                       std::abs(ui.spectrumPlot(s.spectrumBands,false).height()-graph*ui.playerScale)<.01f,
                                        "the selected graph height is preserved");
                     prev=ui;
                 }
@@ -1752,7 +2049,7 @@ class ViewTest {
         app.mouseMove({-1,-1});
 
         for (bool solo:{false,true}) for (float w:{224.f,300.f,385.f,864.f})
-        for (float h:{400.f,490.f,510.f,640.f,1080.f}) for (int rows:{0,1,3})
+        for (float h:{400.f,490.f,510.f,640.f,1080.f,2160.f}) for (int rows:{0,1,3})
         for (int graph:{0,80}) for (int spacing:{0,20}) for (float ratio:{.01f,.5f,.99f}) {
             Session options;
             options.split=.5f;
@@ -1764,6 +2061,9 @@ class ViewTest {
             options.spectrumHeight=graph;
             Layout frame;
             frame.arrange(solo?w:w*2,h,1,false,Panel::none,options,Bands::initial,0,rows);
+            require(frame.art.width()<=Layout::maxCoverSize+.01f && frame.playerScale<=Layout::maxPlayerScale+.001f &&
+                    std::abs(frame.art.bottom-std::clamp(ratio*h,frame.minCoverBottom,frame.maxCoverBottom))<.01f,
+                    "manual resizing observes the same size limits and keeps the grip at its target");
             require(frame.art.top>frame[appearance].bottom && frame.art.left>0 &&
                     frame.art.bottom<frame.title.top && frame[details].bottom<frame[seek].top &&
                     frame[lyricToggle].bottom<frame[play].top && frame[play].bottom<h &&
@@ -1822,10 +2122,17 @@ class ViewTest {
         s.showSpectrum=false;
         Layout wide;
         wide.arrange(3840,2160,1,false,Panel::none,s);
-        require(wide.art.height()<=wide.height*.45f+.01f && !wide[visualizer].width() &&
-                wide[play].width()>normal[play].width()*3 && wide[play].bottom<wide.height,
-                "a 4K window keeps the cover bounded with lyrics and spectrum hidden");
+        require(std::abs(wide.art.height()-Layout::maxCoverSize)<.01f && !wide[visualizer].width() &&
+                wide.playerScale==Layout::maxPlayerScale && wide[play].width()<=58*Layout::maxPlayerScale+.01f &&
+                wide.title.width()<=540*Layout::maxPlayerScale+.01f && wide[play].bottom<wide.height,
+                "a 4K window caps the cover, text and buttons with lyrics and spectrum hidden");
         s.showSpectrum=s.showLyrics=true;
+        auto shortPane=render(L"player-short.png",856,440,Panel::none,Session::defaultTheme);
+        checkPlayerControls();
+        checkClockRepaint(shortPane);
+        auto tall=render(L"player-tall.png",856,820,Panel::none,Session::defaultTheme);
+        checkPlayerControls();
+        checkClockRepaint(tall);
         s.split=.3f;
         auto narrow=render(L"player-resized.png",1536,864);
         checkPlayerControls();
@@ -1834,6 +2141,9 @@ class ViewTest {
                 "narrower player fits the new divider position");
         checkClockRepaint(narrow);
         s.expanded.width=Layout::defaultWidth;
+        auto capped=render(L"player-tall-capped.png",385,1440,Panel::none,Session::defaultTheme);
+        checkPlayerControls();
+        checkClockRepaint(capped);
         s.lyricSize=Session::maxLyricSize;
         s.spectrumHeight=spectrum::mainHeight.high;
         render(L"player-solo-large.png",900,960);
@@ -2964,7 +3274,10 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
 
     void formatHover(const ComPtr<IWICBitmap>& bitmap) {
         const auto panel=app.ui_.panel;
-        const float y=panel.top+150;
+        float y=panel.top+48;
+        while (y<panel.bottom && app.formatHit({panel.left+72,y})!=Hit{Control::formatChoice,6}) ++y;
+        require(y<panel.bottom,"lossless row exists");
+        y+=14;
         auto move=[&](float x) {app.mouseMove({panel.left+x,y});};
         auto groupPixels=[&] {
             app.g_.target_->BeginDraw();
@@ -2984,20 +3297,20 @@ Dialogue: 0,0:00:50.00,0:00:54.00,Default,,0,0,0,,{\1c&HFFFFFF&\2c&HFFFFFF&\kf20
         const auto idle=groupPixels();
         require(idle!=hot,"leaving a group removes its hover");
         bool crossedGap=false;
-        for (int x=268;x<=282;++x) {
+        for (int x=292;x<=314;++x) {
             move(float(x));
             crossedGap|=app.hover_.control==Control::panelBody;
             require(groupPixels()==idle,"moving between FLAC and APE must not flash the group");
         }
         require(crossedGap && app.hover_==Hit{Control::formatChoice,8},"cross the gap to APE");
-        app.popupKey(VK_UP);
-        app.popupKey(VK_DOWN);
+        app.popupKey(VK_LEFT);
+        app.popupKey(VK_LEFT);
         require(groupPixels()!=idle,"arrow keys visibly focus the selected group");
-        move(274);
+        move(293);
         require(groupPixels()==idle,"switching to the mouse clears the keyboard outline in gaps");
         move(72);
         app.click(app.hover_);
-        move(274);
+        move(293);
     }
 
     void albumSorting() {
@@ -3813,8 +4126,10 @@ public:
                 "long artist and album share the narrow pane");
         lib.current()->artist=oldArtist;
         lib.current()->album=oldAlbum;
+        playlistDisplay();
         playlistLayout();
         spectrumSpacing();
+        playerSpacing();
         lyricLayout();
         lyricControls(file);
         checkFilenameFont(render(L"collections.png"));
@@ -4105,21 +4420,52 @@ public:
         app.popup_.formats.blocked=ImportFilter::type(L"a.mp3")|ImportFilter::type(L"a.oga")|
                                     ImportFilter::type(L"a.dsf")|ImportFilter::type(L"a.dff");
         app.popup_.formatCounts={125,4,0,12053,18,32,2,0,21,8,1,0,4,10,5,6};
-        auto formatsImage=render(L"album-formats.png",856,584,Panel::formats,Session::defaultTheme);
-        auto checkFormats=[&]{
+        app.popup_.sources={{L"D:\\音乐\\夏日漫游",true,true,86},{L"D:\\音乐\\现场.tar.gz",true,false,12},
+                            {L"D:\\音乐\\晨光.flac",false,false,1}};
+        app.popup_.archiveCounts={{L"7Z",1},{L"TAR.GZ",2},{L"ZIP",5}};
+        auto formatsImage=render(L"album-formats.png",960,660,Panel::formats,Session::defaultTheme);
+        {
             auto panel=app.ui_.panel;
             std::set<int> cells;
-            for (float y=panel.top+46;y<app.ui_.acceptBtn.top;y+=6)
-                for (float x=panel.left;x<panel.right;x+=6) {
-                    auto target=app.popupHit({x,y});
-                    if (target.control==Control::formatChoice) cells.insert(target.index);
-                }
-            require(cells.size()==2+7+std::size(ImportFilter::extensions),"all grouped filter targets fit");
-        };
-        checkFormats();
+            for (int step=0;step<9;++step) {
+                for (float y=panel.top+46;y<app.ui_.acceptBtn.top;y+=10)
+                    for (float x=panel.left;x<panel.right;x+=11) {
+                        auto cell=app.popupHit({x,y});
+                        if (cell.control==Control::formatChoice) cells.insert(cell.index);
+                    }
+                app.formatScroll({panel.cx(),app.ui_.acceptBtn.top-20},-1);
+            }
+            app.popup_.formatScroll=0;
+            require(cells.size()==2+7+13+4 && !cells.contains(5) && !cells.contains(12) && !cells.contains(18),
+                    "missing extensions are hidden and every present type can be reached by scrolling");
+        }
         formatHover(formatsImage);
-        render(L"album-formats-compact.png",Layout::minPlayerWidth,Layout::minHeight,Panel::formats,4);
-        checkFormats();
+        const auto regular=app.ui_.panel;
+        app.hover_={};
+        auto& p=app.popup_;
+        app.imports_.cancelSources();
+        p.previewPending=false;
+        p.archiveCounts.insert({{L"RAR",4},{L"TAR",6},{L"XZ",2},{L"ZST",1}});
+        for (int i=1;i<=5;++i)
+            p.sources.push_back({L"D:\\音乐\\现场 "+std::to_wstring(i),true,false,12});
+        render(L"album-formats-scroll.png",960,720,Panel::formats,Session::defaultTheme);
+        const auto expandedFilter=app.ui_.panel;
+        require(expandedFilter.height()==regular.height()+36 && expandedFilter.width()==regular.width(),
+                "long lists cap source and format rows independently");
+        const Point lastSource{expandedFilter.left+64,expandedFilter.top+88+3.5f*36};
+        const Point lastFormat{expandedFilter.left+200,expandedFilter.bottom-85};
+        app.formatScroll(lastSource,-10);
+        app.formatScroll(lastFormat,-10);
+        require(app.formatHit(lastSource)==Hit{Control::sourceEdit,7} &&
+                app.formatHit(lastFormat)==Hit{Control::formatChoice,24},
+                "scrolling reaches the last source and the CUE extension");
+        p.sources.resize(1);
+        p.archiveCounts.clear();
+        p.formatCounts={0,0,0,86};
+        app.resizeFormats();
+        require(!p.sourceScroll && !p.formatScroll && app.ui_.panel.width()<regular.width() &&
+                app.ui_.panel.height()==308,"one folder and one format need no spare rows or stale scroll");
+        render(L"album-formats-single.png",856,640,Panel::formats,Session::defaultTheme);
         app.popup_={};
         app.popup_.title=L"添加到「夜航 · 纯音乐」";
         auto& picker=app.picker_;

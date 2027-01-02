@@ -49,7 +49,7 @@ SourceName Monitor::Directory::resolve(const fs::path& original,uint64_t known,b
     return {original.parent_path()/file->first,file->second.id};
 }
 
-void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,Snapshot::FileMap& withoutSheet,std::stop_token stop) {
+void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,std::stop_token stop) {
     std::map<fs::path,fs::path,PathLess> renamedArchives;
     auto resolve=[&](const fs::path& path,uint64_t& key,bool folder,FileStamp& stamp) {
         if (path==path.root_path()) return path;
@@ -76,24 +76,28 @@ void Monitor::Source::scan(Snapshot& data,DirectoryMap& directories,Snapshot::Fi
     for (auto& f:folders) {
         if (stop.stop_requested()) return;
         FileStamp unused{};
-        data.scanFolder(resolve(f.root,f.fileId,true,unused),f.recursive,stop);
+        data.scanFolder(resolve(f.root,f.fileId,true,unused),f.recursive,stop,formats);
     }
     for (auto& file:singles) {
         if (stop.stop_requested()) return;
         FileStamp stamp{};
         auto actual=resolve(file.path,file.fileId,false,stamp);
         if (stamp.modified && !data.manual) data.files.emplace(std::move(actual),stamp);
-        else data.checkSingle(actual);
+        else data.checkSingle(actual,formats);
     }
     for (const auto& sheet:sheets) {
         const auto disk=archives::container(sheet);
+        if (!disk.empty()) {
+            const auto& actual=renamedArchives.contains(disk)?renamedArchives.at(disk):disk;
+            if (!data.includeArchive(actual,formats) || data.unchangedArchives.contains(actual)) continue;
+        }
         if (auto it=renamedArchives.find(disk);it!=renamedArchives.end()) {
             auto path=it->second/sheet.native().substr(disk.native().size()+1);
             data.sheets.insert(path);
             data.names.emplace(sheet,SourceName{path});
         } else data.sheets.insert(sheet);
     }
-    data.readCues(stop,&withoutSheet,formats);
+    data.readCues(stop,&probes,formats);
 }
 
 void Playlist::refreshNames(const Snapshot& snapshot,Changes& changes) {

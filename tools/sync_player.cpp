@@ -8,6 +8,7 @@
 
 namespace fs=std::filesystem;
 using Process=std::unique_ptr<void,decltype(&CloseHandle)>;
+static constexpr int trayState=SW_MAX+1;
 
 static void fail(const char* message,DWORD error=GetLastError()) {
     throw std::system_error(static_cast<int>(error),std::system_category(),message);
@@ -29,7 +30,8 @@ static void closePlayer(const fs::path& target,int& show) {
         if (CompareStringOrdinal(image.c_str(),-1,target.c_str(),-1,TRUE)!=CSTR_EQUAL) continue;
 
         // WM_CLOSE saves the playlist, playback position and window settings.
-        const int state=!IsWindowVisible(window)?SW_HIDE:IsIconic(window)?SW_SHOWMINNOACTIVE:SW_SHOWNORMAL;
+        const int state=GetPropW(window,L"MyMusic.InTray")?trayState:
+            !IsWindowVisible(window)?SW_HIDE:IsIconic(window)?SW_SHOWMINNOACTIVE:SW_SHOWNORMAL;
         std::cout<<"Closing the portable MyMusic player for the update..."<<std::endl;
         if (!PostMessageW(window,WM_CLOSE,0,0)) fail("Cannot close the portable player");
         const auto result=WaitForSingleObject(process.get(),15000);
@@ -44,10 +46,11 @@ static void startPlayer(const fs::path& target,int show) {
     STARTUPINFOW startup{};
     startup.cb=sizeof(startup);
     startup.dwFlags=STARTF_USESHOWWINDOW;
-    startup.wShowWindow=static_cast<WORD>(show);
+    startup.wShowWindow=static_cast<WORD>(show==trayState?SW_HIDE:show);
+    auto command=L"\""+target.wstring()+L"\" --tray";
     PROCESS_INFORMATION child{};
     // Do not inherit build output pipes or wait for the new player to close.
-    if (!CreateProcessW(target.c_str(),nullptr,nullptr,nullptr,FALSE,0,nullptr,
+    if (!CreateProcessW(target.c_str(),show==trayState?command.data():nullptr,nullptr,nullptr,FALSE,0,nullptr,
                         target.parent_path().c_str(),&startup,&child))
         fail("Cannot reopen the portable player");
     CloseHandle(child.hThread);

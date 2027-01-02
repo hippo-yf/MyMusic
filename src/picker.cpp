@@ -39,11 +39,20 @@ void App::openPicker(int destination,Picker::Mode mode) {
     auto group=lib_.find(destination);
     if (group && !group->folders.empty())
         picker_.places.push_back({group->folders.back().root,L"最近加入",true});
-    popup_={};
+    if (!picker_.sourcePicker()) popup_={};
     popup_.title=group?L"添加到「"+group->name+L"」":L"选择音乐、文件夹或压缩包";
-    if (group && group->formats.blocked) popup_.title+=L"  ·  已按格式过滤";
+    if (group && group->formats.active()) popup_.title+=L"  ·  已按格式过滤";
     auto folder=lib_.session.directory;
-    if (picker_.adding()) {
+    if (picker_.sourcePicker()) {
+        const int i=popup_.replaceSource;
+        popup_.title=i<0?L"添加来源":L"替换来源";
+        picker_.recursive=popup_.sourceRecursive;
+        if (i>=0 && i<int(popup_.sources.size())) {
+            const auto& source=popup_.sources[i];
+            folder=source.path.parent_path();
+            if (source.folder) picker_.recursive=source.recursive;
+        }
+    } else if (picker_.adding()) {
         popup_.title=L"添加歌词文件夹";
         picker_.lyricFolders=std::move(draft);
         if (!picker_.lyricFolders.empty()) folder=picker_.lyricFolders.back().parent_path();
@@ -60,15 +69,25 @@ void App::openPicker(int destination,Picker::Mode mode) {
     openPanel(Panel::picker);
     if (folder.empty() && group && !group->folders.empty()) folder=group->folders.back().root;
     if (folder.empty() && picker_.places.size()>1) folder=picker_.places[1].path;
+    if (group && !(picker_.sourcePicker()?popup_.formats:group->formats).allowsContainer(folder))
+        folder=archives::container(folder).parent_path();
     navigate(folder);
 }
 
 void App::navigate(fs::path path) {
     closeEditor();
+    const auto album=lib_.find(picker_.destination);
+    auto formats=picker_.sourcePicker()?popup_.formats:(album?album->formats:ImportFilter{});
+    if (picker_.sourcePicker()) formats.blocked=0;
     if (!path.empty()) {
         if (path.is_relative()) path=picker_.folder/path;
         path=path.lexically_normal();
         if (path!=path.root_path() && path.filename().empty()) path=path.parent_path();
+        if (!formats.allowsContainer(path)) {
+            picker_.warning=L"此压缩包已被专辑过滤";
+            refresh();
+            return;
+        }
         if (!picker_.adding() && (picker_.singleFile()?lyrics::supported(path):(isAudio(path) || cue::isSheet(path)))) {
             if (archives::regular(path)) {
                 if (picker_.singleFile()) {
@@ -77,6 +96,7 @@ void App::navigate(fs::path path) {
                     else loadLyrics(path);
                     return;
                 }
+                if (picker_.sourcePicker()) {finishSourcePicker({path});return;}
                 auto dest=picker_.destination;
                 lib_.session.directory=path.parent_path();
                 openPanel(Panel::none);
@@ -92,7 +112,6 @@ void App::navigate(fs::path path) {
     picker_.warning.clear();
     picker_.scroll=0;
     picker_.loading=true;
-    const auto album=lib_.find(picker_.destination);
     imports_.browse(path,[this,request=++browseId_](std::vector<BrowserEntry> entries,bool error) {
         if (request!=browseId_ || panel_!=Panel::picker) return;
         picker_.loading=false;
@@ -102,7 +121,7 @@ void App::navigate(fs::path path) {
         else if (picker_.mode==Picker::Mode::music) lib_.session.directory=picker_.folder;
         hover_=cursorHit();
         refreshSurface(floating_.window!=nullptr);
-    },picker_.singleFile(),picker_.adding(),album?album->formats:ImportFilter{});
+    },picker_.singleFile(),picker_.adding(),std::move(formats));
     refresh();
 }
 
@@ -176,6 +195,7 @@ void App::choosePaths(bool currentFolder) {
         std::error_code ec;
         if (!archives::inside(p) && !fs::exists(p,ec)) {picker_.warning=L"选择的文件或目录已不可用";refresh();return;}
     }
+    if (picker_.sourcePicker()) {finishSourcePicker(std::move(paths));return;}
     int destination=picker_.destination;
     lib_.recursive=picker_.recursive;
     openPanel(Panel::none);

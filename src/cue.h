@@ -10,6 +10,8 @@ struct AudioRange {
     bool operator==(const AudioRange&) const = default;
 };
 
+struct ImportFilter;
+struct Snapshot;
 namespace cue {
 struct Part {
     std::filesystem::path sheet; // the audio path itself for embedded indexes
@@ -25,5 +27,6 @@ struct Song {
 using Songs=std::vector<Song>;
 bool isSheet(const std::filesystem::path& path);
 bool mayContainSheet(const std::filesystem::path& path);
-Songs read(const std::filesystem::path& path,std::stop_token stop={});
+Songs read(const std::filesystem::path& path,std::stop_token stop={},const ImportFilter* filter=nullptr,
+           const Snapshot* scan=nullptr);
 }

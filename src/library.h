@@ -5,6 +5,7 @@
 #include "levels.h"
 #include "playlist_binary.h"
 #include "ui_fonts.h"
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
@@ -34,8 +35,16 @@ struct ImportFilter {
     static constexpr uint32_t sheet=1u<<15;
     using Counts=std::array<uint32_t,std::size(extensions)>;
     uint32_t blocked{};
+    bool skipArchives{};
+    std::set<std::wstring> blockedArchives;
+    bool operator==(const ImportFilter&) const = default;
+    bool filtersArchives() const {return skipArchives || !blockedArchives.empty();}
+    bool active() const {return blocked || filtersArchives();}
+    static std::wstring archiveType(const std::filesystem::path& disk);
+    bool allowsArchive(const std::filesystem::path& disk) const;
+    bool allowsContainer(const std::filesystem::path& path) const;
     static uint32_t type(const std::filesystem::path& path);
-    bool allows(const std::filesystem::path& path) const {return (type(path)&~blocked)!=0;}
+    bool allows(const std::filesystem::path& path) const {return allowsContainer(path) && (type(path)&~blocked)!=0;}
     bool allows(const std::filesystem::path& path,const cue::Part& part) const {
         return allows(path) && (!(blocked&sheet) || !cue::isSheet(part.sheet));
     }
@@ -63,10 +72,28 @@ struct AudioInfo {
     unsigned long bitrate{}, sampleRate{}, channels{}, bits{};
 };
 
+struct Details {
+    std::wstring title,artist,album;
+    double seconds{};
+    AudioInfo info{};
+    uint64_t modified{};
+    bool albumOnly{},incomplete{};
+};
+
 struct FileStamp {
     uint64_t modified{}, bytes{};
     bool operator==(const FileStamp&) const = default;
 };
+
+// The playlist already stores tracks, hidden entries and CUE ranges. Only
+// the outer files and counts without a corresponding track need extra data.
+struct ArchiveState {
+    FileStamp file;
+    std::map<std::filesystem::path,FileStamp,PathLess> volumes;
+    ImportFilter::Counts unlisted{};
+    bool operator==(const ArchiveState&) const = default;
+};
+using ArchiveStates=std::map<std::filesystem::path,ArchiveState,PathLess>;
 
 struct CoverRef {
     int64_t offset{};
@@ -78,6 +105,9 @@ struct LyricSettings {
     int delay{}; // Positive values display lyrics later, in milliseconds.
 };
 
+// Passive UI requests must not reopen restored audio. Local sidecars can
+// change independently, while archive members share the container stamp.
+enum class TrackAccess { full, sidecars, cacheOnly };
 struct Track {
     std::filesystem::path path;
     std::wstring title;
@@ -86,9 +116,10 @@ struct Track {
     AudioInfo info{};
     uint64_t modified{};
     AudioLevel level{};
-    bool requested{}, cached{}, coverKnown{}, unavailable{}, levelFailed{}, filenameTitle{};
-    // Adjacent tracks commonly share the same cover. Keep the same immutable
-    // key when decoding a run of references in the portable playlist.
+    bool requested{}, cached{}, coverKnown{}, unavailable{}, levelFailed{}, filenameTitle{},direct{},tagsFailed{};
+    TrackAccess access{TrackAccess::full};
+    bool sharedCoverSource{}; // Same version of this audio appears in another row.
+    // One immutable key per distinct JPEG across all albums.
     std::shared_ptr<const std::string> coverId;
     const std::string& coverKey() const {
         static const std::string empty;
@@ -113,7 +144,7 @@ struct Track {
     std::shared_ptr<const std::wstring> album;
     bool hasAlbum() const { return album && !album->empty(); }
     void setAlbum(std::wstring name,const Track* previous=nullptr);
-    bool updateStamp(FileStamp stamp);
+    bool updateStamp(FileStamp stamp,bool force=false);
     std::wstring_view nameView() const {
         if (part || path.empty()) return title;
         std::wstring_view name=path.native();
@@ -145,6 +176,19 @@ struct FolderSource {
     uint64_t fileId{};
     bool contains(const std::filesystem::path& path) const;
 };
+struct AlbumSource {
+    std::filesystem::path path;
+    bool folder{},recursive{};
+    int songs{};
+    bool added{};
+};
+// Used only by the open filter panel. Each external sheet can expose many
+// tracks, but its audio image is a single file when CUE is switched off.
+struct FolderTotals {
+    size_t source{};
+    ImportFilter::Counts tracks{},withoutSheets{};
+    int selected(uint32_t blocked) const;
+};
 struct SourceName {
     std::filesystem::path path;
     uint64_t fileId{};
@@ -155,21 +199,32 @@ struct Snapshot {
     int inaccessible{};
     bool archiveLibraryMissing{},skippedMembers{};
     std::set<std::filesystem::path,PathLess> unreadableArchives;
+    std::set<std::filesystem::path,PathLess> packages,skippedArchives;
+    ArchiveStates archiveCache;
+    std::set<std::filesystem::path,PathLess> unchangedArchives,changedArchives;
+    bool includeArchive(const std::filesystem::path& disk,const ImportFilter& filter);
     std::vector<FolderSource> scanned;
     std::map<std::filesystem::path,SourceName,PathLess> names;
     std::set<std::filesystem::path,PathLess> deleted;
     using FileMap=std::map<std::filesystem::path,FileStamp,PathLess>;
-    FileMap files;
+    FileMap files,sheetStamps;
+    struct CueProbe {
+        FileStamp file;
+        std::filesystem::path external;
+    };
+    using CueProbes=std::map<std::filesystem::path,CueProbe,PathLess>;
+    std::set<std::filesystem::path,PathLess> unchangedSheets;
     std::set<std::filesystem::path,PathLess> sheets;
     std::map<std::filesystem::path,cue::Songs,PathLess> parts;
-    void readCues(std::stop_token stop={},FileMap* withoutSheet=nullptr,ImportFilter filter={});
-    void scanFolder(const std::filesystem::path& root,bool recursive,std::stop_token stop);
-    void checkSingle(const std::filesystem::path& file);
+    void readCues(std::stop_token stop={},CueProbes* probes=nullptr,ImportFilter filter={});
+    void scanFolder(const std::filesystem::path& root,bool recursive,std::stop_token stop,const ImportFilter& filter={});
+    void checkSingle(const std::filesystem::path& file,const ImportFilter& filter={});
 };
 
 struct Changes {
     int added{}, updated{}, removed{};
-    bool availability{},renamed{},identity{},selectedRenamed{},selectedFiltered{};
+    bool availability{},renamed{},identity{},selectedRenamed{},selectedFiltered{},cacheChanged{},countsChanged{};
+    // Refreshing the saved stamps alone must not rebuild the visible list.
     explicit operator bool() const { return added || updated || removed || availability || renamed || identity; }
 };
 
@@ -189,6 +244,8 @@ public:
     bool manualOrder{},folderName{};
     TrackSort sorting{};
     ImportFilter formats;
+    ArchiveStates archiveCache;
+    Snapshot::FileMap sheetStamps;
     std::vector<FolderSource> folders;
     std::set<std::filesystem::path,PathLess> excluded;
     std::vector<Track> items;
@@ -212,15 +269,20 @@ public:
     bool valid(int index) const { return index >= 0 && index < size(); }
     bool needsDetails(const Track& item,bool showInfo=false) const {
         const bool needAlbum=showInfo || (!manualOrder && sorting.field==SortField::album);
-        return !item.unavailable && (!item.cached || (needAlbum && !item.album));
+        return !item.unavailable && !item.tagsFailed && item.access==TrackAccess::full &&
+               (!item.cached || (needAlbum && !item.album));
     }
     int append(const Paths& paths);
     int appendCue(const cue::Songs& songs);
     bool conflictsWithImage(const Track& track) const;
     bool accepts(const Track& track) const {
-        return !formats.blocked || (track.part?formats.allows(track.path,*track.part):formats.allows(track.path));
+        return !formats.active() || (track.part?formats.allows(track.path,*track.part):formats.allows(track.path));
     }
     Changes setFormats(ImportFilter filter);
+    std::vector<AlbumSource> sources(std::vector<FolderTotals>* totals=nullptr) const;
+    Changes editSources(const std::vector<AlbumSource>& sources,cue::Songs additions={});
+    std::map<std::wstring,uint32_t> archiveCounts() const;
+    bool hasSourceOptions() const;
     ImportFilter::Counts fileCounts() const;
     bool hasFilteredFiles() const;
     template<class F> void visitStored(F visit) {
@@ -247,6 +309,8 @@ private:
     friend class Library;
     // Linked files discovered while their format was disabled need no Track.
     ImportFilter::Counts unlistedFiles_{};
+    std::set<std::filesystem::path,PathLess> packages_;
+    bool skippedArchives_{};
     // Hidden slots preserve an existing filename order until a new sort,
     // insertion or rename changes the order relative to those slots.
     bool canRestoreOrder_{};
@@ -286,7 +350,46 @@ struct UserPreset {
     bool operator==(const UserPreset&) const = default;
 };
 
+enum class FilenameTip : uint8_t { always, never, truncated };
+struct PlaylistDisplay {
+    FilenameTip tip=FilenameTip::truncated;
+    bool fileInfo=true,artist=true,album=false,cover=true;
+    static constexpr int minSize=12,defaultSize=14,maxSize=24,defaultSpacing=4,maxSpacing=20;
+    static constexpr int minSingleHeight=24,minHeight=36,maxHeight=96;
+    int size=defaultSize,spacing=defaultSpacing,height=0; // Zero follows the font size and spacing.
+    bool singleLine() const { return !fileInfo && !artist && !album; }
+    int minimumHeight() const {
+        if (singleLine()) return std::max(minSingleHeight,(5*size+3)/4+4);
+        // Fit both text lines and keep room for the two rows of narrow album controls.
+        return std::max(minHeight,(5*size+1)/2+spacing+1);
+    }
+    int rowHeight() const {
+        // Preserve a smaller manual choice when larger text temporarily needs more room.
+        if (height) return std::max(height,minimumHeight());
+        return singleLine() ? minimumHeight()+spacing : 3*size+spacing+2;
+    }
+    // Album controls may wrap to a second line when the pane is narrow.
+    int albumHeight() const { return singleLine()?std::max(rowHeight(),2*size+12):rowHeight(); }
+    bool compactHeight() const { return height && height<minHeight; }
+    struct Adjustment {
+        int PlaylistDisplay::*field;
+        int value,minimum,maximum,reset;
+    };
+    Adjustment adjustment(int row) const {
+        if (row==0) return {&PlaylistDisplay::size,size,minSize,maxSize,defaultSize};
+        return {&PlaylistDisplay::height,rowHeight(),minimumHeight(),maxHeight,0};
+    }
+    bool valid() const {
+        return tip<=FilenameTip::truncated && size>=minSize && size<=maxSize && spacing>=0 && spacing<=maxSpacing &&
+               (!height || (height>=minSingleHeight && height<=maxHeight));
+    }
+    static constexpr std::array fields{&PlaylistDisplay::fileInfo,&PlaylistDisplay::artist,
+                                       &PlaylistDisplay::album,&PlaylistDisplay::cover};
+    bool operator==(const PlaylistDisplay&) const = default;
+};
+
 struct Session {
+    PlaylistDisplay display;
     int x{},y{},width{},height{},dpi{96},miniX{},miniY{};
     bool maximized{},mini{},pinned{},playing{};
     // Keep the two-pane restore bounds independent of the player and mini windows.
@@ -369,15 +472,19 @@ public:
     void clearAlbum(int id);
     void clear();
     void setMode(Mode value);
-    std::vector<Row> rows(bool foldGroups=false,PlaylistFilter* filter=nullptr) const;
+    std::vector<Row> rows(bool foldGroups=false,PlaylistFilter* filter=nullptr,std::vector<int>* albumRows=nullptr) const;
     Row move(Row source,DropSlot slot);
     void removeTrack(Row row);
     Changes reconcile(const Snapshot& snapshot);
+    void linkCovers();
+    void rememberCover(Track& track,std::string key);
     ImageBytes coverFor(const Track& track) const;
     bool hasSavedPitch() const;
     bool hasCue() const;
     bool hasFormatFilters() const;
+    bool hasSourceOptions() const;
     bool hasInlineCovers() const { return hasInline_; }
+    bool hasScanCache() const;
     bool load(const std::filesystem::path& file);
     bool save(const std::filesystem::path& file,bool keepRecovery=false);
 private:
@@ -385,7 +492,7 @@ private:
     void releaseAlbumData(int id);
     std::set<std::string> removedCovers_;
     bool loadText(std::istream& in,const std::filesystem::path& file);
-    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist, lineLyrics, cueTracks, lyricFolders, albumFormats };
+    enum class PlaylistEncoding { original, customCenters, spline, flatSpectrum, eqFilter, pitch, playerLayout, sidebar, mist, fonts, assOrFastMist, lineLyrics, cueTracks, lyricFolders, albumFormats, playlistDisplay, playlistHeight, compactHeight, sourceOptions, scanCache };
     PlaylistEncoding playlistEncoding() const;
     int nextId_ = 1;
     std::optional<Bands> initialEqSource_;

@@ -5,10 +5,12 @@
 #include "wave.h"
 #include "cover_fixture.h"
 #include <winrt/base.h>
+#include <shellapi.h>
 #include <mferror.h>
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <source_location>
 #include <stdexcept>
 
 namespace fs=std::filesystem;
@@ -42,10 +44,11 @@ class ViewTest {
         mouse(twice?WM_LBUTTONDBLCLK:WM_LBUTTONDOWN,p);
         mouse(WM_LBUTTONUP,p);
     }
-    template<class F> void wait(F done) {
+    template<class F> void wait(F done,std::source_location caller=std::source_location::current()) {
         const auto limit=GetTickCount64()+5000;
         while (!done()) {
-            require(GetTickCount64()<limit,"playback timeout");
+            if (GetTickCount64()>=limit)
+                throw std::runtime_error("interaction timeout at line "+std::to_string(caller.line()));
             MSG msg{};
             while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
                 TranslateMessage(&msg);
@@ -91,6 +94,72 @@ public:
     ~ViewTest() {
         if (IsWindow(window)) SetWindowLongPtrW(window,GWLP_USERDATA,0);
     }
+    void trayBehavior() {
+        // Run the real window procedure off screen and keep Explorer untouched.
+        static std::vector<DWORD> actions;
+        actions.clear();
+        app.trayNotify_=[](HWND target,HICON icon,DWORD operation) {
+            require(IsWindow(target) && (operation==NIM_DELETE || icon),"valid notification icon and owner");
+            actions.push_back(operation);
+            return true;
+        };
+        SetWindowPos(window,nullptr,GetSystemMetrics(SM_XVIRTUALSCREEN)-2500,0,0,0,
+                     SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        app.playGroup(a,0);
+        wait([&]{return !app.opening_;});
+        require(app.playing() && app.spectrumRunning_,"visuals before tray hide");
+        const auto request=app.player_.requestId();
+        click(center(ui[C::close]));
+        require(actions==std::vector<DWORD>{NIM_ADD} && app.inTray_ && GetPropW(window,L"MyMusic.InTray") &&
+                !IsWindowVisible(window) &&
+                !IsIconic(window) && app.playing() && !app.clockPeriod_ && !app.spectrumRunning_,
+                "close hides the window and its taskbar button without interrupting playback");
+        app.click({C::close});
+        app.syncSpectrum();
+        require(actions.size()==1 && !app.spectrumRunning_,"repeated hide keeps one tray icon and no animation");
+        SendMessageW(window,RegisterWindowMessageW(L"TaskbarCreated"),0,0);
+        require(actions.back()==NIM_MODIFY && app.inTray_,"restore icon after Explorer restarts");
+        SendMessageW(window,App::trayMessage,0,MAKELPARAM(NIN_SELECT,1));
+        require(IsWindowVisible(window) && !app.inTray_ && !GetPropW(window,L"MyMusic.InTray") && actions.back()==NIM_DELETE &&
+                app.spectrumRunning_ && app.player_.requestId()==request,"tray click restores existing playback");
+        const auto count=actions.size();
+        click(center(ui[C::minimize]));
+        require(IsIconic(window) && IsWindowVisible(window) && !app.inTray_ && actions.size()==count,
+                "minimize keeps a taskbar button and creates no tray icon");
+        ShowWindow(window,SW_RESTORE);
+        app.click({C::close});
+        app.launches_.push_back({});
+        SendMessageW(window,App::openLaunch,0,0);
+        require(IsWindowVisible(window) && !app.inTray_ && app.player_.requestId()==request,
+                "launching again restores a player hidden in the tray");
+        app.windowMenu({12,40});
+        const auto& options=app.popup_.options;
+        require(options.size()>=2 && options.back().action==Action::exitPlayer &&
+                options[options.size()-2].action==Action::close,"separate hide and exit menu commands");
+        app.runOption(int(options.size())-2);
+        require(!IsWindowVisible(window) && app.inTray_,"caption menu hides to tray");
+        SendMessageW(window,App::trayMessage,0,MAKELPARAM(NIN_KEYSELECT,1));
+        require(IsWindowVisible(window) && !app.inTray_,"keyboard tray activation restores window");
+        app.click({C::close});
+        app.openPanel(Panel::rate);
+        const auto panel=app.floating_.window;
+        require(panel && !IsWindowVisible(panel),"a floating panel cannot surface while hidden");
+        SetWindowPos(panel,nullptr,GetSystemMetrics(SM_XVIRTUALSCREEN)-1800,0,0,0,
+                     SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE);
+        app.restorePlayer();
+        require(IsWindowVisible(panel),"restore the floating settings window");
+        app.click({C::close});
+        require(!IsWindowVisible(window) && !IsWindowVisible(panel),"hide owned settings with the player");
+        app.restorePlayer();
+        require(IsWindowVisible(panel) && app.floating_.window==panel,"preserve the original settings panel");
+        SendMessageW(panel,WM_CLOSE,0,0);
+        require(IsWindowVisible(window) && !app.inTray_ && !IsWindow(panel),"closing settings keeps the player visible");
+        app.trayNotify_=[](HWND,HICON,DWORD) {return false;};
+        app.click({C::close});
+        require(IsWindowVisible(window) && IsIconic(window) && !app.inTray_ && app.playing(),
+                "notification area failure leaves the player accessible");
+        app.stop();
+    }
     void albumFormats(const fs::path& dir) {
         const auto folder=dir/L"导入";
         fs::create_directories(folder/L"子目录");
@@ -112,10 +181,40 @@ public:
         };
         auto toggle=[&](int index){app.click({C::formatChoice,index});};
         open();
+        const auto host=app.floating_.window;
+        const auto empty=ui.panel;
+        require(host && empty.width()<620 && empty.height()<300,"empty album needs only the source and archive rows");
+        auto resizePlayer=[&](int w,int h) {
+            SetWindowPos(window,nullptr,0,0,std::lround(w*app.scale_),std::lround(h*app.scale_),
+                         SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOZORDER);
+            require(host==app.floating_.window && ui.panel.width()==empty.width() && ui.panel.height()==empty.height(),
+                    "resizing the player keeps the file filter at its own size");
+        };
+        resizePlayer(780,520);
+        resizePlayer(856,584);
         require(!app.popup_.formats.blocked,"default all formats");
+        toggle(7);
+        require(!app.popup_.formats.blocked,"absent extensions have no filter control");
+        const auto flac=dir/L"单曲.flac",ape=dir/L"单曲.ape";
+        std::ofstream(flac)<<"fixture";
+        std::ofstream(ape)<<"fixture";
+        app.click({C::sourceAdd});
+        require(app.picker_.sourcePicker(),"add source opens the music picker");
+        app.finishSourcePicker({flac,ape});
+        wait([&]{return !app.popup_.previewPending;});
+        require(app.popup_.sources.size()==2 && !album->size(),"preview sources without changing the album");
+        require(ui.panel.height()==empty.height()+72 && ui.panel.width()==empty.width(),
+                "second source and detected lossless group each add one row");
+        RECT native{};
+        require(GetWindowRect(app.floating_.window,&native) &&
+                native.bottom-native.top==std::lround(ui.panel.height()*app.floating_.scale),
+                "the floating window follows the completed preview");
         toggle(1);
         require(app.popup_.formats.blocked==ImportFilter::all,"clear all formats");
-        const auto group=Point{ui.panel.left+72,ui.panel.top+150};
+        float y=ui.panel.top+48;
+        while (y<ui.panel.bottom && app.formatHit({ui.panel.left+72,y})!=Hit{C::formatChoice,6}) ++y;
+        require(y<ui.panel.bottom,"lossless formats appear after adding the files");
+        const auto group=Point{ui.panel.left+72,y+14};
         mouse(WM_LBUTTONDOWN,group,true);
         mouse(WM_LBUTTONUP,group,true);
         require(app.popup_.formats.allows(L"a.ape") && app.popup_.formats.allows(L"a.flac"),
@@ -125,7 +224,7 @@ public:
         require(app.popup_.showFormatFocus && app.popup_.highlight==7,"keyboard navigation starts at the clicked group");
         sendTestKey(app.panelHost(),VK_LEFT);
         require(app.popup_.showFormatFocus && app.popup_.highlight==6,"keyboard returns to the group");
-        for (float x:{210.f,274.f,330.f}) {
+        for (float x:{210.f,293.f,330.f}) {
             mouse(WM_MOUSEMOVE,{ui.panel.left+x,group.y},true);
             require(!app.popup_.showFormatFocus,"floating panel mouse navigation suppresses stale keyboard focus");
         }
@@ -133,14 +232,24 @@ public:
         toggle(7);
         require(app.popup_.formats.allows(L"a.ape") && !app.popup_.formats.allows(L"a.flac"),
                 "individual format inside group");
+        app.click({C::sourceRemove,1});
+        wait([&]{return !app.popup_.previewPending;});
+        require(ui.panel.height()==empty.height()+36,"removing the second source contracts the floating window");
+        app.click({C::sourceRemove,0});
+        wait([&]{return !app.popup_.previewPending;});
+        require(ui.panel.height()==empty.height(),"removing the last format group reclaims the remaining space");
         app.popupKey(VK_ESCAPE);
-        require(!album->formats.blocked,"cancel discards draft");
+        require(!album->formats.blocked && !album->hasSources(),"cancel discards sources and filters");
+        album->append({mp3,wav});
+        app.updateRows();
         open();
         toggle(1);
         toggle(10);
         app.click({C::accept});
         require(album->formats.allows(wav) && !album->formats.allows(mp3) && !lib.find(a)->formats.blocked,
                 "format selection belongs to one album");
+        album->clear();
+        app.rebuild();
         app.add({mp3},id);
         app.add({mp3},id,App::ImportSource::drop);
         require(!album->size() && !app.player_.active(),"blocked single or drop cannot start playback");
@@ -218,6 +327,82 @@ public:
         toggle(0);
         app.click({C::accept});
         require(album->size()==4,"all formats restores every previously included song");
+
+        open();
+        require(app.popup_.sources[0].folder && app.popup_.sources[0].songs==4,"linked folder shows song count");
+        toggle(3);
+        require(!app.popup_.previewPending && app.popup_.sources[0].songs==3 && album->size()==4,
+                "reuse known totals to preview audio filters without a scan");
+        toggle(3);
+        app.click({C::sourceRecursive,0});
+        wait([&]{return !app.popup_.previewPending;});
+        require(app.popup_.sources[0].songs==3 && album->size()==4,"folder preview honors recursion");
+        toggle(10);
+        require(app.popup_.sources[0].songs==1 && !app.popup_.previewPending,"reuse the new folder totals");
+        app.cancelPopup();
+        require(album->folders.front().recursive && album->size()==4,"cancel keeps the original folder");
+        open();
+        app.click({C::sourceRecursive,-1});
+        app.click({C::accept});
+        wait([&]{return app.panel_==Panel::none && album->size()==3;});
+        require(!album->folders.front().recursive && !app.playing(),"save pending preview without autoplay");
+        open();
+        app.click({C::sourceAdd});
+        app.navigate(other.parent_path());
+        wait([&]{return !app.picker_.loading;});
+        app.pickerSelect(0,false,false);
+        app.choosePaths(false);
+        wait([&]{return !app.popup_.previewPending;});
+        require(app.panel_==Panel::formats && app.popup_.sources.back().path==other,"select a single source");
+        app.click({C::accept});
+        require(album->size()==4 && !app.playing(),"adding a source in the filter keeps playback stopped");
+        open();
+        app.click({C::sourceEdit,int(app.popup_.sources.size())-1});
+        app.finishSourcePicker({flac});
+        wait([&]{return !app.popup_.previewPending;});
+        require(app.popup_.formatCounts[3]==1 && app.popup_.formatCounts[5]==2,"replace source changes preview");
+        app.click({C::accept});
+        require(album->size()==4 && album->fileCounts()[3]==1 && fs::exists(other),"replace only the album reference");
+        const auto broken=dir/L"无效.cue";
+        std::ofstream(broken)<<"invalid";
+        open();
+        app.click({C::sourceEdit,int(app.popup_.sources.size())-1});
+        app.finishSourcePicker({broken});
+        app.click({C::accept});
+        wait([&]{return !app.popup_.previewPending;});
+        require(app.panel_==Panel::formats && !app.popup_.message.empty() && album->fileCounts()[3]==1,
+                "invalid CUE replacement cannot discard an existing file");
+        app.cancelPopup();
+        open();
+        app.click({C::sourceRemove,int(app.popup_.sources.size())-1});
+        app.click({C::accept});
+        wait([&]{return app.panel_==Panel::none;});
+        require(album->size()==3 && !album->fileCounts()[3] && fs::exists(flac),"remove source leaves file intact");
+
+        const auto badZip=dir/L"损坏.zip";
+        std::ofstream(badZip)<<"invalid";
+        open();
+        app.click({C::sourceAdd});
+        app.finishSourcePicker({badZip});
+        wait([&]{return !app.popup_.previewPending;});
+        require(app.popup_.archiveCounts.at(L"ZIP")==1 && !app.popup_.message.empty(),
+                "the only archive type present is selectable even if a file is broken");
+        toggle(26);
+        wait([&]{return !app.popup_.previewPending;});
+        require(app.popup_.message.empty() && app.popup_.archiveCounts.at(L"ZIP")==1 &&
+                !app.popup_.formats.allowsArchive(badZip),"disabled ZIP remains selectable without being opened");
+        toggle(25);
+        toggle(26);
+        require(app.popup_.formats.skipArchives && app.popup_.formats.blockedArchives.contains(L"ZIP"),
+                "master switch disables individual controls without clearing choices");
+        toggle(25);
+        app.click({C::accept});
+        wait([&]{return app.panel_==Panel::none;});
+        require(!album->formats.skipArchives && !album->formats.allowsArchive(badZip) && album->size()==3,
+                "archive preference saves independently of audio filters");
+        open();
+        require(app.popup_.archiveCounts.at(L"ZIP")==1,"saved disabled ZIP remains available to re-enable");
+        app.cancelPopup();
 
         auto& defaults=lib.defaultAlbum();
         id=defaults.id;
@@ -482,6 +667,54 @@ public:
         fs::rename(path,renamed);
         changed(renamed);
         monitor.follow(Library{});
+    }
+    void sharedCovers() {
+        using namespace cover_fixture;
+        const auto dir=app.statePath_.parent_path();
+        const auto image=bytes(covers::thumbnail(bitmapFixture(76,160,120)));
+        const auto first=dir/L"first.mp3",second=dir/L"second.mp3";
+        for (int id:{a,b}) {
+            const auto& path=id==a?first:second;
+            std::ofstream(path,std::ios::binary)<<tag(picture(image))<<std::string(id==a?608:1024,0);
+            auto& list=*lib.find(id);
+            list.items.clear();
+            auto& t=list.items.emplace_back();
+            t.path=path;
+            t.updateStamp(fileStamp(path));
+            t.setAlbum(list.name);
+            t.cached=true;
+            list.select(0);
+        }
+        auto& hidden=lib.create(L"隐藏曲目");
+        const int hiddenId=hidden.id;
+        hidden.items.push_back(lib.find(a)->items.front());
+        hidden.setFormats({ImportFilter::type(first)});
+        app.rebuild(false);
+        RECT area{};
+        GetClientRect(window,&area);
+        app.draw(area);
+        require(app.pendingPreviews_==2,"discover matching embedded covers on independent songs");
+        wait([&]{return !app.pendingPreviews_;});
+        app.draw(area);
+        const auto key=lib.find(a)->items.front().coverId;
+        require(key && key==lib.find(b)->items.front().coverId && key==hidden.filteredOut.front().track.coverId &&
+                app.previews_.size()==1 && app.previews_.front()->image && app.previews_.front()->image->bitmap,
+                "albums and hidden aliases share one content ID and one decoded list thumbnail");
+        require(lib.save(app.statePath_),"save shared references");
+        Library reopened;
+        require(reopened.load(app.statePath_) && reopened.groups.size()==3 &&
+                reopened.groups[0].items[0].coverId==reopened.groups[1].items[0].coverId &&
+                reopened.groups[0].items[0].coverId==reopened.groups[2].filteredOut[0].track.coverId,
+                "restore shared references across album boundaries");
+        const auto cache=dir/L"cache"/L"covers";
+        require(std::distance(fs::directory_iterator(cache),fs::directory_iterator{})==1,
+                "two embedded images produce a single cache file");
+        lib.remove(a);
+        lib.remove(b);
+        require(lib.save(app.statePath_) && !covers::load(app.statePath_,*key).empty(),
+                "a hidden track keeps a shared cover alive");
+        lib.remove(hiddenId);
+        require(lib.save(app.statePath_) && fs::is_empty(cache),"last album releases the shared file");
     }
     void coverRecovery() {
         using namespace cover_fixture;
@@ -813,6 +1046,9 @@ int main() {
             require(hwnd,"create hidden window");
         };
         createWindow();
+        ViewTest(hwnd,dir).trayBehavior();
+        DestroyWindow(hwnd);
+        createWindow();
         ViewTest(hwnd,dir).playbackHotkeys();
         for (int key:{VK_F13,VK_F14,VK_F15,VK_F16,VK_F17}) {
             require(RegisterHotKey(nullptr,key,MOD_CONTROL|MOD_ALT,key),"destroying player frees shortcut");
@@ -823,6 +1059,11 @@ int main() {
         const auto recoveryDir=dir/L"cover-recovery";
         require(fs::create_directory(recoveryDir),"isolated cover recovery directory");
         ViewTest(hwnd,recoveryDir).coverRecovery();
+        DestroyWindow(hwnd);
+        createWindow();
+        const auto sharedDir=dir/L"shared-covers";
+        require(fs::create_directory(sharedDir),"isolated shared cover directory");
+        ViewTest(hwnd,sharedDir).sharedCovers();
         DestroyWindow(hwnd);
         createWindow();
         const auto lyricsDir=dir/L"lyric-folders";

@@ -31,8 +31,13 @@ bool matches(const Track& track,const std::vector<SearchWord>& words) {
 }
 }
 
-std::vector<Row> Library::rows(bool foldGroups,PlaylistFilter* filter) const {
+std::vector<Row> Library::rows(bool foldGroups,PlaylistFilter* filter,std::vector<int>* albumRows) const {
     std::vector<Row> result;
+    if (albumRows) albumRows->clear();
+    auto addAlbum=[&](int id) {
+        if (albumRows) albumRows->push_back(static_cast<int>(result.size()));
+        result.push_back({id});
+    };
     const bool searching=filter && filter->active();
     std::vector<SearchWord> words,remaining;
     if (filter) {
@@ -52,7 +57,7 @@ std::vector<Row> Library::rows(bool foldGroups,PlaylistFilter* filter) const {
     for (const auto& group:groups) {
         // An empty default album with a filter still needs an accessible
         // menu, especially when every extension has been turned off.
-        if (group.id==defaultId && !group.hasSources() && !group.formats.blocked) continue;
+        if (group.id==defaultId && !group.hasSources() && !group.formats.active()) continue;
         if (searching) {
             // Test the album name once, even for albums with thousands of songs.
             remaining.clear();
@@ -61,17 +66,17 @@ std::vector<Row> Library::rows(bool foldGroups,PlaylistFilter* filter) const {
             int hits=0;
             for (int i=0;i<group.size();++i) {
                 if (!remaining.empty() && !matches(group.items[i],remaining)) continue;
-                if (hits==0) result.push_back({group.id});
+                if (hits==0) addAlbum(group.id);
                 ++hits;
                 if (show) result.push_back({group.id,i});
             }
             if (hits) filter->counts.emplace(group.id,hits);
             // Retain the current header even without hits, at its own position.
-            else if (group.id==activeId && group.valid(group.current)) result.push_back({group.id});
+            else if (group.id==activeId && group.valid(group.current)) addAlbum(group.id);
             filter->total+=hits;
             continue;
         }
-        result.push_back({group.id});
+        addAlbum(group.id);
         if (!foldGroups && group.expanded)
             for (int i=0;i<group.size();++i) result.push_back({group.id,i});
     }
@@ -87,7 +92,52 @@ void Library::removeTrack(Row row) {
 Changes Library::reconcile(const Snapshot& snapshot) {
     auto list=find(snapshot.id);
     if (!list) return {};
-    return list->reconcile(snapshot);
+    const auto changes=list->reconcile(snapshot);
+    if (!changes.added || groups.size()<2 || snapshot.packages.empty()) return changes;
+
+    // An archive can appear as its own album and under a linked parent.
+    // Keep a temporary index of missing records only. Neither album owns
+    // the other's play position, lyric settings or volume analysis.
+    auto byTrack=[](const Track* a,const Track* b) {
+        if (samePath(a->path,b->path)) return a->trackNumber()<b->trackNumber();
+        return PathLess{}(a->path,b->path);
+    };
+    std::set<Track*,decltype(byTrack)> missing;
+    bool reused=false;
+    for (auto& other:groups) {
+        if (&other==list || !std::any_of(other.packages_.begin(),other.packages_.end(),
+                [&](const auto& path){return snapshot.packages.contains(path);})) continue;
+        if (missing.empty()) {
+            for (auto& t:list->items)
+                if (!t.cached && !t.requested && !t.unavailable && t.modified) missing.insert(&t);
+            if (missing.empty()) break;
+        }
+        other.visitStored([&](Track& src) {
+            if (!src.cached || !src.album || src.unavailable || src.tagsFailed || missing.empty()) return;
+            auto hit=missing.find(&src);
+            if (hit==missing.end()) return;
+            auto& t=**hit;
+            if (src.modified!=t.modified || src.info.bytes!=t.info.bytes) return;
+            if (t.part) {
+                if (!src.part || *src.part!=*t.part) return;
+                if (t.artist.empty()) t.artist=src.artist;
+            } else {
+                t.title=src.title;
+                t.filenameTitle=src.filenameTitle;
+                t.artist=src.artist;
+                t.album=src.album;
+            }
+            t.info=src.info;
+            t.duration=src.duration;
+            t.tagsFailed=false;
+            t.cached=true;
+            reused=true;
+            missing.erase(hit);
+        });
+        if (missing.empty()) break;
+    }
+    if (reused && !list->manualOrder && list->sorting.metadata()) list->sortBy(list->sorting);
+    return changes;
 }
 
 bool Playlist::conflictsWithImage(const Track& track) const {
@@ -136,6 +186,7 @@ Row Library::move(Row source,DropSlot slot) {
     const bool excluded=from==to && from->excluded.contains(from->items[source.track].path);
     auto item=from->remove(source.track,from==to);
     if (from!=to) {
+        item.direct=true;
         item.requested=false; // Pending tag callbacks belong to the old list.
         for (auto& entry:to->filteredOut) if (entry.before>insertion) ++entry.before;
     }

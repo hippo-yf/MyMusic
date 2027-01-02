@@ -1,4 +1,5 @@
 #include "lyrics.h"
+#include "archive.h"
 #include "media_file.h"
 #include <algorithm>
 #include <cwctype>
@@ -757,9 +758,10 @@ Sheet FolderIndex::find(const fs::path& audio,Text trackTitle,std::stop_token st
     return {};
 }
 
-Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,FolderIndex* folders,Text trackTitle) {
+Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,FolderIndex* folders,Text trackTitle,
+           bool externalOnly) {
     if (audio.empty() || stop.stop_requested()) return {};
-    if (!manual.empty() && supported(manual)) {
+    if (!manual.empty() && supported(manual) && (!externalOnly || !archives::inside(manual))) {
         auto sheet=readFile(manual,stop);
         if (!sheet.lines.empty()) {sheet.trackRelative=true;return sheet;}
     }
@@ -767,6 +769,7 @@ Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,Fol
         auto sheet=folders->find(audio,trackTitle,stop);
         if (!sheet.lines.empty()) return sheet;
     }
+    if (externalOnly && archives::inside(audio)) return {};
     Sheet best;
     Quality quality=Quality::empty;
     for (Text ext:extensions) {
@@ -783,6 +786,7 @@ Sheet load(const fs::path& audio,const fs::path& manual,std::stop_token stop,Fol
         }
     }
     if (stop.stop_requested()) return {};
+    if (externalOnly) return best;
     auto tagged=embedded(audio,stop);
     if (tagged.quality()>quality) return tagged;
     return best;

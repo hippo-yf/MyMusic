@@ -408,12 +408,19 @@ TrackCount Graphics::measureTrackCount(int number,int total,float size) {
 }
 
 void Graphics::text(std::wstring_view value, Rect r, float size, Color color, int weight, Align align,
-                    bool smooth,float opacity,lyrics::Format style) {
+                    bool smooth,float opacity,lyrics::Format style,bool* trimmed) {
+    auto checkTrim=[&](IDWriteTextLayout* layout) {
+        DWRITE_LINE_METRICS line{};
+        UINT32 count{};
+        *trimmed=FAILED(layout->GetLineMetrics(&line,1,&count)) || line.isTrimmed;
+    };
+    if (trimmed) *trimmed=!value.empty();
     if (value.empty() || r.width()<1 || r.height()<=0) return;
     const auto options=smooth?D2D1_DRAW_TEXT_OPTIONS_CLIP|D2D1_DRAW_TEXT_OPTIONS_NO_SNAP:D2D1_DRAW_TEXT_OPTIONS_CLIP;
     auto format=textFormat(value,size,weight,align);
     if (value.size()>128 && style.runs.empty()) {
         auto layout=makeLayout(value,format,r.width(),r.height());
+        if (trimmed) checkTrim(layout.Get());
         target_->DrawTextLayout({r.left,r.top},layout.Get(),brush(color,opacity),options);
         return;
     }
@@ -447,6 +454,7 @@ void Graphics::text(std::wstring_view value, Rect r, float size, Color color, in
         run->height=r.height();
         run->text=value;
     }
+    if (trimmed) checkTrim(run->layout.Get());
     run->style.draw(*this,run->layout.Get(),{r.left,r.top},color,opacity,options);
 }
 
@@ -1019,7 +1027,7 @@ void Graphics::lyricMist(Rect bounds,const MistPalette& palette,const MistField&
     target_->DrawBitmap(mist_.Get(),bounds.native(),opacity,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
-Graphics::Ptr<ID2D1Bitmap> Graphics::artwork() {
+Graphics::Ptr<ID2D1Bitmap> Graphics::artwork(std::vector<unsigned char>& bytes) {
     Ptr<IWICImagingFactory> wic;
     Ptr<IWICStream> stream;
     Ptr<IWICBitmapDecoder> decoder;
@@ -1028,7 +1036,7 @@ Graphics::Ptr<ID2D1Bitmap> Graphics::artwork() {
     Ptr<ID2D1Bitmap> bitmap;
     check_hresult(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
     check_hresult(wic->CreateStream(&stream));
-    check_hresult(stream->InitializeFromMemory(encoded_.data(), static_cast<DWORD>(encoded_.size())));
+    check_hresult(stream->InitializeFromMemory(bytes.data(), static_cast<DWORD>(bytes.size())));
     check_hresult(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
     check_hresult(decoder->GetFrame(0, &frame));
     UINT width{},height{};
@@ -1058,9 +1066,34 @@ void Graphics::changeCover(std::vector<unsigned char> bytes,std::string_view key
     cover_.Reset();
 }
 
+bool Graphics::drawThumbnail(Rect r,Thumbnail& thumbnail) {
+    if (thumbnail.bytes.empty()) return false;
+    if (!thumbnail.bitmap || thumbnail.target!=target_.Get()) {
+        try {
+            thumbnail.bitmap=artwork(thumbnail.bytes);
+            thumbnail.target=target_.Get();
+        } catch (const winrt::hresult_error& e) {
+            if (e.code()!=D2DERR_RECREATE_TARGET) thumbnail.bytes.clear();
+            return false;
+        }
+    }
+    coverBitmap(r,thumbnail.bitmap.Get(),5);
+    return true;
+}
+
+void Graphics::coverBitmap(Rect r,ID2D1Bitmap* bitmap,float radius) {
+    Ptr<ID2D1BitmapBrush> art;
+    check_hresult(target_->CreateBitmapBrush(bitmap,&art));
+    const auto size=bitmap->GetSize();
+    const auto edge=std::min(size.width,size.height);
+    const float sx=r.width()/edge,sy=r.height()/edge;
+    art->SetTransform(Matrix3x2F(sx,0,0,sy,r.cx()-size.width*sx/2,r.cy()-size.height*sy/2));
+    target_->FillRoundedRectangle(RoundedRect(r.native(),radius,radius),art.Get());
+}
+
 void Graphics::cover(Rect r,const CoverPalette& palette) {
     if (!cover_ && !encoded_.empty()) {
-        try { cover_ = artwork(); }
+        try { cover_ = artwork(encoded_); }
         catch (const winrt::hresult_error& e) {
             // A lost D2D target is temporary. Recreate from the same JPEG
             // when the render target is replaced on the next paint.
@@ -1086,13 +1119,7 @@ void Graphics::cover(Rect r,const CoverPalette& palette) {
         fill(shadow.inset(6.f-j),palette.foreground,16 + float(j)/2,(10-j)*.004f);
     // Sample the centered crop directly into the rounded rectangle.
     // A full offscreen layer and geometry mask per repaint are unnecessary.
-    Ptr<ID2D1BitmapBrush> art;
-    check_hresult(target_->CreateBitmapBrush(bitmap,&art));
-    const auto size=bitmap->GetSize();
-    const auto edge=std::min(size.width,size.height);
-    const float sx=r.width()/edge,sy=r.height()/edge;
-    art->SetTransform(Matrix3x2F(sx,0,0,sy,r.cx()-size.width*sx/2,r.cy()-size.height*sy/2));
-    target_->FillRoundedRectangle(RoundedRect(r.native(),16,16),art.Get());
+    coverBitmap(r,bitmap,16);
     if (!cover_) {
         for (auto p : {Point{.21f,.24f}, Point{.275f,.204f}, Point{.32f,.25f}}) {
             float x = r.left + r.width()*p.x, y = r.top + r.height()*p.y;

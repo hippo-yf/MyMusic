@@ -371,6 +371,42 @@ void playerLayout(const fs::path& dir) {
             !fs::exists(file.native()+L".bak.8"),"reordering folders saves without extra migration");
     mist.session.lyricFolders.clear();
     require(mist.save(file) && contents(file)==byWord,"empty folder list restores the compatible format");
+    {
+        auto saved=file.parent_path()/L"album-sources.playlist";
+        Library sourceLibrary,reopened;
+        auto& list=sourceLibrary.create(L"Sources");
+        const auto root=file.parent_path()/L"music";
+        const auto single=root/L"also-single.wav",other=root/L"folder-only.wav";
+        list.addFolder(root,true);
+        Snapshot snapshot;
+        snapshot.files[single]={1,100};
+        snapshot.files[other]={2,100};
+        list.reconcile(snapshot);
+        auto draft=list.sources();
+        require(draft.size()==1 && draft.front().songs==2,"folder-only sources with visible song count");
+        ImportFilter options;
+        options.skipArchives=true;
+        options.blockedArchives={L"7Z",L"TAR.GZ"};
+        options.blocked=ImportFilter::type(single);
+        list.setFormats(options);
+        draft.push_back({single,false,false,0,true});
+        list.editSources(draft);
+        list.setFormats(options);
+        require(!list.size() && list.filteredOut.size()==2 && list.sources().size()==2,
+                "adding an already filtered single keeps just one track");
+        require(sourceLibrary.save(saved) && reopened.load(saved),"save overlapping sources");
+        auto& album=reopened.groups.front();
+        draft=album.sources();
+        require(album.formats==options && draft.size()==2 && draft[0].recursive && draft[1].path==single,
+                "preserve standalone files inside a folder and disabled archive choices");
+        draft.erase(draft.begin());
+        album.editSources(draft);
+        album.setFormats({});
+        require(album.size()==1 && album.items.front().path==single && album.folders.empty(),
+                "removing the folder only drops folder-only tracks, including hidden ones");
+        album.editSources({});
+        require(!album.hasSources(),"remove final source");
+    }
     auto filtered=file.parent_path()/L"format-options.playlist";
     Library albums;
     albums.create(L"全部");
@@ -384,6 +420,53 @@ void playerLayout(const fs::path& dir) {
             !albums.groups[1].formats.allows(L"f.cue"),"independent saved album filters and upgrade backup");
     albums.groups[1].formats.blocked=0;
     require(albums.save(filtered) && contents(filtered)==unfilteredBytes,"all selected restores earlier schema");
+    {
+        Library displayLibrary;
+        const auto settingsPath=file.parent_path()/L"list-display.playlist";
+        require(albums.save(settingsPath) && displayLibrary.load(settingsPath) && displayLibrary.session.display==PlaylistDisplay{},
+                "an older playlist retains the default display");
+        const auto legacyDisplayBytes=contents(settingsPath);
+        auto& d=displayLibrary.session.display;
+        d={FilenameTip::truncated,false,false,true,true,24,20};
+        displayLibrary.groups[1].formats.blocked=ImportFilter::type(L"audio.mp3");
+        Library custom;
+        require(displayLibrary.save(settingsPath) && contents(settingsPath.native()+L".bak")==legacyDisplayBytes &&
+                custom.load(settingsPath) && custom.session.display==d && custom.groups[1].formats.blocked,
+                "custom playlist display and album filters round trip with an upgrade backup");
+        const auto autoHeightBytes=contents(settingsPath);
+        custom.session.display.height=PlaylistDisplay::minHeight;
+        Library manualHeight;
+        require(custom.save(settingsPath) && contents(settingsPath.native()+L".bak.1")==autoHeightBytes &&
+                manualHeight.load(settingsPath) && manualHeight.session.display==custom.session.display &&
+                manualHeight.session.display.rowHeight()>PlaylistDisplay::minHeight && manualHeight.groups[1].formats.blocked,
+                "manual row height persists separately from the larger height needed to fit text");
+        manualHeight.session.display.height=0;
+        require(manualHeight.save(settingsPath) && contents(settingsPath)==autoHeightBytes && custom.load(settingsPath),
+                "resetting row height restores the original automatic display format");
+        custom.session.display={FilenameTip::never,true,false,false,false,12,0};
+        require(custom.save(settingsPath) && displayLibrary.load(settingsPath) && displayLibrary.session.display==custom.session.display,
+                "minimum font, zero spacing and disabled filename tips round trip");
+        displayLibrary.session.display={FilenameTip::always,true,true,false,false};
+        require(displayLibrary.save(settingsPath) && custom.load(settingsPath) &&
+                custom.session.display==displayLibrary.session.display,
+                "explicitly hidden covers and always-on tips override the new defaults");
+        displayLibrary.session.display={};
+        displayLibrary.groups[1].formats.blocked=0;
+        displayLibrary.session.display.height=PlaylistDisplay::maxHeight;
+        require(displayLibrary.save(settingsPath) && custom.load(settingsPath) &&
+                custom.session.display==displayLibrary.session.display,"row height can be customized by itself");
+        custom.session.display={FilenameTip::truncated,false,false,false,true,14,0,24};
+        require(custom.save(settingsPath) && displayLibrary.load(settingsPath) &&
+                displayLibrary.session.display==custom.session.display && displayLibrary.session.display.rowHeight()==24,
+                "a compact single-line playlist retains its height and covers");
+        displayLibrary.session.display.artist=true;
+        require(displayLibrary.save(settingsPath) && custom.load(settingsPath) &&
+                custom.session.display.height==24 && custom.session.display.rowHeight()>=PlaylistDisplay::minHeight,
+                "showing a second line keeps the compact preference while reserving enough height");
+        displayLibrary.session.display={};
+        require(displayLibrary.save(settingsPath) && contents(settingsPath)==legacyDisplayBytes,
+                "reset restores compatible playlist bytes");
+    }
     {
         Library stored,loaded;
         const auto root=fs::absolute(file).parent_path();

@@ -4,11 +4,14 @@
 #include "archive_formats.h"
 #include "ape_reader.h"
 #include "media_file.h"
+#include "media_tags.h"
+#include "playlist_binary.h"
 #include "pcm_reader.h"
 #include "cover_fixture.h"
 #include "wave.h"
 #include <shlobj.h>
 #include <wincrypt.h>
+#include <compressapi.h>
 #include "../third_party/7zip/CPP/7zip/Archive/IArchive.h"
 #include <All.h>
 #include <MACLib.h>
@@ -278,10 +281,38 @@ static void checks(const fs::path& root,const fs::path& archive,const std::strin
     auto& list=lib.create(L"Demo");
     list.addFolder(archive,true);
     require(list.reconcile(snapshot).added==3 && list.size()==3,"CUE parts and song");
+    std::vector<FolderTotals> totals;
+    require(list.sources(&totals).front().songs==3 && totals.front().selected(0)==3 &&
+            totals.front().selected(ImportFilter::sheet)==2 &&
+            totals.front().selected(ImportFilter::type(song))==2,"preview archived songs, CUE and whole-file counts");
     list.setFormats({ImportFilter::type(song)});
     require(list.hasFilteredFiles() && list.size()==2,"album filter");
     list.setFormats({});
     require(list.size()==3,"restore filtered track");
+    ImportFilter disabled;
+    disabled.skipArchives=true;
+    list.setFormats(disabled);
+    Snapshot skipped;
+    skipped.scanFolder(archive,true,{},disabled);
+    skipped.readCues({},nullptr,disabled);
+    list.reconcile(skipped);
+    require(list.size()==0 && list.hasFilteredFiles() && list.archiveCounts().at(L"ZIP")==1 &&
+            list.filteredOut.size()==3 && skipped.files.empty() && skipped.sheets.empty(),
+            "skip entire archive while retaining hidden tracks and archive type");
+    require(list.fileCounts()==ImportFilter::Counts{},"skipped archive contributes no inner format choices");
+    ImportFilter noZip;
+    noZip.blockedArchives.insert(L"ZIP");
+    list.setFormats(noZip);
+    require(!list.size() && ImportFilter::archiveType(L"example.TaR.gz")==L"TAR.GZ" &&
+            ImportFilter::archiveType(L"example.tar.zip")==L"TAR.ZIP","archive suffixes are independent");
+    const auto blockedFile=root/L"blocked.playlist";
+    Library filtered;
+    require(lib.save(blockedFile) && filtered.load(blockedFile) && filtered.find(list.id) &&
+            filtered.find(list.id)->formats==noZip && !filtered.find(list.id)->size(),"save per-format archive filter");
+    filtered.find(list.id)->setFormats({});
+    require(filtered.find(list.id)->size()==3,"restore archived CUE after restart");
+    list.setFormats({});
+    require(list.size()==3,"re-enable archived tracks");
     auto saved=root/L"test.playlist";
     list.select(1);
     lib.activate(list.id);
@@ -290,6 +321,18 @@ static void checks(const fs::path& root,const fs::path& archive,const std::strin
     require(loaded.load(saved) && loaded.active() && loaded.active()->size()==3 &&
             loaded.active()->folders.front().root==archive && loaded.current()->path==lib.current()->path,
             "playlist round trip");
+    Snapshot legacy;
+    legacy.archiveCache=loaded.active()->archiveCache;
+    require(legacy.archiveCache.at(archive).file.bytes==UINT64_MAX,"legacy playlist has no outer size");
+    legacy.scanFolder(archive,true,{});
+    legacy.readCues();
+    loaded.active()->reconcile(legacy);
+    require(legacy.unchangedArchives.contains(archive) && legacy.files.empty() && legacy.sheets.empty() &&
+            loaded.active()->archiveCache.at(archive).file==fileStamp(archive) && loaded.active()->size()==3,
+            "reuse a pre-cache playlist by timestamp and add its missing outer size");
+    const auto original=contents(saved);
+    require(loaded.save(saved) && contents(saved.native()+L".bak")==original,
+            "back up the legacy playlist before recording package stamps");
     list.remove(0);
     list.reconcile(snapshot);
     require(list.size()==2,"exclusions survive refresh");
@@ -299,6 +342,10 @@ static void checks(const fs::path& root,const fs::path& archive,const std::strin
     require(!archives::inside(dir/L"real.wav") && collectAudio({dir}).size()==1,"real folder");
     auto bad=root/L"broken.zip";
     std::ofstream(bad)<<"invalid";
+    Snapshot bypass;
+    bypass.scanFolder(bad,true,{},noZip);
+    require(!bypass.inaccessible && bypass.unreadableArchives.empty() && bypass.skippedArchives.contains(bad),
+            "disabled ZIP is skipped before opening even an invalid archive");
     Snapshot missing;
     missing.scanFolder(bad,true,{});
     require(missing.unreadableArchives.contains(bad) && missing.inaccessible && missing.scanned.empty(),"unreadable archive");
@@ -317,9 +364,46 @@ static void checks(const fs::path& root,const fs::path& archive,const std::strin
     auto index=archives::list(dup);
     require(index && index->encrypted && index->files.size()==2 &&
             index->files.contains(L"a (2).wav"),"duplicate and encrypted members");
+    Snapshot selective;
+    selective.scanFolder(root,true,{},noZip);
+    require(!selective.files.contains(song) && selective.files.contains(dup/L"a.wav") &&
+            selective.files.contains(dir/L"real.wav") && selective.skippedArchives.contains(archive) &&
+            selective.skippedArchives.contains(bad) && selective.unreadableArchives.empty(),
+            "scan permitted packages and real folders named .zip without opening disabled packages");
     std::stop_source stop;
     stop.request_stop();
     require(!media_file::File(dup/L"a.wav",stop.get_token()),"cancelled extraction");
+    const auto external=root/L"loose.cue";
+    zip(root/L"images.zip",{{"image.wav",wave}});
+    std::ofstream(external)<<"FILE \"images.zip\\image.wav\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n";
+    require(cue::read(external).size()==1 && cue::read(external,{},&noZip).empty(),
+            "external CUE also honors the archive filter");
+    const auto image=root/L"images.zip";
+    Library blocked;
+    auto& hidden=blocked.create(L"Only filtered members");
+    hidden.addFolder(image,true);
+    hidden.setFormats({ImportFilter::type(song)});
+    Snapshot initial;
+    initial.scanFolder(image,true,{},hidden.formats);
+    initial.readCues({},nullptr,hidden.formats);
+    hidden.reconcile(initial);
+    const auto file=root/L"hidden.playlist";
+    const auto counts=hidden.fileCounts();
+    Library restored;
+    require(hidden.hasFilteredFiles() && !hidden.size() && blocked.save(file) && restored.load(file),
+            "save archive with no visible tracks");
+    archives::discard(image);
+    auto& restoredList=restored.groups.at(0);
+    Snapshot next;
+    next.archiveCache=restoredList.archiveCache;
+    next.scanFolder(image,true,{},restoredList.formats);
+    next.sheets.insert(external);
+    next.readCues({},nullptr,restoredList.formats);
+    restoredList.reconcile(next);
+    const auto roots=archives::cachedRoots();
+    require(next.unchangedArchives.contains(image) && restoredList.fileCounts()==counts &&
+            restoredList.hasFilteredFiles() && std::find(roots.begin(),roots.end(),image)==roots.end(),
+            "preserve filtered counts and skip loose CUE references into cached archives");
 }
 
 // A few KiB of Zstandard RLE blocks produce hundreds of MiB of identifiable
@@ -716,6 +800,78 @@ static void cacheTests(const fs::path& root) {
     require(!archives::cacheInfo().bytes,"release playback pages");
 }
 
+static void tagFormats(const fs::path& root) {
+    const auto file=root/L"formats-with-tags.zip";
+    auto atom=[](const char* name,const std::string& data) {return number(8+data.size())+name+data;};
+    auto field=[&](const char* name,const std::string& text) {
+        return atom(name,atom("data",number(1)+number(0)+text));
+    };
+    const auto mp4=atom("ftyp","M4A ")+atom("moov",atom("udta",atom("meta",number(0)+atom("ilst",
+        field("\xa9nam","曲名")+field("\xa9" "ART","歌手")+field("\xa9" "alb","专辑")))));
+    auto ogg=[](std::string head) {
+        for (std::string s:{"TITLE=曲名","ARTIST=歌手","ALBUM=专辑"}) head+=le(s.size())+s;
+        return "OggS"+std::string(22,0)+"\2\1"+char(head.size())+"A"+head;
+    };
+    auto id=[](const char* name,std::string text) {return name+number(text.size()+1)+std::string(2,0)+"\3"+text;};
+    const auto mp3=tag(id("TIT2","曲名")+id("TPE1","歌手")+id("TALB","专辑"));
+    const auto frame=number(0xfffb9000)+std::string(32,0);
+    const auto xing=frame+"Xing"+number(1)+number(10)+std::string(4500,0);
+    const auto vbri=frame+"VBRI"+std::string(10,0)+number(10)+std::string(4500,0);
+    auto wide=[](const std::wstring& s){return std::string(reinterpret_cast<const char*>(s.c_str()),2*s.size()+2);};
+    auto key=wide(L"WM/AlbumTitle"),album=wide(L"专辑"),title=wide(L"曲名"),artist=wide(L"歌手");
+    const auto content=le(title.size(),2)+le(artist.size(),2)+le(0,6)+title+artist;
+    const auto description=le(1,2)+le(key.size(),2)+key+le(0,2)+le(album.size(),2)+album;
+    const auto fields=std::string("\x33\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c",16)+
+        le(content.size()+24,8)+content+std::string("\x40\xa4\xd0\xd2\x07\xe3\xd2\x11\x97\xf0\x00\xa0\xc9\x5e\xa8\x50",16)+
+        le(description.size()+24,8)+description;
+    const auto asf="\x30\x26\xb2\x75\x8e\x66\xcf\x11"+le(0,8)+le(30+fields.size(),8)+le(2)+"\1\2"+fields;
+    zip(file,{{"a.m4a",mp4},{"a.ogg",ogg("\3vorbis"+le(0)+le(3))},{"a.opus",ogg("OpusTags"+le(0)+le(3))},
+              {"a.mp3",mp3+xing},{"a.wma",asf},{"b.mp3",vbri},{"c.mp3",frame+std::string(500,0)}});
+    for (const char* song:{"a.m4a","a.ogg","a.opus","a.mp3","a.wma"}) {
+        media_file::File source(file/song);
+        Details info;
+        media_tags::details(source,{},info);
+        require(!info.incomplete && info.title==L"曲名" && info.artist==L"歌手" && info.album==L"专辑",song);
+    }
+    for (const char* song:{"a.mp3","b.mp3","c.mp3"}) {
+        media_file::File source(file/song);
+        Details info;
+        media_tags::details(source,{},info);
+        if (*song=='c') require(!info.seconds,"no duration guess from one MP3 frame");
+        else require(info.info.sampleRate==44100 && info.info.channels==2 && info.seconds==11520./44100,
+                     "MP3 duration from Xing or VBRI");
+    }
+}
+
+static void checkPreviousCache(const fs::path& file) {
+    // Recreate the previous cache revision in the small one-block playlist.
+    auto data=contents(file);
+    size_t pos=playlist_file::magic.size();
+    uint32_t sizes[2]{};
+    require(data.size()>=pos+12,"playlist block");
+    memcpy(sizes,data.data()+pos,sizeof(sizes));
+    pos+=12;
+    require(data.size()==pos+sizes[1] && sizes[0]>=12 && sizes[0]<=65536,"single playlist block");
+    std::string raw(sizes[0],0);
+    if (sizes[0]==sizes[1]) raw=data.substr(pos);
+    else {
+        DECOMPRESSOR_HANDLE decoder{};
+        require(CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF|COMPRESS_RAW,nullptr,&decoder),"cache decoder");
+        SIZE_T size{};
+        const auto ok=Decompress(decoder,data.data()+pos,sizes[1],raw.data(),raw.size(),&size);
+        CloseDecompressor(decoder);
+        require(ok && size==raw.size(),"decode playlist fixture");
+    }
+    raw.replace(8,4,le(playlist_file::seekRevision));
+    const auto lengths=le(raw.size())+le(raw.size());
+    std::istringstream stream(lengths+le(crc(lengths+raw))+raw);
+    Library lib;
+    playlist_file::Fingerprints blocks;
+    require(playlist_file::read(stream,lib,blocks) && lib.groups.size()==1 && lib.groups[0].size()==2 &&
+            !lib.groups[0].items[0].cached && !lib.groups[0].items[1].cached &&
+            lib.groups[0].items[1].duration==2,"reprobe older archive tags without losing seek durations");
+}
+
 class ViewTest {
     template<class F> static void wait(F done,const char* why) {
         const auto limit=GetTickCount64()+8000;
@@ -728,6 +884,167 @@ class ViewTest {
             }
             Sleep(3);
         }
+    }
+    static bool indexed(const fs::path& path) {
+        const auto roots=archives::cachedRoots();
+        return std::any_of(roots.begin(),roots.end(),[&](const auto& p){return samePath(p,path);});
+    }
+    static void coldStart(App& app,const fs::path& root,const fs::path& archive) {
+        const auto tar=root/L"Collection.tar.gz";
+        const auto split=root/L"volumes"/L"disc.zip";
+        const auto song=archive/L"光盘 1"/L"曲目.wav";
+        Library saved;
+        saved.volume=0;
+        saved.session.showLyrics=true;
+        auto& album=saved.create(L"上次播放");
+        album.addFolder(archive.parent_path(),true);
+        album.addFolder(tar/L"CD 2",true);
+        album.addFolder(split,true);
+        album.append({tar/L"CD 1"/L"one.wav"});
+        Snapshot first;
+        for (const auto& folder:album.folders) first.scanFolder(folder.root,true,{});
+        first.checkSingle(album.items.at(0).path);
+        first.readCues();
+        album.reconcile(first);
+        require(album.size()==6 && album.archiveCache.size()==3 &&
+                !album.archiveCache.at(split).volumes.empty(),"collect archive stamps and split siblings");
+        const auto counts=album.fileCounts();
+        for (int i=0;i<album.size();++i) if (album.items[i].path==song) album.select(i);
+        saved.activate(album.id);
+        require(saved.current() && saved.current()->path==song && saved.save(app.statePath_),"save partially tagged selection");
+        for (const auto& disk:{archive,tar,split}) archives::discard(disk);
+        const auto loaded=archives::cacheInfo().loaded;
+        app.start({});
+        auto& lib=app.lib_;
+        require(lib.current() && lib.current()->path==song && lib.active()->archiveCache==album.archiveCache,
+                "restore selection, package sizes and volume stamps");
+        RECT area{};
+        GetClientRect(app.window_,&area);
+        app.draw(area);
+        Monitor observer(nullptr);
+        observer.follow(lib);
+        auto check=[&] {
+            std::vector<Snapshot> snapshots;
+            wait([&]{snapshots=observer.drain();return !snapshots.empty();},"observe directory scan");
+            for (const auto& data:snapshots) {
+                require(data.unchangedArchives.size()==3 && data.files.empty() && data.sheets.empty() &&
+                        !data.inaccessible && !data.manual,"unchanged packages skip directory and CUE reads");
+                lib.reconcile(data);
+            }
+            wait([&]{return !app.lyricLoading_ && !app.pendingPreviews_;},"finish cached display");
+            require(lib.active()->size()==6 && lib.current()->path==song && !lib.current()->unavailable &&
+                    lib.active()->fileCounts()==counts &&
+                    std::count_if(lib.active()->items.begin(),lib.active()->items.end(),
+                                  [](const Track& t){return t.part && t.access==TrackAccess::cacheOnly;})==2,
+                    "preserve virtual tracks and unlisted file counts");
+            require(!app.pendingTags_ && !app.archiveQueued_ && !indexed(archive) && !indexed(tar) && !indexed(split) &&
+                    archives::cacheInfo().loaded==loaded,"startup and automatic refresh read no archive contents");
+        };
+        check();
+        std::ofstream(archive.parent_path()/L"unrelated.txt")<<"change";
+        check();
+        const auto part=split.parent_path()/L"disc.z01";
+        fs::last_write_time(part,fs::last_write_time(part)+std::chrono::seconds(3));
+        wait([&]{return indexed(split);},"refresh when a secondary volume changes");
+        require(!indexed(tar) && !indexed(archive),"reload only the changed package");
+        lib.clear();
+        app.rebuild();
+        app.updateCover();
+    }
+    static void metadata(App& app,const fs::path& root,const std::string& wave) {
+        const auto package=root/L"标签.zip";
+        auto taggedWave=[&](std::string artist) {
+            auto chunk=[](std::string id,std::string data) {
+                return id+le(data.size())+data+std::string(data.size()%2,'\0');
+            };
+            auto info=chunk("LIST","INFO"+chunk("IART",artist)+chunk("INAM","Wave title")+chunk("IPRD","Album"));
+            auto result=wave;
+            result.insert(36,info);
+            result.replace(4,4,le(result.size()-8));
+            return result;
+        };
+        // A STREAMINFO and Vorbis Comment fixture. Probing it needs no decoder or audio frames.
+        auto comment=[](std::string text){return le(text.size())+text;};
+        const auto fields=le(0)+le(3)+comment("TITLE=Track")+comment("ARTIST=歌手")+comment("ALBUM=专辑");
+        const auto stream=std::string(10,0)+number((48000ull<<44)|(1ull<<41)|(23ull<<36)|96000,8)+std::string(16,0);
+        const auto flac="fLaC"+number(34)+stream+'\x84'+number(fields.size(),3)+fields;
+        auto pack=[&](std::string artist) {zip(package,{{"a.wav",taggedWave(artist),false,true},{"b.flac",flac}});};
+        pack("Original");
+        auto& lib=app.lib_;
+        auto loaded=archives::cacheInfo().loaded;
+        app.add({package});
+        wait([&]{return lib.groups.size()==1 && lib.groups.front().size()==2;},"discover archived metadata fixtures");
+        require(!app.pendingTags_ && !app.player_.active() && archives::cacheInfo().loaded==loaded,
+                "listing the album does not wait for archived metadata");
+        auto complete=[&] {
+            return !app.pendingTags_ && !app.archiveQueued_ &&
+                std::all_of(lib.groups.front().items.begin(),lib.groups.front().items.end(),
+                            [](const Track& t){return t.cached && !t.requested;});
+        };
+        wait(complete,"warm unplayed archive members in the background");
+        auto verify=[&](std::wstring artist) {
+            const auto& a=lib.groups.front().items[0];
+            const auto& b=lib.groups.front().items[1];
+            require(!app.player_.active() && a.title==L"Wave title" && a.artist==artist && a.album && *a.album==L"Album" &&
+                    a.duration==8 && a.info.sampleRate==44100 && a.info.channels==1 &&
+                    a.info.bits==16 && a.info.bitrate==705600,"cache RIFF tags and format without autoplay");
+            require(b.title==L"Track" && b.artist==L"歌手" && b.album && *b.album==L"专辑" && b.duration==2 &&
+                    b.info.sampleRate==48000 && b.info.channels==2 && b.info.bits==24,"cache FLAC tags and STREAMINFO");
+        };
+        verify(L"Original");
+        require(archives::cacheInfo().loaded-loaded<wave.size(),"read headers without loading the entire member");
+        require(app.saveSession(),"persist archived tags");
+        checkPreviousCache(app.statePath_);
+        lib.clear();
+        app.rebuild();
+        loaded=archives::cacheInfo().loaded;
+        require(lib.load(app.statePath_),"reopen playlist after discarding in-memory archive data");
+        app.rebuild();
+        const int id=lib.groups.front().id;
+        require(!indexed(package) && lib.groups.front().items[0].access==TrackAccess::cacheOnly,"restore archive tags without a directory");
+        app.refreshGroup(id);
+        wait([&]{return !app.refreshing_.contains(id);},"revalidate cached member stamps");
+        require(indexed(package) && lib.groups.front().items[0].access==TrackAccess::full,"manual refresh opens the package");
+        app.requestDetails(id,0,true);
+        require(complete() && archives::cacheInfo().loaded==loaded,"reopening and showing details reuse saved tags");
+        verify(L"Original");
+        auto& second=lib.create(L"同一压缩包");
+        const int copyId=second.id;
+        second.addFolder(package,true);
+        app.rebuild();
+        app.refreshGroup(copyId);
+        wait([&]{return !app.refreshing_.contains(copyId);},"scan same package into a second album");
+        const auto copy=lib.find(copyId);
+        require(copy && copy->size()==2 && copy->items[0].cached && copy->items[1].cached &&
+                copy->items[0].artist==L"Original" && copy->items[1].info.bits==24 &&
+                !app.pendingTags_ && !app.archiveQueued_ && archives::cacheInfo().loaded==loaded,
+                "reuse matching archive stamps across albums without another probe");
+        lib.remove(copyId);
+        app.rebuild();
+        pack("Replacement");
+        wait([&]{return complete() && lib.groups.front().items[0].artist==L"Replacement";},
+             "automatic refresh of a repacked archive invalidates saved tags");
+        verify(L"Replacement");
+        lib.clear();
+        app.rebuild();
+
+        const auto broken=root/L"unreadable.zip";
+        zip(broken,{{"broken.dsf",std::string(4096,0)}});
+        app.add({broken});
+        auto failed=[&] {
+            return !app.pendingTags_ && !app.archiveQueued_ && lib.groups.size()==1 && lib.groups[0].size()==1 &&
+                lib.groups[0].items[0].tagsFailed && !lib.groups[0].items[0].cached;
+        };
+        wait(failed,"failed probes are not cached as successful");
+        app.rebuild();
+        require(failed(),"no retry loop on malformed entries");
+        const auto brokenId=lib.groups[0].id;
+        app.refreshGroup(brokenId);
+        wait([&]{return !app.refreshing_.contains(brokenId);},"manual refresh after a failed probe");
+        require(app.archiveQueued_,"explicit refresh schedules one retry");
+        wait(failed,"retry completes");
+        lib.clear();
+        app.rebuild();
     }
     static void drop(App& app,const fs::path& path,int id=0) {
         POINT point{};
@@ -759,6 +1076,9 @@ public:
         SetWindowPos(hwnd,nullptr,0,0,std::lround(856*app.scale_),std::lround(584*app.scale_),
                      SWP_NOACTIVATE|SWP_NOZORDER);
         app.updateRows();
+        tagFormats(root);
+        coldStart(app,root,archive);
+        metadata(app,root,wave);
         drop(app,archive);
         wait([&]{return lib.groups.size()==1 && lib.groups.front().size()==3;},"create album by drop");
         const int first=lib.groups.front().id;
@@ -767,6 +1087,15 @@ public:
         app.draw(area);
         require(!app.player_.active() && !app.pendingTags_ && lib.groups.front().name==archive.stem().wstring(),
                 "archive import and first paint never autoplay or eagerly probe visible songs");
+        wait([&]{return !app.archiveQueued_ && !app.pendingTags_ && !app.pendingPreviews_;},
+             "cache CUE and WAV details after the first paint");
+        const auto& tracks=lib.groups.front().items;
+        require(std::any_of(tracks.begin(),tracks.end(),[&](const Track& t){
+            return t.path.filename()==L"曲目.wav" && !covers::load(app.statePath_,t.coverKey()).empty();
+        }),"remember first-paint archived artwork for startup without a playback request");
+        for (const auto& t:lib.groups.front().items)
+            require(t.cached && t.info.sampleRate==44100 && (!t.part || t.duration==(t.trackNumber()==1?2.:6.)),
+                    "cached physical metadata keeps virtual CUE durations");
         auto other=root/L"第二张.zip";
         zip(other,{{"extra.wav",wave}});
         drop(app,other,first);

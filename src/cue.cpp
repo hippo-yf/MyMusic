@@ -53,7 +53,7 @@ std::optional<double> indexTime(Text t) {
     if (m<0 || s<0 || s>=60 || frames<0 || frames>=75) return {};
     return (m*60+s)+frames/75.;
 }
-fs::path resolve(const fs::path& sheet,Text value) {
+fs::path resolve(const fs::path& sheet,Text value,const ImportFilter* filter,const Snapshot* scan) {
     if (value.empty() || value.size()>32767 || value.find(L'\0')!=Text::npos) return {};
     // A sheet is metadata, not authorization to access a remote share.
     fs::path name(value);
@@ -63,6 +63,11 @@ fs::path resolve(const fs::path& sheet,Text value) {
     auto file=(sheet.parent_path()/name).lexically_normal();
     // A FILE reference inside an archive may not leave its container.
     if (!archive.empty() && !FolderSource{archive,true}.contains(file)) return {};
+    // A loose sheet can name an archive member. Check the container before
+    // regular() tries to open it, including for format fallback probes.
+    if (filter && !filter->allowsContainer(file)) return {};
+    if (scan && !scan->unchangedArchives.empty() && scan->unchangedArchives.contains(archives::container(file)))
+        return {};
     if (isAudio(file) && archives::regular(file)) return file;
     // Rippers often leave "album.wav" in the sheet after lossless compression.
     if (name.has_parent_path()) {
@@ -79,7 +84,8 @@ fs::path resolve(const fs::path& sheet,Text value) {
     return candidate;
 }
 
-Songs parse(Text text,const fs::path& sheet,bool embedded,std::stop_token stop) {
+Songs parse(Text text,const fs::path& sheet,bool embedded,std::stop_token stop,const ImportFilter* filter=nullptr,
+            const Snapshot* scan=nullptr) {
     Songs result;
     std::wstring album,performer;
     fs::path source=embedded?sheet:fs::path{};
@@ -117,7 +123,7 @@ Songs parse(Text text,const fs::path& sheet,bool embedded,std::stop_token stop) 
             const auto split=line.find_last_of(L" \t");
             auto file=trim(line.substr(0,split));
             if (line.ends_with(L'"')) file=line;
-            source=resolve(sheet,unquote(file));
+            source=resolve(sheet,unquote(file),filter,scan);
         } else if (eq(key,L"TRACK")) {
             if (!commit()) return {};
             inTrack=true;
@@ -178,8 +184,8 @@ Songs flacSheet(const fs::path& path,Bytes b,unsigned rate,uint64_t samples) {
 }
 }
 
-Songs read(const fs::path& path,std::stop_token stop) try {
-    if (stop.stop_requested()) return {};
+Songs read(const fs::path& path,std::stop_token stop,const ImportFilter* filter,const Snapshot* scan) try {
+    if (stop.stop_requested() || (filter && !filter->allowsContainer(path))) return {};
     if (ape::isFile(path)) return parse(ape::cueSheet(path,stop),path,true,stop);
     if (!isSheet(path) && !mayContainSheet(path)) return {};
     media_file::File file(path,stop);
@@ -193,7 +199,7 @@ Songs read(const fs::path& path,std::stop_token stop) try {
         if (!media_file::readAt(file,pos,s.data(),DWORD(len),got) || got!=len) s.clear();
         return s;
     };
-    if (isSheet(path)) return parse(lyrics::detail::decode(get(0,file.size)),path,false,stop);
+    if (isSheet(path)) return parse(lyrics::detail::decode(get(0,file.size)),path,false,stop,filter,scan);
     // Small Vorbis comments usually fit in one read, even with many fields.
     prefix=get(0,std::min<uint64_t>(file.size,8192));
     uint64_t pos=0,samples=0;

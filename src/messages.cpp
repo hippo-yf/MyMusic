@@ -38,6 +38,11 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     if (!source) source=window_;
     const bool onFloating=source!=window_;
     static const UINT taskbarReady=RegisterWindowMessageW(L"TaskbarButtonCreated");
+    static const UINT explorerReady=RegisterWindowMessageW(L"TaskbarCreated");
+    if (!onFloating && explorerReady && message==explorerReady && inTray_ && !closing_) {
+        if (!publishTrayIcon()) restorePlayer();
+        return 0;
+    }
     if (!onFloating && taskbarReady && message==taskbarReady && !closing_) {
         // Explorer can recreate the taskbar after the window received its icons.
         publishWindowIcons();
@@ -50,6 +55,9 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (!onFloating && ui_.hasList() && searchEdit_ && !filter_.active()) closeSearch();
     };
     switch (message) {
+    case trayMessage:
+        if (!onFloating) trayEvent(wParam,lParam);
+        return 0;
     case WM_COPYDATA: {
         auto data=reinterpret_cast<const COPYDATASTRUCT*>(lParam);
         if (onFloating || !started_ || closing_ || !data || data->dwData!=launchTag ||
@@ -76,8 +84,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         if (closing_ || launches_.empty()) return 0;
         auto files=std::move(launches_.front());
         launches_.pop_front();
-        if (IsIconic(window_)) ShowWindow(window_,SW_RESTORE);
-        if (IsWindowVisible(window_)) SetForegroundWindow(window_);
+        restorePlayer();
         if (!files.empty()) add(std::move(files),0,ImportSource::open);
         return 0;
     }
@@ -145,7 +152,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         BeginPaint(window_, &ps);
-        if (!IsIconic(window_)) {
+        if (!inTray_ && !IsIconic(window_)) {
             if (!mist_.period && canAnimateMist() && IsWindowVisible(window_)) syncMist(true);
             draw(ps.rcPaint);
         }
@@ -259,6 +266,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         SetCapture(source);
+        if (pressed_.control==Control::formatScroll) formatScroll(point(),0,true);
         if (pressed_.control==Control::fontScroll) {
             const auto thumb=fontPanel_.thumb(ui_.fontLists[pressed_.index],pressed_.index);
             fontPanel_.grab=point().y>=thumb.top && point().y<thumb.bottom?point().y-thumb.top:thumb.height()*.5f;
@@ -362,9 +370,20 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             mouseMove(pos);
             return 0;
         }
+        if (panelInput && panel_==Panel::listSettings && overPanel) {
+            if (control.control==Control::listSetting && control.index>=7 && steps) {
+                const int base=control.index-(control.index-7)%3;
+                changeListSetting(base+(steps>0?2:0),std::abs(steps));
+            }
+            return 0;
+        }
         if (panelInput && panel_==Panel::fonts) {
             const int script=pos.x<ui_.panel.cx()?UiFonts::chinese:UiFonts::english;
             scrollFonts(script,fontPanel_.scroll[script]-delta*FontPanel::rowHeight*3);
+            return 0;
+        }
+        if (panelInput && panel_==Panel::formats) {
+            if (delta) formatScroll(pos,delta);
             return 0;
         }
         if (panelInput && panel_==Panel::picker) {
@@ -457,11 +476,19 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
             return 0;
         }
         if (mini_) return 0;
+        // An inactive lyrics tab must not fall through to the playlist's
+        // empty-space menu. The standalone player keeps its lyrics menu.
+        if (target.control==Control::lyricsTab || target.control==Control::lyric || target.control==Control::lyricMenu) {
+            if (!ui_.hasList()) lyricOptions();
+            return 0;
+        }
+        if (ui_.hasList() && (target.control==Control::listTab ||
+            (pointer && target.control==Control::none && pos.x>=ui_.split && pos.y>=ui_.headerY-18))) {
+            SetFocus(window_);
+            openPanel(Panel::listSettings);
+            return 0;
+        }
         if (pointer) {
-            if (target.control==Control::lyric || target.control==Control::lyricMenu) {
-                lyricOptions();
-                return 0;
-            }
             if (pos.x<ui_.split && target.control!=Control::mode) return 0;
             if (target.control>=Control::panelBody) return 0;
         }
@@ -671,6 +698,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
         }
         if (wParam==dragTimer) {scrollDrag();return 0;}
         if (wParam==sortTimer) {finishMetadataSorts();return 0;}
+        if (wParam==archiveTagTimer) {warmArchive();return 0;}
         if (wParam==spectrumTimer) {
             if (!spectrumRunning_) return 0;
             updateSpectrum();
@@ -717,6 +745,7 @@ LRESULT App::handle(UINT message,WPARAM wParam,LPARAM lParam,HWND source) {
     case WM_DESTROY:
         if (!closing_) saveSession();
         closing_=true;
+        removeTrayIcon();
         syncMist(false);
         stopLyricHeader();
         resetLyricPage();

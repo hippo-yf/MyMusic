@@ -29,6 +29,7 @@ App::App(HWND window,std::array<HICON,2> classIcons)
 }
 
 App::~App() {
+    removeTrayIcon();
     releasePlaybackHotkeys();
     if (searchEdit_) DestroyWindow(searchEdit_);
     if (searchFont_) DeleteObject(searchFont_);
@@ -74,6 +75,7 @@ void App::updateWindowIcons(UINT dpi) {
         // Retain the last valid icon or the embedded fallback.
     }
     publishWindowIcons();
+    if (inTray_ && !publishTrayIcon()) restorePlayer();
     for (int slot:{ICON_SMALL,ICON_BIG})
         if (previous[slot] && previous[slot]!=icons_[slot]) DestroyIcon(previous[slot]);
 }
@@ -122,8 +124,11 @@ std::wstring App::defaultAlbumLabel() {
 
 void App::add(Paths paths, int destination, ImportSource source) {
     if (paths.empty()) return;
+    auto group=destination>0?lib_.find(destination):nullptr;
+    if (destination>0 && !group) { toast(L"目标专辑已不存在"); return; }
     Paths songs, folders;
     for (const auto& path : paths) {
+        if (group && !group->formats.allowsContainer(path)) continue;
         if (archives::directory(path)) {
             auto first=archives::firstPart(path);
             folders.push_back(first.empty()?path:first);
@@ -133,8 +138,6 @@ void App::add(Paths paths, int destination, ImportSource source) {
     }
     if (folders.empty() && songs.empty()) { toast(L"没有找到支持的音频文件"); return; }
     // A collection ID comes only from its own +, menu, or a drop on that collection.
-    auto group=destination>0?lib_.find(destination):nullptr;
-    if (destination>0 && !group) { toast(L"目标专辑已不存在"); return; }
     if (!folders.empty() && source==ImportSource::drop) {
         if (mini_) toggleMini();
         popup_={};
@@ -151,7 +154,7 @@ void App::add(Paths paths, int destination, ImportSource source) {
         openPanel(Panel::confirm);
         return;
     }
-    if (group && group->formats.blocked) {
+    if (group && group->formats.active()) {
         // Discard disabled sheets before they can suppress a separately
         // selected audio file. Explorer can still open existing tracks.
         std::erase_if(songs,[&](const auto& path) {
@@ -165,7 +168,8 @@ void App::add(Paths paths, int destination, ImportSource source) {
         return cue::isSheet(p) || cue::mayContainSheet(p);
     })) {
         pendingImports_.emplace(importSerial_,destination);
-        imports_.readSheets(std::move(songs),[this,folders=std::move(folders),destination,source,
+        imports_.readSheets(std::move(songs),group?group->formats:ImportFilter{},
+                            [this,folders=std::move(folders),destination,source,
                              serial=importSerial_,request=player_.requestId()](Paths songs,std::vector<Imports::Sheet> sheets) mutable {
             if (closing_ || !pendingImports_.erase(serial)) return;
             // Only loose tracks in a top-level import go to the default album.
@@ -344,6 +348,8 @@ void App::showDetails(Row row) {
     popup_.title=L"音频信息";
     popup_.trackPath=group->items[row.track].path;
     popup_.trackNumber=group->items[row.track].trackNumber();
+    auto& track=group->items[row.track];
+    if (!track.cached || !track.album) track.access=TrackAccess::full;
     requestDetails(row.group,row.track,true);
     openPanel(Panel::info);
 }
@@ -445,6 +451,7 @@ void App::advanceCue() {
     if (pressed_.control==Control::seek) cancelPress();
     group->advance(1,true);
     auto& track=group->items[group->current];
+    track.access=TrackAccess::full;
     cueOffset_=track.range().start-cueRun_.start;
     playback_=playbackState();
     if (playback_.duration>0) track.duration=playback_.duration;
@@ -476,6 +483,7 @@ void App::openCurrent(bool autoplay, double position,int skipsLeft) {
     if ((lib_.match.enabled || item->level.measured()) && !archives::inside(item->path))
         item->updateStamp(fileStamp(item->path));
     item->levelFailed=false;
+    item->access=TrackAccess::full;
     updateCover();
     playOnOpen_ = autoplay;
     pendingSeek_ = position;
@@ -485,7 +493,7 @@ void App::openCurrent(bool autoplay, double position,int skipsLeft) {
     if (item->part) {
         for (int i=group->current;contiguous(*group,i);++i) cueRun_.end=group->items[i+1].range().end;
     }
-    const auto hr = player_.open(item->path,lib_.volume,analyze && !IsIconic(window_),cueRun_);
+    const auto hr = player_.open(item->path,lib_.volume,analyze && !inTray_ && !IsIconic(window_),cueRun_);
     if (FAILED(hr)) failure(hr);
     refresh();
 }
@@ -638,7 +646,7 @@ bool App::setBands(Bands bands) {
 }
 
 void App::adjustVolume(double delta) {
-    if (!mini_ && !IsIconic(window_) && (panel_==Panel::none || floating_.window)) {
+    if (!mini_ && !inTray_ && !IsIconic(window_) && (panel_==Panel::none || floating_.window)) {
         showTip_=false;
         KillTimer(window_,tipTimer);
         showWheelVolume_=true;

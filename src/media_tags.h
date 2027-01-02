@@ -4,7 +4,11 @@
 #include <stop_token>
 #include <string_view>
 
+struct Details;
+namespace media_file {struct File;}
 namespace media_tags {
+// Use an already open member so a decoder fallback can reuse the same pages.
+void details(const media_file::File& file,std::stop_token stop,Details& result);
 enum class Target { lyrics, artwork };
 enum class Field {
     id3Lyrics, id3Sync, utf8, utf16, utf16be, asfSync,

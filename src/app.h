@@ -21,18 +21,19 @@ enum class Control {
     band, eqCount, eqFrequency, eqSliders, eqCurve, eqInterpolation, eqFilter, eqPoint, eqInsert, eqLeft, eqRight,
     eqPreset, eqUser, eqPrev, eqNext, eqRename, eqDelete, eqSaveAs, eqSave,
     color, themePage, fontPage, fontChinese, fontEnglish, fontScroll, fontDefaults, fontSearch, fontClear,
-    hotkeyField, hotkeySwitch, hotkeyReset, hotkeyDefaults,
+    hotkeyField, hotkeySwitch, hotkeyReset, hotkeyDefaults, listSetting,
     choice, sortAsc, sortDesc, lyricSize, lyricSpacing, lyricTiming, lyricMode, mistDensity, mistSpeed,
     projectLink, checkUpdate, accept, cancel, retrySave, saveCopy, recursive, browseUp, browsePath,
     browseEntry, browseInto, browsePlace, browseScroll, browseCurrent, infoLine,
-    addLyricFolder, lyricFolderRow, lyricFolderUp, lyricFolderDown, removeLyricFolder, formatChoice
+    addLyricFolder, lyricFolderRow, lyricFolderUp, lyricFolderDown, removeLyricFolder, formatChoice,
+    sourceAdd, sourceEdit, sourceRemove, sourceRecursive, formatScroll
 };
-enum class Panel { none, rate, eq, colors, fonts, volume, spectrum, hotkeys, commands, confirm, info, about, edit, picker, formats };
+enum class Panel { none, rate, eq, colors, fonts, volume, spectrum, hotkeys, listSettings, commands, confirm, info, about, edit, picker, formats };
 inline constexpr std::array sortIcons{Icon::letter,Icon::number,Icon::fileSize,Icon::calendar,Icon::artist,Icon::album,Icon::clock,Icon::shuffle};
 static_assert(sortIcons.size()==sortNames.size());
 std::wstring sortLabel(TrackSort order);
 enum class Action { start, details, sortNumbers, sortAlbum, refreshAlbum, filterFormats, remove, add, create, rename, empty, erase, clear, folderChoice, changeMode,
-                    togglePin, togglePlaylist, toggleMini, minimize, maximize, close, savePreset, newPreset, renamePreset, deletePreset, discardExit,
+                    togglePin, togglePlaylist, toggleMini, minimize, maximize, close, exitPlayer, savePreset, newPreset, renamePreset, deletePreset, discardExit,
                     chooseLyrics, automaticLyrics, reloadLyrics, lyricFolders, lyricSize, lyricSpacing, lyricTiming, lyricMode, mistDensity, mistSpeed };
 struct Option { std::wstring label; Action action; bool checked{},danger{}; };
 struct Popup {
@@ -54,6 +55,14 @@ struct Popup {
     ImportFilter formats;
     ImportFilter::Counts formatCounts{};
     bool showFormatFocus{};
+    std::map<std::wstring,uint32_t> archiveCounts;
+    std::vector<AlbumSource> sources;
+    std::vector<FolderTotals> folderTotals;
+    cue::Songs sourceParts;
+    bool sourcesEdited{},sourceRecursive{},previewPending{},savePending{};
+    int replaceSource=-1;
+    float sourceScroll{},formatScroll{},formatGrab{};
+    Point formatSize() const;
     bool descending{};
     struct PresetTarget {
         int album{},index{};
@@ -66,12 +75,13 @@ struct Popup {
     }
 };
 struct Picker {
-    enum class Mode { music, lyricFile, lyricFolders, addFolder };
+    enum class Mode { music, lyricFile, lyricFolders, addFolder, albumSource };
     Mode mode=Mode::music;
     Paths lyricFolders;
     bool managing() const {return mode==Mode::lyricFolders;}
     float stride(Rect list) const {return managing() && list.width()<300?50.f:rowHeight;}
     bool adding() const {return mode==Mode::addFolder;}
+    bool sourcePicker() const {return mode==Mode::albumSource;}
     bool singleFile() const {return mode==Mode::lyricFile;}
     static constexpr float rowHeight=35;
     int destination{},anchor=-1,cursor=-1;
@@ -188,13 +198,25 @@ std::wstring kiloLabel(unsigned value);
 enum class InfoLevel { compact, row, player, encoding };
 std::wstring formatInfo(const Track& item, InfoLevel level = InfoLevel::player);
 
+// Only the album headers need an index. Song rows all have the same stride.
+struct AlbumRows {
+    std::vector<int> indices;
+    float top(int index,float song,float album) const;
+    int at(float offset,float song,float album) const;
+    float remap(float offset,bool pinned,const PlaylistDisplay& before,const PlaylistDisplay& after) const;
+};
+
 struct Layout {
-    static constexpr float rowHeight = 48;
+    AlbumRows albums;
+    float rowHeight=48,albumHeight=48;
+    float rowTop(int index) const { return albums.top(index,rowHeight,albumHeight); }
     static constexpr int defaultWidth=856,defaultHeight=640;
     static constexpr int miniWidth=414,miniHeight=132;
     static constexpr float spectrumPanelWidth=318,spectrumPanelHeight=244;
     static constexpr int minPlayerWidth=224, minListWidth=208;
     static constexpr int minWidth=minPlayerWidth+minListWidth, minHeight=400;
+    // Logical pixels before Windows display scaling, including manual cover resizing.
+    static constexpr float maxPlayerScale=1.6f, maxCoverSize=480.f, maxPlayerGap=32.f;
     static float clampSplit(float width,float x);
     bool hasList() const { return list.width()>0; }
     bool hasSidebar() const { return sideLyrics || hasList(); }
@@ -214,6 +236,8 @@ struct Layout {
     struct ShortcutRow { Rect field, toggle, reset; };
     std::array<ShortcutRow,hotkeys::count> shortcuts{};
     Rect shortcutDefaults;
+    // Three filename choices, four switches and two minus/reset/plus rows.
+    std::array<Rect,13> listSettings{};
     std::array<Rect,2> aboutLinks{};
     Rect updateBtn;
     Rect acceptBtn,cancelBtn,retryBtn,saveCopyBtn,editBox,browser,places,upBtn,currentBtn,checkBox;
@@ -269,6 +293,7 @@ public:
     explicit App(HWND window,std::array<HICON,2> classIcons={});
     ~App();
     int initialShow(int show) const;
+    void hideToTray();
     void start(Paths files);
     void enablePlaybackHotkeys();
     bool nextMessage(MSG& msg,HANDLE frameTimer);
@@ -287,6 +312,14 @@ private:
     void updateWindowIcons(UINT dpi);
     void publishWindowIcons();
     void releaseWindowIcons();
+    static constexpr UINT trayMessage=WM_APP+17;
+    static bool notifyTray(HWND window,HICON icon,DWORD action);
+    decltype(&notifyTray) trayNotify_=notifyTray;
+    bool inTray_{};
+    bool publishTrayIcon();
+    void removeTrayIcon();
+    void restorePlayer();
+    void trayEvent(WPARAM position,LPARAM event);
     hotkeys::Bindings playbackHotkeys_=hotkeys::defaults;
     std::array<bool,hotkeys::count> hotkeyRegistered_{};
     std::filesystem::path hotkeyFile_;
@@ -304,6 +337,20 @@ private:
     void drawHotkeys();
     std::wstring shortcutTip(hotkeys::Action action) const;
     Graphics g_;
+    int listSettingFocus_=-1;
+    bool showNameTip_{};
+    void drawListSettings();
+    void changeListSetting(int index,int steps=1);
+    struct TrackPreview {
+        std::filesystem::path path;
+        FileStamp stamp;
+        std::shared_ptr<const std::string> coverId;
+        std::shared_ptr<Graphics::Thumbnail> image;
+    };
+    std::deque<std::shared_ptr<TrackPreview>> previews_;
+    int pendingPreviews_{};
+    void finishTrackCover(Row row,const std::shared_ptr<TrackPreview>& entry,CoverResult result);
+    void drawTrackCover(Row row,const Track& track,Rect area);
     Player player_;
     Imports imports_;
     Monitor monitor_;
@@ -322,6 +369,8 @@ private:
     HFONT searchFont_{};
     int searchFontHeight_{};
     float unfilteredScroll_{};
+    AlbumRows unfilteredAlbums_;
+    bool unfilteredPinned_{};
     PlaylistFilter filter_;
     bool searchDirty_{};
     int browseId_{}, pendingTags_{}, eqPage_{};
@@ -336,6 +385,9 @@ private:
     std::map<uint64_t,int> pendingImports_; // Request to destination album, 0 for top-level imports.
     size_t warmGroup_{}, warmTrack_{};
     bool warming_{};
+    size_t archiveGroup_{},archiveTrack_{};
+    bool archiveQueued_{};
+    ULONGLONG archiveSaveTick_{};
     std::vector<Row> rows_;
     std::filesystem::path statePath_;
     Player::State playback_;
@@ -416,12 +468,12 @@ private:
     void openFloating();
     bool detachPanel(POINT screen);
     bool drawFloatingPanel();
-    void placePanel(const POINT* pointer=nullptr);
+    void placePanel(const POINT* pointer=nullptr,bool keepOrigin=false);
     void closeFloating();
     void positionEditor(bool moveOnly=false);
     static constexpr UINT_PTR clockTimer = 1, tipTimer = 2, noticeTimer = 3, cacheTimer=4, dragTimer=5, spectrumTimer=6,
                               lyricTimer=7,sortTimer=8,volumeTimer=9,lyricHeaderTimer=11,mistTimer=12,
-                              coverDelayTimer=13,coverRetryTimer=14;
+                              coverDelayTimer=13,coverRetryTimer=14,archiveTagTimer=15;
 
     void refresh() {
         InvalidateRect(window_,nullptr,FALSE);
@@ -492,8 +544,9 @@ private:
     void drawMini();
     void drawSlider(Rect r, double value, bool large, bool hot);
     void drawFocus();
-    void requestDetails(int id,int index,bool showInfo=false);
+    void requestDetails(int id,int index,bool showInfo=false,bool backgroundArchive=false);
     void warmCache(bool reset=false);
+    void warmArchive();
     void queueMetadataSort(const Playlist& list);
     void finishMetadataSorts();
     void changed();
@@ -506,6 +559,13 @@ private:
     Hit formatHit(Point p) const;
     void drawFormats();
     void formatKey(UINT code);
+    void formatScroll(Point p,float delta,bool grab=false);
+    void sourceAction(Hit hit);
+    void finishSourcePicker(Paths paths={});
+    void previewSources();
+    void loadFormats(Playlist& list);
+    void resizeFormats();
+    void saveFormats();
     void toggleFormat(int index);
     void prepareInfo();
     void drawInfo();

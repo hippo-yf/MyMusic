@@ -73,7 +73,7 @@ private:
     std::vector<std::unique_ptr<Root>> roots_;
 };
 Sheet load(const std::filesystem::path& audio,const std::filesystem::path& manual={},std::stop_token stop={},
-           FolderIndex* folders=nullptr,std::wstring_view trackTitle={});
+           FolderIndex* folders=nullptr,std::wstring_view trackTitle={},bool externalOnly=false);
 
 namespace detail {
 inline constexpr size_t maxBytes=2*1024*1024, maxLines=20000, maxLine=4096;

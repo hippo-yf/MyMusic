@@ -134,6 +134,7 @@ void App::syncSpectrum() {
 }
 
 void App::syncPlaybackTimers(bool minimized) {
+    minimized|=inTray_;
     const bool running=playback_.playing && !opening_ && !closing_ && !minimized;
     const bool visible=!minimized && (lib_.session.showSpectrum || playingMarkBounds().width()>0);
     player_.enableSpectrum(visible);

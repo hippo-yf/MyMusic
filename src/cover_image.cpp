@@ -12,7 +12,7 @@ using winrt::check_hresult;
 namespace covers {
 // Decode only the first image and let WIC scale while reading. Never enlarge
 // a small cover. No container metadata is copied to the normalized JPEG.
-ImageBytes thumbnail(std::span<const unsigned char> original) {
+ImageBytes thumbnail(std::span<const unsigned char> original,unsigned edge) {
     if (original.empty() || original.size()>maxImage) return {};
     try {
         ComPtr<IWICImagingFactory> factory;
@@ -30,8 +30,8 @@ ImageBytes thumbnail(std::span<const unsigned char> original) {
         if (!w || !h || w>32768 || h>32768 || uint64_t(w)*h>100000000) return {};
         IWICBitmapSource* source=frame.Get();
         ComPtr<IWICBitmapScaler> scaler;
-        if (std::max(w,h)>maxEdge) {
-            const double ratio=static_cast<double>(maxEdge)/std::max(w,h);
+        if (std::max(w,h)>edge) {
+            const double ratio=static_cast<double>(edge)/std::max(w,h);
             w=std::max(1u,static_cast<UINT>(std::lround(w*ratio)));
             h=std::max(1u,static_cast<UINT>(std::lround(h*ratio)));
             check_hresult(factory->CreateBitmapScaler(&scaler));

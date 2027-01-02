@@ -12,11 +12,23 @@ void Monitor::follow(const Library& library) {
         if (!list.hasSources()) return;
         Source source{list.id,list.folders,{}};
         source.formats=list.formats;
+        source.archiveCache=list.archiveCache;
+        source.sheetStamps=list.sheetStamps;
         std::set<std::filesystem::path,PathLess> images;
+        fs::path lastArchive;
         auto add=[&](const Track& track) {
+            const bool external=track.part && cue::isSheet(track.part->sheet);
+            // The playlist already represents both positive and negative
+            // embedded-index probes for previously scanned FLAC/APE files.
+            if (track.modified && !track.unavailable && cue::mayContainSheet(track.path) &&
+                !archives::inside(track.path,&lastArchive)) {
+                auto [it,first]=source.probes.try_emplace(track.path);
+                if (first) it->second.file={track.modified,track.info.bytes};
+                if (external && first) it->second.external=track.part->sheet;
+            }
             // A linked folder supplies its own current list of sheets.
             // Reinserting old names would mask deletions on every rescan.
-            if (track.part && cue::isSheet(track.part->sheet) && !list.linked(track.part->sheet))
+            if (external && !list.linked(track.part->sheet))
                 source.sheets.insert(track.part->sheet);
             if (!list.linked(track.path) && (!track.part || images.insert(track.path).second))
                 source.singles.push_back({track.path,track.fileId});
@@ -86,7 +98,6 @@ struct Watch {
 void Monitor::run(std::stop_token stop) {
     using namespace std::chrono_literals;
     std::map<fs::path,Watch,PathLess> watches;
-    std::map<int,Snapshot::FileMap> withoutSheets;
     std::vector<Source> sources;
     // Native waits work beyond MAXIMUM_WAIT_OBJECTS. The callback only
     // wakes this thread. This thread owns the handles and all scanning.
@@ -129,6 +140,9 @@ void Monitor::run(std::stop_token stop) {
                     auto it=pendingFormats_.find(source.id);
                     if (it==pendingFormats_.end()) continue;
                     source.formats=it->second;
+                    source.archiveCache.clear();
+                    source.sheetStamps.clear();
+                    source.probes.clear();
                     dirty.insert(source.id);
                 }
                 pendingFormats_.clear();
@@ -164,7 +178,6 @@ void Monitor::run(std::stop_token stop) {
                 for (const auto& sheet:s.sheets) watchTrack(sheet);
             }
         }
-        if (rebuild) std::erase_if(withoutSheets,[&](const auto& item){return !dirty.contains(item.first);});
         const bool check=!rebuild && Clock::now()>=maintenance;
         poll=false;
         bool offline=false;
@@ -219,7 +232,10 @@ void Monitor::run(std::stop_token stop) {
             Snapshot data;
             data.id=source.id;
             data.manual=manual.contains(source.id);
-            source.scan(data,directories,withoutSheets[source.id],stop);
+            data.archiveCache=source.archiveCache;
+            data.sheetStamps=source.sheetStamps;
+            source.scan(data,directories,stop);
+            std::erase_if(data.archiveCache,[&](const auto& item){return !data.packages.contains(item.first);});
             if (stop.stop_requested()) return;
             std::lock_guard lock(mutex_);
             if (revision_!=version) {requested_.merge(manual);break;}
@@ -228,6 +244,10 @@ void Monitor::run(std::stop_token stop) {
                 if (data.manual) requested_.insert(source.id);
                 continue;
             }
+            // Results are reconciled in order. A subscription or filter
+            // change that drops results also replaces or clears this cache.
+            if (source.archiveCache!=data.archiveCache) source.archiveCache=data.archiveCache;
+            if (source.sheetStamps!=data.sheetStamps) source.sheetStamps=data.sheetStamps;
             ready_.push_back(std::move(data));
             if (ready_.size()==1) PostMessageW(window_,changed,0,0);
         }

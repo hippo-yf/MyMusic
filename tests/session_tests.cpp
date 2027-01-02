@@ -865,25 +865,34 @@ public:
         drag({y},at({x}));
         require(lib.groups[1].id==y && lib.groups[2].id==x && app.rows_==lib.rows(),
                 "a long folded list keeps the destination under the pointer");
+        const auto beforeDragDisplay=lib.session.display;
+        lib.session.display.size=17;
+        lib.session.display.spacing=9;
+        lib.session.display.height=66;
+        app.layout();
+        require(app.ui_.rowHeight==66,"use the manual row height for sticky album moves");
         const int next=lib.groups[3].id;
-        app.scrollTo(5*Layout::rowHeight);
+        app.scrollTo(5*app.ui_.rowHeight);
         require(app.ui_.frozenRow==0 && app.rowIndex({next})==6,"scroll past the playing album");
         drag({loose},at({next}));
         require(lib.groups[2].id==next && lib.groups[3].id==loose && app.ui_.frozenRow<0 &&
                 app.ui_.row(app.rowIndex({next}),app.scroll_).top==app.ui_.list.top,
                 "dropping a sticky album reveals its new neighbour and natural position");
-        app.scrollTo(6*Layout::rowHeight);
+        app.scrollTo(6*app.ui_.rowHeight);
         require(app.ui_.frozenRow==app.rowIndex({loose}) && app.ui_.frozenRow>0,"pin the moved album");
         header=at({loose});
         mouse(WM_LBUTTONDOWN,header);
         header.x+=8;
         mouse(WM_MOUSEMOVE,header);
         mouse(WM_LBUTTONUP,header);
-        require(lib.groups[3].id==loose && lib.active()->expanded && app.scroll_==6*Layout::rowHeight,
+        require(lib.groups[3].id==loose && lib.active()->expanded && app.scroll_==6*app.ui_.rowHeight,
                 "a horizontal slip on a later pinned header leaves it in place");
         drag({loose},{app.ui_.list.cx(),app.ui_.headerY});
         require(lib.groups.front().id==loose && app.scroll_==0 && app.rows_==lib.rows(),
                 "the top drop area moves a later pinned album to the start");
+        lib.session.display={FilenameTip::always,false,false,false,true,14,0};
+        app.layout();
+        require(app.ui_.rowHeight==24 && app.ui_.albumHeight==40,"compact tracks and album controls use different heights");
         uninterrupted();
         mouse(WM_LBUTTONDOWN,at({loose,0}));
         mouse(WM_MOUSEMOVE,{app.ui_.list.cx(),app.ui_.list.bottom-3});
@@ -922,6 +931,8 @@ public:
         mouse(WM_LBUTTONUP,top);
         require(lib.groups.front().id==y && app.rows_==lib.rows() && app.scroll_==0,
                 "releasing at the top moves the album to the first position");
+        lib.session.display=beforeDragDisplay;
+        app.layout();
         uninterrupted();
         app.stop();
         std::cout<<"drag, fold, sort and transfer during continuous playback OK"<<std::endl;

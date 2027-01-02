@@ -1,4 +1,5 @@
 #include "playlist_binary.h"
+#include "archive.h"
 #include "lyrics.h"
 #include "cover_cache.h"
 #include <windows.h>
@@ -25,7 +26,8 @@ static_assert(std::endian::native==std::endian::little && sizeof(wchar_t)==2 &&
 constexpr uint32_t blockSize=64*1024;
 constexpr DWORD algorithm=COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW;
 constexpr uint32_t schema=1,sidebarSchema=2,mistSchema=3,fontSchema=4,lyricModeSchema=5,cueSchema=6;
-constexpr uint32_t lyricFolderSchema=7,formatSchema=8;
+constexpr uint32_t lyricFolderSchema=7,formatSchema=8,displaySchema=9,heightSchema=10,compactSchema=11,sourceSchema=12;
+constexpr uint32_t scanSchema=13;
 constexpr uint32_t maxText=1024*1024, maxPath=32767, maxRecords=10000000;
 // Append new fields here. The original codes for duration (5) and shuffle
 // (6) must not change when items move in the sort menu.
@@ -316,7 +318,11 @@ void writeTrack(Output& out,const Track& t,const Track* prev,std::string_view ke
     if (flags&measured) out.fields(t.level.rms,t.level.peak);
 }
 
-struct Revisions { bool levels,seek; uint32_t schema; };
+// Revision 1 already has accurate AAC/FLAC durations, but a cached archive
+// entry could mean an ID3-only probe, even for FLAC or MP4. Reuse the same
+// cache revision field so the on-disk record layout stays compatible.
+constexpr unsigned archiveTagRevision=2;
+struct Revisions { bool levels,seek,archiveTags; uint32_t schema; };
 void readTrack(Input& in,Track& t,const Track* prev,Revisions current) {
     auto flags=in.value<uint8_t>();
     const auto packed=in.value<uint16_t>();
@@ -382,7 +388,7 @@ void writeList(Output& out,Playlist& list,size_t presetCount,uint32_t version,
     std::vector<Track*> stored;
     int current=list.current;
     if (!list.filteredOut.empty()) {
-        check(version>=formatSchema && list.formats.blocked);
+        check(version>=formatSchema && list.formats.active());
         const auto selected=list.valid(current)?&list.items[current]:nullptr;
         stored.reserve(list.items.size()+list.filteredOut.size());
         list.visitStored([&](Track& t) {
@@ -458,6 +464,35 @@ void writeList(Output& out,Playlist& list,size_t presetCount,uint32_t version,
         check(!(list.formats.blocked&~ImportFilter::all));
         out.value(list.formats.blocked);
     }
+    if (version>=sourceSchema) {
+        out.value(uint8_t(list.formats.skipArchives));
+        out.count(list.formats.blockedArchives.size());
+        for (const auto& suffix:list.formats.blockedArchives) out.text(suffix,72);
+        std::vector<uint32_t> shared;
+        if (!list.folders.empty()) for (uint32_t i=0;i<count;++i)
+            if (at(i).direct && list.linked(at(i).path)) shared.push_back(i);
+        out.count(shared.size());
+        for (auto index:shared) out.value(index);
+    }
+    if (version>=scanSchema) {
+        out.count(list.archiveCache.size());
+        for (const auto& [disk,state]:list.archiveCache) {
+            out.text(disk.native(),maxPath);
+            out.fields(state.file.modified,state.file.bytes);
+            out.count(state.volumes.size(),4096);
+            for (const auto& [path,stamp]:state.volumes) {
+                out.text(path.filename().native(),maxPath);
+                out.fields(stamp.modified,stamp.bytes);
+            }
+            out.count(state.unlisted.size());
+            for (auto n:state.unlisted) out.value(n);
+        }
+        out.count(list.sheetStamps.size());
+        for (const auto& [path,stamp]:list.sheetStamps) {
+            out.text(path.native(),maxPath);
+            out.fields(stamp.modified,stamp.bytes);
+        }
+    }
 }
 int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
     uint8_t flags;
@@ -495,9 +530,18 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
     const auto count=in.count();
     // Don't allocate millions of objects on the strength of one count alone.
     list.items.reserve(std::min(count,65536u));
+    fs::path lastArchive;
     for (uint32_t i=0;i<count;++i) {
         auto& track=list.items.emplace_back();
         readTrack(in,track,i?&list.items[i-1]:nullptr,current);
+        if (archives::inside(track.path,&lastArchive)) {
+            track.access=TrackAccess::cacheOnly;
+            if (!current.archiveTags) track.cached=false;
+            // Older lists recorded the package time on every member. Upgrade
+            // that hint to a full file stamp on the next directory check.
+            if (current.schema<scanSchema && track.modified && !track.unavailable)
+                list.archiveCache.try_emplace(lastArchive,ArchiveState{{track.modified,UINT64_MAX}});
+        } else if (track.modified) track.access=TrackAccess::sidecars;
     }
     if (flags&8) {
         auto n=in.count(count);
@@ -526,6 +570,51 @@ int readList(Input& in,Playlist& list,Revisions current,size_t presetCount) {
         list.formats.blocked=in.value<uint32_t>();
         check(!(list.formats.blocked&~ImportFilter::all));
     }
+    if (current.schema>=sourceSchema) {
+        const auto skip=in.value<uint8_t>();
+        check(skip<=1);
+        list.formats.skipArchives=skip!=0;
+        for (auto n=in.count(4096);n;--n) {
+            auto suffix=in.text(72);
+            check(!suffix.empty() && suffix.find_first_of(L"/\\:")==suffix.npos &&
+                  list.formats.blockedArchives.insert(std::move(suffix)).second);
+        }
+        for (auto n=in.count(count);n;--n) {
+            const auto i=in.value<uint32_t>();
+            check(i<count && !list.items[i].direct);
+            list.items[i].direct=true;
+        }
+    }
+    if (current.schema>=scanSchema) {
+        for (auto n=in.count();n;--n) {
+            const auto disk=in.path();
+            // A portable player may currently lack a handler for this format.
+            check(disk.is_absolute() && disk.has_filename());
+            auto [it,inserted]=list.archiveCache.try_emplace(disk);
+            check(inserted);
+            auto& state=it->second;
+            in.fields(state.file.modified,state.file.bytes);
+            check(state.file.modified!=0);
+            for (auto v=in.count(4096);v;--v) {
+                const auto filename=in.path();
+                check(!filename.empty() && filename==filename.filename() && filename!=L"." &&
+                      filename!=L".." && filename.native().find(L':')==std::wstring::npos);
+                FileStamp stamp;
+                in.fields(stamp.modified,stamp.bytes);
+                check(state.volumes.emplace(disk.parent_path()/filename,stamp).second);
+            }
+            const auto types=in.count(static_cast<uint32_t>(state.unlisted.size()));
+            for (uint32_t i=0;i<types;++i) state.unlisted[i]=in.count();
+        }
+        for (auto n=in.count();n;--n) {
+            auto path=in.path();
+            FileStamp stamp;
+            in.fields(stamp.modified,stamp.bytes);
+            check(stamp.modified && path.is_absolute() && cue::isSheet(path) &&
+                  list.sheetStamps.emplace(std::move(path),stamp).second);
+        }
+    }
+    for (auto& item:list.items) if (!list.linked(item.path)) item.direct=true;
     // Both natural and drag-sorted lists are already in display order. Do
     // not rebuild filename number keys on startup or disturb the selection.
     if (!list.valid(list.current)) {
@@ -609,6 +698,18 @@ Session readSession(Input& in,uint32_t version,uint8_t libraryFlags) {
             }
         }
     }
+    if (version>=displaySchema) {
+        const auto display=in.value<uint8_t>();
+        s.display.size=in.value<uint8_t>();
+        s.display.spacing=in.value<uint8_t>();
+        if (version>=heightSchema) s.display.height=in.value<uint8_t>();
+        s.display.tip=static_cast<FilenameTip>(display&3);
+        check(display<64 && s.display.valid() && (version>=compactSchema || !s.display.compactHeight()));
+        s.display.fileInfo=(display&4)!=0;
+        s.display.artist=(display&8)!=0;
+        s.display.album=(display&16)!=0;
+        s.display.cover=(display&32)!=0;
+    }
     s.flatSpectrum=(libraryFlags&16)!=0;
     if (libraryFlags&4) {
         s.lyricSize=in.value<uint8_t>();
@@ -629,12 +730,34 @@ Session readSession(Input& in,uint32_t version,uint8_t libraryFlags) {
 }
 }
 
+static bool hasArchiveTags(const Library& lib) {
+    // Keep ordinary playlists byte-for-byte compatible. Test each parent
+    // directory at most once in a run of adjacent cached tracks.
+    std::wstring_view lastFolder;
+    auto archived=[&](const Track& t) {
+        if (!t.cached) return false;
+        const std::wstring_view name=t.path.native();
+        const auto folder=name.substr(0,name.find_last_of(L"\\/")+1);
+        if (folder==lastFolder) return false;
+        lastFolder=folder;
+        return archives::inside(t.path);
+    };
+    for (const auto& list:lib.groups) {
+        for (const auto& t:list.items) if (archived(t)) return true;
+        for (const auto& hidden:list.filteredOut) if (archived(hidden.track)) return true;
+    }
+    return false;
+}
+
 static bool serialize(Output& out,Library& lib) {
     const bool sidebar=lib.session.customSidebar();
-    const auto version=lib.hasFormatFilters()?formatSchema:!lib.session.lyricFolders.empty()?lyricFolderSchema:lib.hasCue()?cueSchema:
+    const auto version=lib.hasScanCache()?scanSchema:lib.hasSourceOptions()?sourceSchema:
+                       lib.session.display.compactHeight()?compactSchema:lib.session.display.height?heightSchema:
+                       lib.session.display!=PlaylistDisplay{}?displaySchema:
+                       lib.hasFormatFilters()?formatSchema:!lib.session.lyricFolders.empty()?lyricFolderSchema:lib.hasCue()?cueSchema:
                        lib.session.lyricsByLine?lyricModeSchema:lib.session.uiFonts.custom()?fontSchema:
                        lib.session.customMist()?mistSchema:sidebar?sidebarSchema:schema;
-    out.fields(version,AudioLevel::revision,seekRevision);
+    out.fields(version,AudioLevel::revision,hasArchiveTags(lib)?archiveTagRevision:seekRevision);
     const bool customSize=lib.session.lyricSize!=Session::defaultLyricSize;
     const auto widths=spectrum::widthPercent;
     const bool customWidth=lib.session.spectrumWidth!=widths.initial || lib.session.miniSpectrumWidth!=widths.initial;
@@ -665,6 +788,13 @@ static bool serialize(Output& out,Library& lib) {
                 out.text(folder.native(),maxPath);
             }
         }
+    }
+    if (version>=displaySchema) {
+        const auto& d=lib.session.display;
+        check(d.valid());
+        out.fields(uint8_t(uint8_t(d.tip) | (d.fileInfo<<2) | (d.artist<<3) | (d.album<<4) | (d.cover<<5)),
+                   uint8_t(d.size),uint8_t(d.spacing));
+        if (version>=heightSchema) out.value(uint8_t(d.height));
     }
     if (customSize) {
         check(lib.session.lyricSize>=Session::minLyricSize && lib.session.lyricSize<=Session::maxLyricSize);
@@ -727,8 +857,10 @@ bool write(std::ostream& file,Library& lib,covers::Writer& artwork,Fingerprints&
 bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     Input in(file,blocks);
     const auto version=in.value<uint32_t>();
-    check(version>=schema && version<=formatSchema);
-    Revisions current{in.value<unsigned>()==AudioLevel::revision,in.value<unsigned>()==seekRevision,version};
+    check(version>=schema && version<=scanSchema);
+    const auto levels=in.value<unsigned>(),metadata=in.value<unsigned>();
+    Revisions current{levels==AudioLevel::revision,metadata==seekRevision || metadata==archiveTagRevision,
+                      metadata==archiveTagRevision,version};
     uint8_t flags,mode;
     in.fields(flags,mode,lib.rate,lib.volume,lib.theme,lib.match.reference);
     check(mode<modeNames.size());
@@ -779,7 +911,7 @@ bool read(std::istream& file,Library& lib,Fingerprints& blocks) try {
     if (active==-1) lib.activeId=lib.defaultId;
     if (target==-1) lib.targetId=lib.defaultId;
     if (auto playing=lib.active()) playing->savedPlayback.reset();
-    for (auto& list:lib.groups) if (list.formats.blocked) {
+    for (auto& list:lib.groups) if (list.formats.active()) {
         const auto changes=list.setFormats(list.formats);
         if (list.id==lib.activeId && changes.selectedFiltered) {
             lib.session.position=0;

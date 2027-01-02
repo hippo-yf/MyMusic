@@ -133,7 +133,7 @@ public:
     void fontPreview(FontChoice& choice,int script,Rect rect,Color color);
     void text(std::wstring_view value, Rect r, float size, Color color,
               int weight = 400, Align align = Align::left,
-              bool smooth = false, float opacity = 1,lyrics::Format style={});
+              bool smooth = false, float opacity = 1,lyrics::Format style={},bool* trimmed=nullptr);
     Microsoft::WRL::ComPtr<IDWriteTextLayout> infoLayout(std::wstring_view value,float width,
                                                          float size,bool heading);
     void drawInfoLine(IDWriteTextLayout* layout,Rect r,Color color,Color highlight,
@@ -149,6 +149,12 @@ public:
     void logo(Rect bounds,Color background,Color ink);
     HICON windowIcon(int size,Color background,Color ink) const;
     void cover(Rect r,const CoverPalette& palette);
+    struct Thumbnail {
+        std::vector<unsigned char> bytes;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        ID2D1RenderTarget* target{};
+    };
+    bool drawThumbnail(Rect r,Thumbnail& thumbnail);
     bool hasCover() const {return !encoded_.empty();}
     bool showingCover(std::string_view key) const {
         return !key.empty() && !encoded_.empty() && key==coverKey_;
@@ -169,7 +175,8 @@ private:
     IDWriteTextFormat* textFormat(std::wstring_view value,float size,int weight,Align align);
     Ptr<IDWriteTextLayout> makeLayout(std::wstring_view value,IDWriteTextFormat* format,float width,float height);
     UiFonts uiFonts_;
-    Ptr<ID2D1Bitmap> artwork();
+    Ptr<ID2D1Bitmap> artwork(std::vector<unsigned char>& bytes);
+    void coverBitmap(Rect r,ID2D1Bitmap* bitmap,float radius);
     Ptr<ID2D1Factory> factory_;
     Ptr<IDWriteFactory> fonts_;
     struct Label {

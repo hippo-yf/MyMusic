@@ -87,6 +87,7 @@ void App::positionPopup() {
     auto& r=ui_.panel;
     if (panel_==Panel::commands) {
         float width=204,height=12+optionHeight*static_cast<float>(popup_.options.size());
+        if (mini_) height=std::min(height,h-20);
         auto [x,y]=popup_.anchor;
         if (popup_.action==Action::sortAlbum) {
             width=sortWidth;
@@ -120,7 +121,11 @@ void App::positionPopup() {
     float width=panel_==Panel::picker?764.f:panel_==Panel::info?312.f:422.f;
     float height=panel_==Panel::picker?548.f:panel_==Panel::info?312.f:panel_==Panel::edit?176.f:205.f;
     if (panel_==Panel::picker && picker_.managing()) {width=620;height=416;}
-    if (panel_==Panel::formats) {width=552;height=442;}
+    if (panel_==Panel::formats) {
+        const auto size=popup_.formatSize();
+        width=size.x;
+        height=size.y;
+    }
     if (panel_==Panel::about) {width=262;height=update_ || linkFailed_?230.f:202.f;}
     const bool recovery=panel_==Panel::confirm && popup_.action==Action::discardExit;
     if (recovery) height=242;
@@ -256,7 +261,8 @@ void App::windowMenu(Point pos) {
     items.push_back({mini_?L"恢复主窗口":L"小窗模式",Action::toggleMini});
     items.push_back({L"最小化",Action::minimize});
     if (!mini_) items.push_back({IsZoomed(window_)?L"还原":L"最大化",Action::maximize});
-    items.push_back({L"关闭窗口",Action::close,false,true});
+    items.push_back({L"隐藏到托盘",Action::close});
+    items.push_back({L"退出 MyMusic",Action::exitPlayer,false,true});
     openPanel(Panel::commands);
 }
 
@@ -286,7 +292,7 @@ void App::menu(Hit button,Point pos) {
     } else if (row.group) {
         const auto list=lib_.find(row.group);
         options={{L"从头播放专辑",Action::start},{L"添加单曲、文件夹或压缩包",Action::add},
-                 {L"文件过滤…",Action::filterFormats,list && list->formats.blocked!=0},
+                 {L"文件过滤…",Action::filterFormats,list && list->formats.active()},
                  {L"刷新专辑",Action::refreshAlbum},{L"重命名",Action::rename},
                  {L"清空专辑",Action::empty,false,true},{L"删除专辑",Action::erase,false,true}};
     } else options={{L"添加音乐、文件夹或压缩包",Action::add},{L"新建专辑",Action::create}};
@@ -385,6 +391,7 @@ void App::runOption(int index,bool descending) {
     case Action::minimize: click({Control::minimize});break;
     case Action::maximize: click({Control::maximize});break;
     case Action::close: click({Control::close});break;
+    case Action::exitPlayer: PostMessageW(window_,WM_CLOSE,0,0);break;
     case Action::changeMode:
         if (lib_.mode!=static_cast<Mode>(index) && player_.active() && lib_.current() && lib_.current()->part) {
             const auto position=opening_?pendingSeek_:playbackState().seconds;
@@ -414,7 +421,7 @@ void App::runOption(int index,bool descending) {
             popup_={};
             popup_.row.group=list->id;
             popup_.formats=list->formats;
-            popup_.formatCounts=list->fileCounts();
+            loadFormats(*list);
             popup_.title=L"文件过滤  ·  "+list->name;
             openPanel(Panel::formats);
         }
@@ -441,6 +448,10 @@ void App::runOption(int index,bool descending) {
 }
 
 void App::cancelPopup() {
+    if (panel_==Panel::picker && picker_.sourcePicker()) {
+        finishSourcePicker();
+        return;
+    }
     if (panel_==Panel::picker && picker_.adding()) {
         showLyricFolders(std::move(picker_.lyricFolders));
         return;
@@ -458,26 +469,7 @@ void App::acceptPopup() {
     if (panel_==Panel::picker) {choosePaths();return;}
     int id=popup_.row.group;
     if (panel_==Panel::formats) {
-        const auto formats=popup_.formats;
-        openPanel(Panel::none);
-        auto list=lib_.find(id);
-        if (!list) {toast(L"目标专辑已不存在");return;}
-        if (list->formats.blocked!=formats.blocked) {
-            const bool resume=playing();
-            const auto changes=list->setFormats(formats);
-            const bool advance=changes.selectedFiltered && id==lib_.activeId;
-            if (advance) {
-                stop();
-                if (!list->size()) activatePlaylist(0);
-            }
-            if (list->hasSources()) monitor_.setFormats(id,formats);
-            if (changes || (id==lib_.defaultId && !list->hasSources())) rebuild(false);
-            if (advance) {
-                if (resume && list->size()) openCurrent(true);
-                else updateCover();
-            }
-            SetTimer(window_,cacheTimer,900,nullptr);
-        }
+        saveFormats();
         return;
     }
     if (panel_==Panel::edit) {
@@ -540,6 +532,7 @@ void App::popupClick(Hit hit) {
     }
     case choice: runOption(hit.index);break;
     case formatChoice: toggleFormat(hit.index);break;
+    case sourceAdd: case sourceEdit: case sourceRemove: case sourceRecursive: sourceAction(hit);break;
     case sortAsc: case sortDesc: runOption(hit.index,hit.control==sortDesc);break;
     case lyricSize: case lyricSpacing: case lyricTiming: case lyricMode: case mistDensity: case mistSpeed:
         if (hit.control==lyricTiming && !hit.index) break; // Double-click resets the offset.
@@ -819,7 +812,7 @@ void App::drawPopup() {
             g_.text(hint,{r.left+24,r.top+91,r.right-24,r.top+118},13,t.secondary);
         }
     }
-    if (folder || (picker && picker_.mode==Picker::Mode::music))
+    if (folder || (picker && (picker_.mode==Picker::Mode::music || picker_.sourcePicker())))
         drawCheckBox(L"包含子文件夹",picker_.recursive,hover_.control==Control::recursive);
     auto ok=ui_.acceptBtn;
     auto danger=panel_==Panel::confirm && !folder;

@@ -48,10 +48,10 @@ bool App::moveDrag(Point p) {
             const int anchor=over>=0 && over<int(rows_.size()) && rows_[over].track<0?over:pressed_.index;
             const float top=ui_.row(anchor,scroll_).top;
             const Row header=rows_[anchor];
-            rows_=lib_.rows(true,&filter_);
+            rows_=lib_.rows(true,&filter_,&ui_.albums.indices);
             ui_.playingRow=-1;
             pressed_.index=rowIndex(drag_.source);
-            const float desired=ui_.list.top+rowIndex(header)*Layout::rowHeight-top;
+            const float desired=ui_.list.top+ui_.rowTop(rowIndex(header))-top;
             scroll_=std::clamp(desired,0.f,maxScroll());
             layout();
             // At either end the header may shift when the tracks disappear.
@@ -122,7 +122,7 @@ void App::endDrag(bool commit) {
         // Show the moved header in context even if the old scroll position
         // would immediately pin it again and hide its new neighbour.
         if (src.track<0 && index>=0 && index==ui_.frozenRow)
-            scrollTo((index-1)*Layout::rowHeight);
+            scrollTo(ui_.rowTop(index-1));
         else reveal(index);
         if (changingList) {
             if (movingCurrent) {

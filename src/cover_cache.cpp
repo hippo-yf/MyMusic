@@ -5,9 +5,49 @@
 #include <algorithm>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace fs=std::filesystem;
 namespace {
+using CoverId=std::shared_ptr<const std::string>;
+struct SourceHash {
+    size_t operator()(const Track* t) const {
+        return std::hash<uint64_t>{}(t->modified ^ (t->info.bytes*0x9e3779b97f4a7c15ULL) ^ t->path.native().size());
+    }
+};
+struct SameSource {
+    bool operator()(const Track* a,const Track* b) const {
+        return a->modified==b->modified && a->info.bytes==b->info.bytes && samePath(a->path,b->path);
+    }
+};
+
+// One immutable ID for each live cover, including separate albums, CUE
+// slices and filtered tracks. The table never keeps a deleted cover alive.
+CoverId sharedId(std::string key) {
+    if (key.empty()) return {};
+    static std::mutex mutex;
+    static std::unordered_multimap<size_t,std::weak_ptr<const std::string>> ids;
+    static size_t sweepAt=256;
+    const auto hash=std::hash<std::string>{}(key);
+    std::lock_guard lock(mutex);
+    const auto [first,last]=ids.equal_range(hash);
+    for (auto it=first;it!=last;) {
+        auto live=it->second.lock();
+        if (!live) {it=ids.erase(it);continue;}
+        if (*live==key) return live;
+        ++it;
+    }
+    if (ids.size()>=sweepAt) {
+        std::erase_if(ids,[](const auto& entry){return entry.second.expired();});
+        sweepAt=ids.size()+std::max<size_t>(256,ids.size()/2);
+    }
+    auto id=std::make_shared<const std::string>(std::move(key));
+    ids.emplace(hash,id);
+    return id;
+}
+
 std::string digest(const ImageBytes& data) {
     if (data.empty() || data.size()>covers::maxJpeg) return {};
     unsigned char hash[32]{};
@@ -97,6 +137,50 @@ std::string store(const fs::path& playlist,const ImageBytes& jpeg) {
 }
 }
 
+void Track::setCoverKey(std::string key,const Track* previous) {
+    if (previous && previous->coverKey()==key) coverId=previous->coverId;
+    else coverId=sharedId(std::move(key));
+}
+
+void Library::linkCovers() {
+    // Do this when the track list changes, never per paint. The temporary
+    // index holds no path copies and no pointers survive a move or sort.
+    if (groups.size()<2) return;
+    std::unordered_set<Track*,SourceHash,SameSource> sources;
+    std::vector<std::pair<Track*,Track*>> aliases;
+    for (auto& group:groups) group.visitStored([&](Track& t) {
+        t.sharedCoverSource=false;
+        if (!t.modified || t.storedCover.length) return;
+        auto [it,first]=sources.insert(&t);
+        if (first) return;
+        auto& original=**it;
+        original.sharedCoverSource=t.sharedCoverSource=true;
+        if (!original.coverId && t.coverId) {
+            original.coverId=t.coverId;
+            original.coverKnown=true;
+        }
+        if (!t.coverId) aliases.emplace_back(&t,&original);
+    });
+    for (const auto& [target,original]:aliases) if (original->coverId) {
+        target->coverId=original->coverId;
+        target->coverKnown=true;
+    }
+}
+
+void Library::rememberCover(Track& track,std::string key) {
+    if (key.empty()) return;
+    track.setCoverKey(std::move(key));
+    track.storedCover={};
+    track.coverKnown=true;
+    if (!track.sharedCoverSource && !track.part) return;
+    for (auto& group:groups) group.visitStored([&](Track& other) {
+        if (&other==&track || !SameSource{}(&track,&other)) return;
+        other.coverId=track.coverId;
+        other.storedCover={};
+        other.coverKnown=true;
+    });
+}
+
 ImageBytes Library::coverFor(const Track& track) const {
     if (!track.coverKey().empty()) return covers::load(coverFile_,track.coverKey());
     auto ref=track.storedCover;
@@ -148,6 +232,7 @@ void index(std::istream& in,Track& track,size_t hint) {
 std::string_view Writer::keyFor(std::ostream& out,Track& track) {
     if (!out) return {};
     if (!track.storedCover.length && (!relocate_ || track.coverKey().empty())) return track.coverKey();
+    if (!track.storedCover.length && copied_.contains(track.coverKey())) return track.coverKey();
     auto data=library_.coverFor(track);
     if (track.storedCover.length) data=thumbnail(data);
     auto key=store(destination_,data);
@@ -156,13 +241,18 @@ std::string_view Writer::keyFor(std::ostream& out,Track& track) {
         out.setstate(std::ios::failbit);
         return {};
     }
-    pending_.emplace_back(&track,std::move(key));
-    return pending_.back().second;
+    if (!track.storedCover.length) {
+        // The validated source JPEG already has the correct content ID.
+        copied_.insert(track.coverKey());
+        return track.coverKey();
+    }
+    pending_.emplace_back(&track,sharedId(std::move(key)));
+    return *pending_.back().second;
 }
 
 void Writer::commit() {
     for (auto& [track,key]:pending_) {
-        track->setCoverKey(std::move(key));
+        track->coverId=std::move(key);
         track->storedCover={};
         track->coverKnown=true;
     }

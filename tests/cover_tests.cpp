@@ -191,12 +191,34 @@ static void run(const fs::path& dir) {
     for (int i=0;i<6;++i) {
         const auto& t=lib.defaultAlbum().items[i];
         require((t.coverKey()==key)==(i!=4),"different cover gets separate key");
+        require((t.coverId==lib.current()->coverId)==(i!=4),"non-adjacent legacy covers share the same ID");
         checkImage(lib.coverFor(t),640,320);
     }
     const auto jpg=cache/(key+".jpg");
     const auto stamp=fs::last_write_time(jpg);
     auto compressed=covers::thumbnail(bitmap);
     require(covers::store(state,compressed)==key && fs::last_write_time(jpg)==stamp,"duplicate does not rewrite");
+    {
+        Library aliases;
+        for (int i=0;i<6;++i) {
+            auto& group=aliases.create(std::to_wstring(i));
+            auto& track=group.items.emplace_back();
+            track.path=dir/(i==0?L"song.wav":i==5?L"other.wav":L"SONG.WAV");
+            track.updateStamp({i==3?13ULL:12ULL,i==4?456ULL:123ULL});
+            if (i==2) track.setCoverKey(key);
+        }
+        aliases.linkCovers();
+        for (int i=0;i<6;++i) {
+            const auto& t=aliases.groups[i].items.front();
+            require(i<3?t.coverId==lib.current()->coverId:!t.coverId,
+                    "a later album supplies missing art only for the same source and stamp");
+        }
+        aliases.groups[0].items.front().updateStamp({15,123});
+        aliases.rememberCover(aliases.groups[1].items.front(),lib.defaultAlbum().items[4].coverKey());
+        require(!aliases.groups[0].items[0].coverId &&
+                aliases.groups[2].items[0].coverId==lib.defaultAlbum().items[4].coverId &&
+                lib.current()->coverKey()==key,"changing one source detaches it without changing unrelated artwork");
+    }
     auto id=lib.create(L"新专辑").id;
     lib.move({lib.defaultId,0},{id,0});
     lib.move({lib.defaultId,3},{lib.defaultId,0});
@@ -206,6 +228,8 @@ static void run(const fs::path& dir) {
     require(!restored.hasInlineCovers() && restored.current() && restored.current()->coverKey()==key &&
             restored.coverFor(*restored.current())==compressed && !restored.current()->level.measured() &&
             restored.match.enabled && !restored.match.reference,"restore artwork without stale 3.7 level");
+    for (const auto& t:restored.defaultAlbum().items)
+        require((t.coverId==restored.current()->coverId)==(t.coverKey()==key),"share IDs across albums after restore");
     auto& changed=restored.defaultAlbum().items.front();
     changed.updateStamp({33,999});
     require(changed.coverKey().empty() && !changed.coverKnown && restored.coverFor(changed).empty(),

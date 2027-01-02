@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MyMusic VERSION 1.6.2 LANGUAGES C CXX RC)
+project(MyMusic VERSION 1.6.3 LANGUAGES C CXX RC)
 configure_file(src/mymusic_version.h.in generated/mymusic_version.h @ONLY)
 
 if(NOT WIN32 OR NOT MSVC)
@@ -34,7 +34,7 @@ target_link_libraries(music_core PUBLIC windowsapp cabinet shell32 ole32 oleaut3
 
 add_library(music_ui STATIC src/app.cpp src/view.cpp src/input.cpp src/layout.cpp src/search.cpp src/audio_info.cpp
     src/hotkeys.cpp src/ui_fonts.cpp
-    src/graphics.cpp src/mist.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/lyrics_ui.cpp src/floating_panel.cpp
+    src/graphics.cpp src/mist.cpp src/imports.cpp src/messages.cpp src/monitor.cpp src/session.cpp src/tray.cpp src/lyrics_ui.cpp src/floating_panel.cpp
     src/popup.cpp src/format_filter.cpp src/updates.cpp src/picker.cpp src/visualizer.cpp src/drag.cpp src/equalizer.cpp src/eq_curve.cpp src/meter.cpp src/matching.cpp)
 target_include_directories(music_ui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(music_ui PUBLIC music_core winhttp d2d1 dwrite windowscodecs comctl32 shlwapi oleaut32)
