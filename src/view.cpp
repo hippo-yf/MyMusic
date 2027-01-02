@@ -370,20 +370,27 @@ void App::drawAlbumRow(int i,const Playlist& album) {
 void App::drawSidebarTabs() {
     using enum Control;
     const auto& t=palette();
+    const float collapse=headerCollapse();
     for (const auto tab:{listTab,lyricsTab}) {
         const auto r=ui_[tab];
         const bool on=(tab==lyricsTab)==ui_.sideLyrics;
         const bool hot=hover_.control==tab;
         if (hot && !on) g_.fill(r,t.hover,9);
-        g_.text(tab==listTab?L"播放列表":L"歌词",r,16,on?t.ink:hot?t.accent:t.secondary,on?650:500,center);
-        if (on) g_.fill(box(r.cx(),r.bottom,22,3),t.accent,1.5f);
+        g_.text(tab==listTab?L"播放列表":L"歌词",r,16-4.5f*collapse,
+                on?t.ink:hot?t.accent:t.secondary,on?650:500,center);
+        if (on) g_.fill(box(r.cx(),r.bottom,22-9*collapse,3),t.accent,1.5f);
     }
     if (sideMenuVisible()) {
         const auto more=ui_[lyricMenu];
         const bool hot=hover_.control==lyricMenu || (panel_==Panel::commands && popup_.action==Action::chooseLyrics);
         if (hot) g_.fill(more.inset(2),t.light,8);
-        g_.icon(Icon::more,more.cx(),more.cy(),18,hot?t.accent:t.secondary);
+        g_.icon(Icon::more,more.cx(),more.cy(),18-3*collapse,hot?t.accent:t.secondary);
     }
+}
+
+float App::headerCollapse() const {
+    if (ui_.sideLyrics || !ui_.hasList()) return 0;
+    return std::min(1.f,std::max(0.f,scroll_/(2.5f*Layout::rowHeight)));
 }
 
 void App::drawList() {
@@ -391,6 +398,7 @@ void App::drawList() {
     const auto& t = palette();
     const auto& list = ui_.list;
     const float y = ui_.headerY;
+    const float collapse = headerCollapse();
     const bool tight=ui_[newGroup].width()<36;
     const bool stacked=ui_.stackedRows();
     int tracks=filter_.total;
@@ -407,9 +415,9 @@ void App::drawList() {
     const bool unit=digits+28<=space;
     if (unit) count+=L" 首";
     const float pillWidth=std::min(space,digits+(unit?34:12));
-    auto pill=box(start+pillWidth/2,y,pillWidth,26);
+    auto pill=box(start+pillWidth/2,y,pillWidth,26-6*collapse);
     g_.fill(pill,filter_.active()?t.light:t.hover,10);
-    g_.text(count,pill,digits>space-4?11.f:13.f,filter_.active()?t.accent:t.ink,600,center);
+    g_.text(count,pill,digits>space-4?11.f:13.f-2.5f*collapse,filter_.active()?t.accent:t.ink,600,center);
     if (field.width()>0) {
         g_.fill(field,t.hover,10);
         const bool focused=GetFocus()==searchEdit_;
@@ -430,7 +438,8 @@ void App::drawList() {
         const auto rect=ui_[id];
         const bool down=pressed_.control==id && hover_.control==id;
         g_.fill(down?rect.inset(1):rect,background,11,opacity);
-        g_.icon(icon,rect.cx(),rect.cy(),down?size-2:size,ink);
+        const float scale=size-2.5f*collapse;
+        g_.icon(icon,rect.cx(),rect.cy(),down?scale-2:scale,ink);
     };
     const bool findHot=searchEdit_ || hover_.control==search;
     listButton(search,Icon::search,tight?18.f:21.f,findHot?t.light:t.hover,findHot?t.accent:t.ink);
@@ -523,6 +532,12 @@ void App::drawList() {
     if (maxScroll()>0) {
         auto thumb = scrollThumb();
         g_.fill(box(thumb.cx(),thumb.cy(),hover_.control==scrollbar?6.f:4.f,thumb.height()),t.rail,3);
+    }
+    if (auto jump=ui_[Control::locateNow]; jump.width()>0) {
+        const bool hot=hover_.control==Control::locateNow || pressed_.control==Control::locateNow;
+        g_.circle(jump.cx(),jump.cy(),17.5f,t.rail);
+        g_.fill(jump,hot?t.accent:t.paper,17);
+        g_.icon(Icon::note,jump.cx(),jump.cy(),15,hot?onAccent():t.accent);
     }
 }
 
@@ -760,6 +775,7 @@ void App::drawOverlay(bool onFloating) {
     case locateTrack:
         if (auto album=lib_.active()) tip=L"定位到「"+album->name+L"」中的当前曲目";
         break;
+    case locateNow: tip=L"回到正在播放"; break;
     case add: tip=L"单曲加入"+defaultAlbumLabel()+L"，文件夹新建专辑"; break;
     case clearAll: tip=L"清空全部"; break;
     case splitter: tip=L"拖动分栏，双击复位"; break;
@@ -869,13 +885,6 @@ void App::drawOverlay(bool onFloating) {
         break;
     case remove: tip=L"从列表移除"; break;
     case seek: if (duration()>0) tip=timeLabel(seekTarget(cursor_.x)); break;
-    case row:
-        if (hover_.index>=0 && hover_.index<static_cast<int>(rows_.size())) {
-            auto entry=rows_[hover_.index];
-            if (auto list=lib_.find(entry.group);list && list->valid(entry.track))
-                tip=list->items[entry.track].path.filename().native();
-        }
-        break;
     default: break;
     }
     if (tip.empty()) return;
@@ -1015,6 +1024,15 @@ void App::compose(bool listOnly,bool mistOnly) {
         g_.fill(box(ui_.split,ui_.height/2,drag?4.f:3.f,drag?64.f:40.f),drag?t.accent:t.rail,2);
     }
     drawTopControls();
+    if (const float collapse=headerCollapse(); collapse>0) {
+        // Scroll the playlist down: de-emphasize the header band so the list's
+        // own album/category rows (including the frozen playing header) stand out.
+        // Start below the window caption strip (minimize/maximize/close) so the
+        // band can never wash or cut a seam through those controls.
+        Rect band{ui_.split+4,ui_[Control::close].bottom,ui_[Control::clearAll].right+10,ui_.list.top};
+        if (band.right>band.left+4 && band.bottom>band.top+2)
+            g_.fill(band,palette().paper,0,0.55f*collapse);
+    }
     drawFocus();
     if (!floating_.window) drawPanel();
     drawOverlay();

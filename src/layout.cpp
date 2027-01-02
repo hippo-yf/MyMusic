@@ -13,16 +13,30 @@ void Layout::positionRows(float offset) {
     frozenRow=-1;
     auto& link=(*this)[Control::locateTrack];
     link={};
-    if (playingRow<0 || !hasList() || trackNumber.width()<=0) return;
-    if (offset>=playingRow*rowHeight) frozenRow=playingRow;
-    const auto r=row(playingRow,offset);
-    const float y=stackedHeaders?r.top+rowHeight/4:r.cy();
-    trackNumber.top=y-11;
-    trackNumber.bottom=y+11;
-    if (trackNumber.top<list.bottom) {
-        link=trackNumber;
-        link.bottom=std::min(link.bottom,list.bottom);
+    auto& jump=(*this)[Control::locateNow];
+    jump={};
+    if (!hasList() || trackNumber.width()<=0) return;
+    if (playingRow>=0) {
+        if (offset>=playingRow*rowHeight) frozenRow=playingRow;
+        const auto r=row(playingRow,offset);
+        const float y=stackedHeaders?r.top+rowHeight/4:r.cy();
+        trackNumber.top=y-11;
+        trackNumber.bottom=y+11;
+        if (trackNumber.top<list.bottom) {
+            link=trackNumber;
+            link.bottom=std::min(link.bottom,list.bottom);
+        }
     }
+    // The corner affordance appears whenever the playing track itself is not
+    // on screen — including when its album is collapsed or filtered out of
+    // the visible rows, in which case there is no row to measure.
+    if (playingTrackRow>=0) {
+        const auto trackRect=row(playingTrackRow,offset);
+        const auto area=scrollArea();
+        if (trackRect.top<area.bottom && trackRect.bottom>area.top) return;
+    } else if (!hasPlayingTrack) return;
+    const float rail=std::max(6.f,(*this)[Control::scrollbar].width()+6);
+    jump=box(list.right-rail-8-17,list.bottom-14-17,34,34);
 }
 
 Rect Layout::scrollArea() const {
@@ -628,6 +642,10 @@ void App::updateRows() {
     searchDirty_=false;
     rows_=lib_.rows(false,&filter_);
     ui_.playingRow=lib_.current()?rowIndex({lib_.activeId}):-1;
+    const auto* playing=lib_.current()?lib_.active():nullptr;
+    const bool currentTrack=playing && playing->valid(playing->current);
+    ui_.playingTrackRow=currentTrack?rowIndex({playing->id,playing->current}):-1;
+    ui_.hasPlayingTrack=currentTrack;
     if (!filter_.active() && lib_.defaultId && lib_.targetId==lib_.defaultId && rowIndex({lib_.defaultId})<0)
         lib_.targetId=rows_.empty()?0:rows_.front().group;
     // A background directory refresh should not interrupt a slider drag.
